@@ -21,11 +21,12 @@
 #include <string.h>
 #include <string>
 
-volatile bool g_fxPassthrough = false;
+volatile DWORD g_fxPassthroughThread = 0;
 
 static bool g_gi = false, g_vol = false, g_taa = false, g_mb = false; // configured on (hooks and shader rewrites set up)
 static bool g_volMenu = false;
 static int g_allKey = VK_F12; // [Menu] AllEffectsKey
+static int g_frameTimesKey = VK_OEM_7; // [Menu] FrameTimesKey: the # key on a UK keyboard
 
 bool Fx_Init()
 {
@@ -38,6 +39,7 @@ bool Fx_Init()
 	g_mb = mb::Mb_Init();
 	mb::Menu_Init();
 	g_allKey = IniInt("Menu", "AllEffectsKey", VK_F12);
+	g_frameTimesKey = IniInt("Menu", "FrameTimesKey", VK_OEM_7);
 	if (g_allKey > 0 && g_allKey < 256)
 		LogInfo("All-effects key: 0x%02X switches every effect off and back on (not saved).", g_allKey);
 	core::GpuTimer_SetOn(IniInt("Debug", "ShowFrameTimes", 0) != 0);
@@ -92,8 +94,9 @@ static std::string MsaaBlockedEffects()
 // ---- The all-effects key -------------------------------------------------------------------------------
 //
 // [Menu] AllEffectsKey (F12) switches every effect off at once for a comparison with the vanilla
-// game, and back to what was on before. Not saved. The shadow and volumetrics groups use their menus'
-// own "All ..." switches (which keep what they had); SSGI, TAA and motion blur are remembered here.
+// game, and back to what was on before (plus anything switched on in a menu meanwhile). Not saved.
+// The shadow and volumetrics groups use their menus' own "All ..." switches (which keep what they
+// had); SSGI, TAA and motion blur are remembered here.
 
 static bool g_allOff = false;
 static struct
@@ -115,18 +118,23 @@ static void SetAllEffects(bool on)
 		g_allSaved.taa = g_taa && taa::Taa_GetSettings().on;
 		g_allSaved.mb = g_mb && mb::Mb_GetSettings().on;
 	}
+	// Coming back, each effect is on if it was on before or the user switched it on in its menu while
+	// everything was off: the snapshot is older than that edit, so it mustn't switch it off again.
 	if (g_gi)
-		ssgi::GI_SetSetting(ssgi::GS_ON, on && g_allSaved.gi ? 1.0f : 0.0f);
+	{
+		bool now = ssgi::GI_GetSetting(ssgi::GS_ON) > 0.5f;
+		ssgi::GI_SetSetting(ssgi::GS_ON, on && (now || g_allSaved.gi) ? 1.0f : 0.0f);
+	}
 	if (g_taa)
 	{
 		taa::TaaSettings t = taa::Taa_GetSettings();
-		t.on = on && g_allSaved.taa;
+		t.on = on && (t.on || g_allSaved.taa);
 		taa::Taa_SetSettings(t);
 	}
 	if (g_mb)
 	{
 		mb::MbSettings m = mb::Mb_GetSettings();
-		m.on = on && g_allSaved.mb;
+		m.on = on && (m.on || g_allSaved.mb);
 		mb::Mb_SetSettings(m);
 	}
 	LogInfo("All-effects key: every effect %s.", on ? "back as it was" : "off (vanilla)");
@@ -159,11 +167,23 @@ static void PollAllEffectsKey(IDirect3DDevice9* dev)
 
 // ---- Frame times ---------------------------------------------------------------------------------
 //
-// [Debug] ShowFrameTimes (the F9 menu's "Frame times"): the GPU time of each effect that is running,
-// and their total, in the top-left corner (below the all-effects note when that shows).
+// [Menu] FrameTimesKey (# on a UK keyboard) shows or hides the list, saved as [Debug] ShowFrameTimes:
+// the GPU time of each effect that is running and their total, in the top-left corner (below the
+// all-effects note when that shows), in a bigger font than the notes.
+
+static core::TextFont g_timesFont; // bigger than the notes
 
 static void DrawFrameTimes(IDirect3DDevice9* dev)
 {
+	static bool was = false;
+	bool down = g_frameTimesKey > 0 && g_frameTimesKey < 256 && core::MenuKeyHeld(g_frameTimesKey);
+	if (down && !was)
+	{
+		bool on = !core::GpuTimer_On();
+		core::GpuTimer_SetOn(on);
+		IniWrite("Debug", "ShowFrameTimes", on ? "1" : "0");
+	}
+	was = down;
 	if (!core::GpuTimer_On())
 		return;
 	core::GpuTimes t = core::GpuTimer_Get();
@@ -176,7 +196,7 @@ static void DrawFrameTimes(IDirect3DDevice9* dev)
 	};
 	const D3DCOLOR white = D3DCOLOR_XRGB(255, 255, 255), light = D3DCOLOR_XRGB(220, 220, 220), yellow = D3DCOLOR_XRGB(255, 220, 80),
 				   grey = D3DCOLOR_XRGB(170, 170, 170);
-	snprintf(line(white), sizeof(lines[0]), "GPU frame times (F9 menu)");
+	snprintf(line(white), sizeof(lines[0]), "GPU frame times (# to hide)");
 	if (t.failed)
 		snprintf(line(light), sizeof(lines[0]), "not available: the driver has no timestamp queries");
 	else if (!t.valid)
@@ -196,16 +216,16 @@ static void DrawFrameTimes(IDirect3DDevice9* dev)
 	core::BackBufferOverlay o(dev);
 	if (!o.Ok())
 		return;
-	UINT height = o.Height() / 60;
-	if (!g_noteFont.Ensure(dev, height < 12 ? 12 : height) || !o.Begin())
+	UINT height = o.Height() / 38;
+	if (!g_timesFont.Ensure(dev, height < 16 ? 16 : height) || !o.Begin())
 		return;
-	const int h = (int)g_noteFont.Height(), w = (int)o.Width();
+	const int h = (int)g_timesFont.Height(), w = (int)o.Width();
 	const DWORD fmt = DT_LEFT | DT_TOP | DT_NOCLIP | DT_SINGLELINE;
-	int y = g_allOff ? h * 2 : h / 2; // below the all-effects note
+	int y = g_allOff ? (int)g_noteFont.Height() * 2 : h / 2; // below the all-effects note
 	for (int i = 0; i < n; i++)
 	{
-		g_noteFont.Draw(lines[i], { h / 2 + 1, y + 1, w, y + 2 * h }, fmt, D3DCOLOR_ARGB(220, 0, 0, 0));
-		g_noteFont.Draw(lines[i], { h / 2, y, w, y + 2 * h }, fmt, colours[i]);
+		g_timesFont.Draw(lines[i], { h / 2 + 2, y + 2, w, y + 2 * h }, fmt, D3DCOLOR_ARGB(220, 0, 0, 0));
+		g_timesFont.Draw(lines[i], { h / 2, y, w, y + 2 * h }, fmt, colours[i]);
 		y += h + (i == 0 ? h / 4 : 0);
 	}
 }
@@ -252,9 +272,14 @@ static void DrawWarning(IDirect3DDevice9* dev)
 void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DWORD flags, const D3DPRESENT_PARAMETERS* pp)
 {
 	NotePresentParams(pp);
-	if (flags & D3DCREATE_PUREDEVICE)
-		LogWarn("The device is a pure device: shader constants can't be read back, so ambient occlusion, contact shadows, SSGI, "
-				"volumetrics, TAA and motion blur can't find the camera.");
+	// Before the effects hear of the device: they (and AO, which framedump.cpp calls directly) read
+	// the flag from the scene tracker and stand down. The shader rewrites stay: they were made at load
+	// time and are harmless without the passes (unbound outputs and samplers).
+	const bool pure = (flags & D3DCREATE_PUREDEVICE) != 0;
+	core::Scene_SetPureDevice(pure);
+	if (pure)
+		LogWarn("The device is a pure device: shader constants can't be read back, so the camera can't be found; ambient "
+				"occlusion, contact shadows, SSGI, volumetrics, TAA and motion blur are off.");
 	if (g_vol)
 		vol::Vol_OnDeviceReady(dev);
 	if (g_taa)
@@ -269,6 +294,7 @@ void Fx_OnLostDevice()
 	core::GpuTimer_OnLostDevice();
 	g_warnFont.OnLostDevice();
 	g_noteFont.OnLostDevice();
+	g_timesFont.OnLostDevice();
 	if (g_gi)
 		ssgi::GI_OnLostDevice();
 	if (g_vol)
@@ -287,6 +313,7 @@ void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
 	core::Menu_OnResetDevice();
 	g_warnFont.OnResetDevice();
 	g_noteFont.OnResetDevice();
+	g_timesFont.OnResetDevice();
 }
 
 // ---- Device calls ------------------------------------------------------------------------------
@@ -294,13 +321,9 @@ void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
 // While an effect handles a device call (and may run its passes), the hooks pass straight through:
 // device calls an effect makes through the vtable (SSGI's and TAA's SetViewport, the volumetrics'
 // SetTexture, ...) are its own, not the game's, so the other effects and the frame dump must not
-// track them (the state blocks then restore the game's state behind the hooks' backs).
-struct FxScope
-{
-	bool was;
-	FxScope() : was(g_fxPassthrough) { g_fxPassthrough = true; }
-	~FxScope() { g_fxPassthrough = was; }
-};
+// track them (the state blocks then restore the game's state behind the hooks' backs). Only this
+// thread's calls: a loading thread creating a shader meanwhile still goes through the hooks.
+typedef FxPassthroughScope FxScope;
 
 void Fx_BeforePresent(IDirect3DDevice9* dev)
 {
@@ -318,7 +341,7 @@ void Fx_BeforePresent(IDirect3DDevice9* dev)
 
 void Fx_DrawOverlays(IDirect3DDevice9* dev)
 {
-	g_fxPassthrough = true;
+	FxScope scope;
 	ssgi::Menu_OnPresent(dev);
 	if (g_volMenu)
 		vol::Menu_OnPresent(dev);
@@ -327,7 +350,6 @@ void Fx_DrawOverlays(IDirect3DDevice9* dev)
 	PollAllEffectsKey(dev);
 	DrawFrameTimes(dev);
 	DrawWarning(dev);
-	g_fxPassthrough = false;
 }
 
 void Fx_BeforeCopyFrom(IDirect3DDevice9* dev, IDirect3DSurface9* src, bool stretchRect)

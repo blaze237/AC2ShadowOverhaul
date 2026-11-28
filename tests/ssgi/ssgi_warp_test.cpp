@@ -416,15 +416,15 @@ static ID3D11SamplerState *g_point, *g_linear;
 // Constants as src/gi.cpp sets them (c0..c14, by name).
 struct Consts
 {
-	float c[15][4];
+	float c[16][4];
 };
-static const char* const kConstNames[15] = { "c_Full", "c_Half", "c_Proj", "c_Proj2", "c_Trace", "c_Trace2", "c_Reproj0", "c_Reproj1",
-	"c_Reproj2", "c_Temporal", "c_Blur", "c_GiRow0", "c_GiRow1", "c_GiRow2", "c_Feedback" };
+static const char* const kConstNames[16] = { "c_Full", "c_Half", "c_Proj", "c_Proj2", "c_Trace", "c_Trace2", "c_Reproj0", "c_Reproj1",
+	"c_Reproj2", "c_Temporal", "c_Blur", "c_GiRow0", "c_GiRow1", "c_GiRow2", "c_Feedback", "c_Quarter" };
 
 static void Pass(Shader& s, const Consts& k, std::vector<const Target*> outs, std::vector<std::pair<const char*, const Target*>> inputs)
 {
 	for (auto& v : s.vars)
-		for (int i = 0; i < 15; i++)
+		for (int i = 0; i < 16; i++)
 			if (v.first == kConstNames[i] && v.second + 16 <= s.cb.size())
 				memcpy(&s.cb[v.second], k.c[i], 16);
 	ID3D11Buffer* cb = nullptr;
@@ -510,9 +510,9 @@ int main()
 		return printf("no WARP device\n"), 1;
 
 	ID3DBlob* vsCode = CompileEntry("VS_Fullscreen", "vs_4_0");
-	Shader geoPrep, radiance, trace, temporal, blur, debug;
+	Shader traceQ, upsample, geoPrep, radiance, trace, temporal, blur, debug;
 	if (!vsCode || !Load(geoPrep, "PS_GeoPrep", true) || !Load(radiance, "PS_Radiance") || !Load(trace, "PS_Trace") || !Load(temporal, "PS_Temporal") || !Load(blur, "PS_Blur") ||
-		!Load(debug, "PS_Debug"))
+		!Load(debug, "PS_Debug") || !Load(traceQ, "PS_TraceQuarter") || !Load(upsample, "PS_Upsample"))
 		return 1;
 	dev->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &g_vs);
 	D3D11_INPUT_ELEMENT_DESC el = { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
@@ -550,7 +550,7 @@ int main()
 	Target tHist[2] = { MakeTarget(HW, HH, F), MakeTarget(HW, HH, F) }, tTmp = MakeTarget(HW, HH, F), tOut = MakeTarget(HW, HH, F);
 	Target tDebug = MakeTarget(W, H, F);
 
-	// The mod's defaults; R, MS, SL and ST in the environment override radius, maximum screen radius
+	// The mod's defaults (but 3 slices, not 1: the checks below are set for that); R, MS, SL and ST in the environment override radius, maximum screen radius
 	// (x height), slices and steps, for tuning.
 	auto envf = [](const char* name, float def) { return getenv(name) ? (float)atof(getenv(name)) : def; };
 	const float radius = envf("R", 10.0f), maxScreen = envf("MS", 1.0f), thickness = 0.5f, intensity = 1.0f;
@@ -679,6 +679,88 @@ int main()
 		}
 	CHECK(!nan, "negative or NaN light");
 	CHECK(maxGi <= 1.0f, "more light (%.3f) than the brightest surface sends (1.0)", maxGi);
+
+	// ---- Quarter-res trace + upsampling, over the same 8 frames (each of the 4 texels of a block
+	// traced twice), against the half-res trace: the same light on average and around the probes, no
+	// light on the sky, and no bleeding across the edges of the floor.
+	{
+		const UINT QW = (HW + 1) / 2, QH = (HH + 1) / 2;
+		static const float kTraced[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+		Target tQ = MakeTarget(QW, QH, F), tUp = MakeTarget(HW, HH, F);
+		std::vector<float> giQ((size_t)HW * HH * 4, 0.0f);
+		for (int fr = 0; fr < frames; fr++)
+		{
+			Consts kq = k;
+			kq.c[3][2] = (float)fr;
+			kq.c[15][0] = (float)QW;
+			kq.c[15][1] = (float)QH;
+			kq.c[15][2] = kTraced[fr % 4][0];
+			kq.c[15][3] = kTraced[fr % 4][1];
+			Pass(traceQ, kq, { &tQ }, { { "s_Geo", &tGeo[0] }, { "s_Rad", &tRad } });
+			Pass(upsample, kq, { &tUp }, { { "s_Geo", &tGeo[0] }, { "s_Raw", &tQ } });
+			std::vector<float> q = ReadBack(tQ), u = ReadBack(tUp);
+			float worstOwn = 0;
+			for (UINT y = 0; y < QH; y++)
+				for (UINT x = 0; x < QW; x++)
+				{
+					UINT jx = x * 2 + (UINT)kTraced[fr % 4][0], jy = y * 2 + (UINT)kTraced[fr % 4][1];
+					for (int c = 0; jx < HW && jy < HH && c < 3; c++)
+						worstOwn = fmaxf(worstOwn, fabsf(At(u, HW, jx, jy)[c] - At(q, QW, x, y)[c]));
+				}
+			CHECK(worstOwn < 1e-4f, "quarter res, frame %d: a traced texel doesn't keep its own light (off by %.4f)", fr, worstOwn);
+			for (size_t i = 0; i < giQ.size(); i++)
+				giQ[i] += u[i] / frames;
+		}
+		double sumH = 0, sumQ = 0, diff = 0;
+		bool nanQ = false, skyLit = false;
+		for (size_t i = 0; i < gi.size(); i += 4)
+			for (int c = 0; c < 3; c++)
+			{
+				nanQ |= !(giQ[i + c] >= 0);
+				skyLit |= geo[i + 3] <= 0 && giQ[i + c] != 0;
+				sumH += gi[i + c];
+				sumQ += giQ[i + c];
+				diff += fabs(gi[i + c] - giQ[i + c]);
+			}
+		printf("quarter-res trace: mean light %.4f of the half-res trace's, mean difference %.1f %%\n", sumQ / sumH, 100 * diff / sumH);
+		CHECK(!nanQ, "quarter res: negative or NaN light");
+		CHECK(!skyLit, "quarter res: sky gets light");
+		CHECK(fabs(sumQ / sumH - 1) < 0.02, "quarter res: mean light %.3f of the half-res trace's", sumQ / sumH);
+		CHECK(diff / sumH < 0.15, "quarter res: differs by %.1f %% from the half-res trace", 100 * diff / sumH);
+		const float pts[3][3] = { { -2.75f, -1.6f, 6.0f }, { -3.0f, -1.35f, 7.0f }, { 0.0f, -1.6f, 9.0f } };
+		for (auto& p : pts)
+		{
+			float px, py, a[4], b[4];
+			Project(p, eye0, px, py);
+			Avg(gi, px, py, a);
+			Avg(giQ, px, py, b);
+			for (int c = 0; c < 3; c++)
+				CHECK(fabsf(a[c] - b[c]) < 0.12f * a[c] + 0.01f, "quarter res at (%.2f, %.2f, %.2f): %.3f, half res %.3f", p[0], p[1], p[2], b[c], a[c]);
+		}
+		// The upsampling alone, on an input that is 1 on the floor and 0 elsewhere: no bleeding.
+		std::vector<float> mark((size_t)QW * QH * 4, 0.0f);
+		for (UINT y = 0; y < QH; y++)
+			for (UINT x = 0; x < QW; x++)
+				mark[((size_t)y * QW + x) * 4] = At(geo, HW, x * 2, y * 2)[3] > 0 && At(geo, HW, x * 2, y * 2)[1] > 0.9f ? 1.0f : 0.0f;
+		Target tMark = MakeTarget(QW, QH, F, mark.data(), QW * 16);
+		Consts kq = k;
+		kq.c[15][0] = (float)QW;
+		kq.c[15][1] = (float)QH;
+		Pass(upsample, kq, { &tUp }, { { "s_Geo", &tGeo[0] }, { "s_Raw", &tMark } });
+		std::vector<float> u = ReadBack(tUp);
+		int bled = 0, surfaces = 0;
+		for (size_t i = 0; i < u.size(); i += 4)
+			if (geo[i + 3] > 0)
+			{
+				surfaces++;
+				bled += fabsf(u[i] - (geo[i + 1] > 0.9f ? 1.0f : 0.0f)) > 0.1f;
+			}
+		printf("quarter-res upsampling: %d of %d texels mix the floor with another surface\n", bled, surfaces);
+		CHECK(bled < surfaces / 500, "quarter res: %d of %d texels mix the floor with another surface", bled, surfaces);
+		Free(tQ);
+		Free(tUp);
+		Free(tMark);
+	}
 
 	// ---- Temporal, static camera: frame 1 has no history, frame 2 accumulates.
 	k.c[9][2] = 0; // no history

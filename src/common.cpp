@@ -251,7 +251,11 @@ void* PatchImport(HMODULE module, const char* dll, const char* func, void* repla
 {
 	unsigned char* base = (unsigned char*)(module ? module : GetModuleHandleA(NULL));
 	auto dos = (IMAGE_DOS_HEADER*)base;
+	if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return nullptr;
 	auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return nullptr;
 	auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 	if (!dir.VirtualAddress)
 		return nullptr;
@@ -259,7 +263,16 @@ void* PatchImport(HMODULE module, const char* dll, const char* func, void* repla
 	{
 		if (_stricmp((const char*)(base + imp->Name), dll) != 0)
 			continue;
-		auto names = (IMAGE_THUNK_DATA*)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+		// The names come from the import lookup table (OriginalFirstThunk). Some old linkers leave it
+		// out and keep the names only in FirstThunk, but by now the loader has overwritten that with
+		// the resolved addresses, so following them as name offsets would read wild memory. Without
+		// the lookup table the names are gone; leave this descriptor alone.
+		if (!imp->OriginalFirstThunk)
+		{
+			LogWarn("Imports from %s have no name table; can't hook %s there.", dll, func);
+			continue;
+		}
+		auto names = (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk);
 		auto iat = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
 		for (; names->u1.AddressOfData; names++, iat++)
 		{

@@ -819,7 +819,7 @@ int SoftShadows_PcssBuilt(SoftShadowsPcss* p)
 bool SoftShadows_Init()
 {
 	const char* S = "SoftShadows";
-	g_width = IniInt(S, "FilterWidth", 3);
+	g_width = IniInt(S, "FilterWidth", 4);
 	// 0 = off: the game keeps its own filter (the shaders are still rewritten, at width 1, so the
 	// menu can switch soft shadows on without a restart).
 	g_active = g_width != 0;

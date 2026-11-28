@@ -1,5 +1,5 @@
 // In-game menu: live tuning of the SSGI settings ([Menu] SSGIMenuKey, default F3). A status line
-// shows whether the passes are running (their GPU cost is in the F9 menu's "Frame times" list). The
+// shows whether the passes are running (their GPU cost is in the frame times list, # key). The
 // keys, drawing and saving are the shared menu engine's (core/menu.h).
 
 #include "common.h"
@@ -29,6 +29,7 @@ const core::MenuItem kItems[GS_COUNT] = {
 	{ "Temporal blend", "SSGI", "TemporalBlend", true },
 	{ "Radiance clamp", "SSGI", "RadianceClamp", true },
 	{ "History clamp", "SSGI", "HistoryClamp", true },
+	{ "Trace resolution", "SSGI", "QuarterResTrace", true },
 };
 const core::MenuDef kDef = { core::MENU_SSGI, "AC2 Shadow Overhaul - SSGI", "SSGI menu", "SSGIMenuKey", VK_F3, kItems, GS_COUNT, false, true };
 
@@ -38,7 +39,7 @@ const struct
 	const char* unit;
 	int decimals;
 } kFormat[GS_COUNT] = {
-	{ "", 0 }, { "", 0 }, { "", 2 }, { " m", 1 }, { " x height", 2 }, { " m", 2 }, { "", 0 }, { "", 0 }, { "", 2 }, { "", 1 }, { "", 2 },
+	{ "", 0 }, { "", 0 }, { "", 2 }, { " m", 1 }, { " x height", 2 }, { " m", 2 }, { "", 0 }, { "", 0 }, { "", 2 }, { "", 1 }, { "", 2 }, { "", 0 },
 };
 const char* const kViews[] = { "off", "GI light", "raw trace", "normals" };
 
@@ -72,6 +73,8 @@ protected:
 			snprintf(buf, n, "%s", v > 0.5f ? "ON" : "OFF");
 		else if (id == GS_VIEW)
 			snprintf(buf, n, "%s", kViews[(int)v & 3]);
+		else if (id == GS_QUARTER)
+			snprintf(buf, n, "%s", v > 0.5f ? "quarter" : "half");
 		else if (id == GS_HISTORY_CLAMP && v < 0.001f)
 			snprintf(buf, n, "off");
 		else
@@ -83,7 +86,7 @@ protected:
 	bool Change(int id, int dir) override
 	{
 		float v = GI_GetSetting(id);
-		if (id == GS_ON)
+		if (id == GS_ON || id == GS_QUARTER)
 			v = dir > 0 ? 1.0f : 0.0f;
 		else if (id == GS_VIEW)
 			v = (float)(((int)v + dir + 4) % 4);
@@ -112,8 +115,12 @@ protected:
 		bool running = lastSeen && now - lastSeen < 500;
 		if (GI_GetSetting(GS_ON) < 0.5f)
 			snprintf(buf, n, "off (the first setting turns it on)");
+		else if (st.pureDevice)
+			snprintf(buf, n, "unavailable: pure device (the camera can't be read)");
 		else if (st.failed)
-			snprintf(buf, n, "FAILED: could not create its textures (see AC2ShadowOverhaul.log)");
+			snprintf(buf, n, "FAILED: not supported on this GPU (see AC2ShadowOverhaul.log)");
+		else if (st.retrying)
+			snprintf(buf, n, "waiting: could not create its textures, trying again (see AC2ShadowOverhaul.log)");
 		else if (!running)
 			snprintf(buf, n, "not running: no opaque pass seen (in-game anti-aliasing on? menus?)");
 		else

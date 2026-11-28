@@ -83,7 +83,9 @@ lighting effects the 2009 renderer never had.
 - **Camera motion blur.** Turning and running blur the view along its motion, before bloom and tone
   mapping so the HUD stays sharp. Each pixel's motion comes from the game's depth and the camera's
   movement since the last frame, so near things streak more than far ones, and a depth-aware filter
-  keeps the edges of things in front correct. Nothing runs while the camera stands still.
+  keeps the edges of things in front correct. Ezio moves with the camera, so the blur fades out over
+  the first few metres (`NearFadeStart` / `NearFadeEnd`, 3 and 7 m) and he stays sharp while the
+  street behind him streaks. Nothing runs while the camera stands still.
 
 ### Everything
 
@@ -128,26 +130,14 @@ ImproveShadowMapResolution=1
 ```
 
 This mod doesn't change the shadow map size itself; it leaves that to EaglePatch+ so the two don't
-fight over the same setting. Without it, the shipped **High** preset still works, but shadows look
+fight over the same setting. Without it, the shipped settings still work, but shadows look
 softer and blurrier.
 
-## Presets
-
-Copy a row's values into `AC2ShadowOverhaul.ini`. The shipped values are **High**.
-
-| Preset | Distance | Splits | Casters | Detail | Width |
-|---|---|---|---|---|---|
-| Light | 2.0 | 1.0 | 10.0 | 10.0 | 2 |
-| Balanced | 3.0 | 2.0 | 10.0 | 10.0 | 4 |
-| **High** | 6.0 | 6.0 | 10.0 | 10.0 | 4 |
-
-Distance = `ShadowDistanceScale`, Splits = `ShadowCascadeSplitScale`, Casters =
-`ShadowCasterDistanceScale`, Detail = `DetailDrawDistanceScale`, Width = `[SoftShadows] FilterWidth`.
-
-- Use EaglePatch+'s `ImproveShadowMapResolution=1` (see above) with all of these presets, so the
-  larger distances stay sharp.
-- If the log shows "Render lists full", some distant shadows are being skipped; lower Casters/Detail
-  a little.
+The shipped shadow settings are `ShadowDistanceScale=1.0`, `ShadowCascadeSplitScale=6.0`,
+`ShadowCasterDistanceScale=10.0`, `DetailDrawDistanceScale=20.0` and `[SoftShadows] FilterWidth=4`.
+Each setting in `AC2ShadowOverhaul.ini` has a one-line comment, and the ones with a big effect on
+the picture or on performance say so. If the log shows "Render lists full", some distant shadows
+are being skipped; lower `ShadowCasterDistanceScale` / `DetailDrawDistanceScale` a little.
 
 ## In-game menus
 
@@ -165,7 +155,16 @@ opening one closes the other.
 **F12** (`[Menu] AllEffectsKey`) switches every effect off and back on at once, for a quick comparison
 with the vanilla game: shadows, AO, contact shadows, SSGI, the volumetrics, TAA and motion blur. Turning them back on
 restores whatever was on before, and it isn't saved. While everything is off a small note says so in
-the top-left corner. The menu keys and F12 are the only keys the mod uses while every menu is hidden.
+the top-left corner.
+
+**#** (`[Menu] FrameTimesKey`, 0xDE: the `#` key on a UK keyboard, `'` on a US one) shows or hides a
+list in the top-left corner of the GPU time each running effect takes (AO + contact shadows, SSGI,
+volumetrics, TAA, motion blur), their total, and the whole frame's time for scale. Whether it is
+shown is saved (`[Debug] ShowFrameTimes`, off by default), and the GPU times are measured only while
+it is shown. It measures the passes the effects add, not the extra work inside the game's own shaders
+(soft shadow filtering, the bigger shadow maps).
+
+The menu keys, F12 and # are the only keys the mod uses while every menu is hidden.
 
 | Key | Action (while a menu is shown) |
 |---|---|
@@ -182,11 +181,7 @@ tweaks, soft shadows, ambient occlusion and contact shadows off and back on for 
 with vanilla, and "All volumetric effects" in the F11 menu does the same for the fog and shafts.
 Soft shadow width 0 is the game's own filter; contact hardening only applies while soft shadows are
 on, and a change to its penumbra or widths rebuilds the shadow shaders a moment after the last key
-press (a short hitch). "Frame times" in the F9 menu (`[Debug] ShowFrameTimes`, off by default)
-shows a list in the top-left corner of the GPU time each running effect takes (AO + contact shadows,
-SSGI, volumetrics, TAA, motion blur), their total, and the whole frame's time for scale. It measures
-the passes the effects add, not the extra work inside the game's own shaders (soft shadow filtering,
-the bigger shadow maps). With `[Debug] FrameDump=1` the last entry of the F9
+press (a short hitch). With `[Debug] FrameDump=1` the last entry of the F9
 menu, "Frame dump", writes a frame dump (diagnostic); `[Debug] FrameDumpKey` can also give it a
 hotkey for debugging (off by default).
 
@@ -258,9 +253,9 @@ generate yourself from your own copy of the game; none of the game's code or dat
   other effect), and reports the jitter and history state to `src/core/scene`, which the other
   effects use for jitter-correct reconstruction and per-frame noise.
 - Motion blur (`src/mb`) runs at the first read of the scene colour, after TAA's resolve: every
-  pixel's motion is reprojected from the z/w target with last frame's camera, then a tile-max /
-  neighbour-max reconstruction filter (with jittered tile lookups and split sampling) blurs the
-  scene colour.
+  pixel's motion is reprojected from the z/w target with last frame's camera (and faded out over
+  the first metres of depth, where the followed figure is), then a tile-max / neighbour-max
+  reconstruction filter (with jittered tile lookups and split sampling) blurs the scene colour.
 - `src/crashlog.cpp` logs the faulting address, stack and address-space use when the game crashes.
 
 ## Disclaimer

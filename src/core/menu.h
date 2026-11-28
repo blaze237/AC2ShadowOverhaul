@@ -11,7 +11,7 @@
 //
 // Text is drawn with ID3DXFont from the d3dx9_42.dll the game already loads, just before Present,
 // on the back buffer through the device's vtable (the hooks pass those calls straight on while
-// g_fxPassthrough is set).
+// Fx_Passthrough() holds on the render thread, features.h).
 #pragma once
 
 #include <windows.h>

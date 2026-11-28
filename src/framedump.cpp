@@ -290,7 +290,7 @@ static std::unordered_map<void*, uint32_t> g_psHash;
 static std::unordered_map<void*, uint32_t> g_vsHash;
 // Soft shadows: shader handed to the game (rewritten) -> the game's original shader, used when
 // soft shadows are toggled off and for exporting the original bytecode, and the other variants
-// the menu switches to.
+// the menu switches to. Released when the game releases its shader (h_PsRelease).
 struct SoftSet
 {
 	IDirect3DPixelShader9* original = nullptr; // owned
@@ -314,6 +314,23 @@ static std::unordered_map<void*, SoftSet> g_softOriginal;
 // With the frame dump on: the game's own bytecode of every pixel shader we changed (soft shadows
 // and/or the AO output), so dumps export what the game shipped.
 static std::unordered_map<void*, std::vector<DWORD>> g_gameCode;
+// Shaders handed to the game that own something above (a SoftSet or game code) -> a number given
+// at creation, never reused. The Release hook (h_PsRelease) looks it up before the shader is
+// released and frees the entries only if it is unchanged afterwards: once the game's last
+// reference is gone the address can be handed out again, and a shader created there by another
+// thread in the meantime must keep its own entries.
+static std::unordered_map<void*, uint32_t> g_psSerial;
+static uint32_t g_psNextSerial = 0;
+// Guards g_softOriginal, g_gameCode and g_psSerial. Unlike g_lock it is never held across a call
+// into Direct3D or while taking another lock, so the Release hook, which runs on whichever thread
+// releases a shader and inside whatever locks that caller (or a wrapper's d3d9.dll) holds, can
+// always take it without risking a deadlock.
+static CRITICAL_SECTION g_shaderLock;
+struct ShaderLock
+{
+	ShaderLock() { EnterCriticalSection(&g_shaderLock); }
+	~ShaderLock() { LeaveCriticalSection(&g_shaderLock); }
+};
 // Pixel shaders (as the game knows them) that write the AO output; drawing anything else in the
 // opaque pass leaves the AO target undefined there, which gets logged.
 static std::unordered_map<void*, bool> g_aoOutput;
@@ -828,7 +845,7 @@ static std::vector<DWORD> ShaderCode(void* shader, bool vertex)
 	else
 	{
 		{
-			Lock l;
+			ShaderLock l;
 			auto it = g_gameCode.find(shader);
 			if (it != g_gameCode.end())
 				return it->second; // the game's original, not our rewrite
@@ -942,8 +959,9 @@ ORIG(CreatePixelShader, HRESULT, const DWORD*, IDirect3DPixelShader9**)
 ORIG(SetPixelShader, HRESULT, IDirect3DPixelShader9*)
 
 // Text overlays (menus, warnings) draw through the device vtable: pass their calls straight on.
+// Only on the thread that asked for it (features.h): a loading thread's calls are the game's.
 #define FX_PASSTHROUGH(name, ...) \
-	if (g_fxPassthrough) \
+	if (Fx_Passthrough()) \
 	return o_##name(dev, ##__VA_ARGS__)
 
 
@@ -1551,11 +1569,10 @@ static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const R
 
 	if (!g_capturing)
 	{
-		g_fxPassthrough = true;
+		FxPassthroughScope scope;
 		if (Tuning_Enabled())
 			Tuning_OnPresent(dev);
 		Fx_DrawOverlays(dev);
-		g_fxPassthrough = false;
 	}
 	HRESULT hr = o_Present(dev, a, b, w, r);
 
@@ -1816,7 +1833,7 @@ static HRESULT __stdcall h_SetSamplerState(IDirect3DDevice9* dev, DWORD sampler,
 static HRESULT __stdcall h_SetVertexShaderConstantF(IDirect3DDevice9* dev, UINT start, const float* v, UINT count)
 {
 	HRESULT hr = o_SetVertexShaderConstantF(dev, start, v, count);
-	if (!g_fxPassthrough)
+	if (!Fx_Passthrough())
 		Fx_AfterVertexConstants(dev, start, count);
 	return hr;
 }
@@ -1864,8 +1881,12 @@ static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIM
 // Creates a pixel shader with what the effects need added to it when it is part of the main opaque
 // pass (it writes the z/w target as oC1): the AO / contact shadow outputs and the SSGI bounce light,
 // both from one rewrite (litshader.h); otherwise as given. kind: 0 no AO output, 1 AO output = 0,
-// 2 AO output = indirect light. If the driver rejects the shader with both parts, each is tried on
-// its own before the game's code.
+// 2 AO output = indirect light. If the driver rejects the shader with both parts, AO's alone is
+// tried, then SSGI's with the AO outputs as zero (never SSGI's without them while AO is on); if
+// every one with the AO outputs was rejected, the outputs as zero alone (kind 1) before the game's
+// code. The game's own shader writes nothing to oC2 / oC3 while AO's targets are bound
+// there, so they would keep the light of a surface hidden behind it, and the AO composite would
+// take that away from this one.
 static LONG g_aoMatched = 0, g_aoZero = 0, g_aoFailed = 0;
 static HRESULT CreatePs(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixelShader9** out, int* kind, std::string* why)
 {
@@ -1879,8 +1900,14 @@ static HRESULT CreatePs(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixel
 	const uint32_t hash = HashShader(code);
 	LitParts tries[3] = { want, want, want };
 	tries[1].gi = false; // AO only
-	tries[2].ao = false; // SSGI only
+	if (want.ao)
+		tries[2].aoZero = true; // SSGI, AO's outputs as zero
+	else
+		tries[2].ao = false;    // SSGI only
 	std::string giWhy;
+	// A rewrite with the AO outputs was rejected; one with nothing but the zero outputs was (an
+	// unmatched AO-only rewrite is exactly that, so it isn't tried twice).
+	bool aoRejected = false, zeroRejected = false;
 	for (int t = 0; t < 3; t++)
 	{
 		std::vector<DWORD> lit;
@@ -1904,6 +1931,11 @@ static HRESULT CreatePs(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixel
 				Fx_NoteGiRewrite(hash, r.gi, giWhy);
 			return hr;
 		}
+		if (r.ao)
+		{
+			aoRejected = true;
+			zeroRejected |= !r.aoMatched && !r.gi;
+		}
 		if (r.gi)
 		{
 			static LONG failed = 0;
@@ -1912,13 +1944,35 @@ static HRESULT CreatePs(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixel
 		}
 		else if (InterlockedIncrement(&g_aoFailed) <= 10)
 			LogWarn("Ambient occlusion: the driver rejected the AO output for shader %08X (0x%08lX); using it without.", hash, hr);
+		if (t == 0 && r.gi)
+			giWhy = "the driver rejected it";
 		if (t == 0 && !(r.ao && r.gi))
 			break; // only one part applied: nothing smaller to try
-		if (t == 0)
-			giWhy = "the driver rejected it";
 	}
 	if (want.gi)
 		Fx_NoteGiRewrite(hash, false, giWhy);
+	// Last: the AO targets written as zero (nothing taken away there), the smallest change there is.
+	if (want.ao && aoRejected && !zeroRejected)
+	{
+		LitParts zero;
+		zero.zeroOnly = true;
+		std::vector<DWORD> lit;
+		LitRewriteResult r;
+		if (Lit_RewritePS(code, zero, lit, r))
+		{
+			HRESULT hr = o_CreatePixelShader(dev, lit.data(), out);
+			if (SUCCEEDED(hr))
+			{
+				if (kind)
+					*kind = 1;
+				if (why)
+					*why = "the driver rejected the full rewrite";
+				return hr;
+			}
+			if (InterlockedIncrement(&g_aoFailed) <= 10)
+				LogWarn("Ambient occlusion: the driver rejected even the zero AO outputs for shader %08X (0x%08lX); using the game's.", hash, hr);
+		}
+	}
 	return o_CreatePixelShader(dev, code, out);
 }
 
@@ -1944,6 +1998,94 @@ static IDirect3DPixelShader9* CreatePcss(IDirect3DDevice9* dev, const DWORD* cod
 		return nullptr;
 	}
 	return ps;
+}
+
+// ---- Pixel shader Release ----------------------------------------------------------------------
+// The variants in a SoftSet (and the game code kept for dumps) belong to the shader handed to the
+// game, so they go when the game lets go of it. The device has no call for that, so Release is
+// hooked on the pixel shader vtable: every pixel shader of the device shares it (the game's, our
+// variants, the effects' own passes). Under a wrapper d3d9.dll such as ReShade it is the vtable of
+// whatever objects the wrapper hands back, the same for all of them. A layer that hooked the slot
+// before us is called as the original; one that hooks it after us calls this as its original.
+//
+// Release returns the public reference count. At 0 the game holds no reference any more (D3D9
+// keeps a shader that is still bound alive by an internal reference until it is replaced, so this
+// is true even mid-frame), and our variants can be released: one bound in place of the game's
+// shader likewise stays alive until the next SetPixelShader. Our variants are never keys, so
+// releasing them comes back through here and only passes on; that happens outside g_shaderLock.
+//
+// The address stays the key (the game identifies its shader only by its pointer, and shaders have
+// no private data); the serial guards the moment after the original Release, when the address may
+// already belong to a new shader. h_CreatePixelShader still drops stale entries at a reused
+// address, for shaders whose Release this hook never sees (another vtable, or a caller holding
+// the original function).
+enum { PS_Release = 2 };
+typedef ULONG(__stdcall* PFN_PsRelease)(IDirect3DPixelShader9*);
+static PFN_PsRelease o_PsRelease;
+// Hooking was attempted (not retried after a failure). Only the first vtable seen is hooked, so
+// o_PsRelease is always its original; a shader of any other vtable (none is expected) is left to
+// the stale-address cleanup.
+static bool g_psVtblTried = false;
+
+static ULONG __stdcall h_PsRelease(IDirect3DPixelShader9* ps)
+{
+	// Read before releasing: until then the caller's reference keeps the shader alive, so an entry
+	// at this address is this shader's.
+	uint32_t serial = 0;
+	{
+		ShaderLock l;
+		auto it = g_psSerial.find(ps);
+		if (it != g_psSerial.end())
+			serial = it->second;
+	}
+	ULONG n = o_PsRelease(ps);
+	if (n != 0 || !serial)
+		return n;
+	SoftSet set;
+	bool haveSet = false;
+	{
+		ShaderLock l;
+		auto it = g_psSerial.find(ps);
+		if (it != g_psSerial.end() && it->second == serial)
+		{
+			g_psSerial.erase(it);
+			auto s = g_softOriginal.find(ps);
+			if (s != g_softOriginal.end())
+			{
+				set = std::move(s->second);
+				haveSet = true;
+				g_softOriginal.erase(s);
+			}
+			g_gameCode.erase(ps);
+		}
+	}
+	if (haveSet)
+		set.Release(); // `ps` itself (the handed shader) is skipped, it is the game's
+	return n;
+}
+
+// Hooks Release on `ps`'s vtable the first time a shader gets entries, before they are made (so
+// none is ever missed). Under g_shaderLock, so two threads can't both install it; the outcome of
+// the one attempt is returned in `attempt` (1 hooked, -1 failed, 0 not this time) to be logged
+// after the lock is left.
+static void HookPsRelease(IDirect3DPixelShader9* ps, int* attempt)
+{
+	*attempt = 0;
+	if (g_psVtblTried)
+		return;
+	g_psVtblTried = true;
+	void** vt = *(void***)ps;
+	*attempt = -1;
+	if (vt[PS_Release] == (void*)h_PsRelease)
+		return; // can't be ours on a first attempt; never chain to ourselves
+	// The original is stored before the slot is written (x86 keeps stores in order, and WriteMemory
+	// is an outside call the compiler can't move it past), so a thread that already sees the hook
+	// also sees where it leads.
+	o_PsRelease = (PFN_PsRelease)vt[PS_Release];
+	void* p = (void*)h_PsRelease;
+	if (!WriteMemory((uintptr_t)&vt[PS_Release], &p, sizeof(p)))
+		return;
+	*attempt = 1;
 }
 
 static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixelShader9** out)
@@ -2039,34 +2181,59 @@ static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD*
 			if (n <= 30)
 				LogInfo("Ambient occlusion: shader %08X gets no AO (%s).", h, aoWhy.c_str());
 		}
-		Lock l;
-		g_psHash[*out] = h;
-		// The address may belong to a shader the game released earlier: drop its stale data.
-		auto it = g_softOriginal.find(*out);
-		if (it != g_softOriginal.end())
 		{
-			it->second.Release();
-			g_softOriginal.erase(it);
+			Lock l;
+			g_psHash[*out] = h;
+			g_aoOutput[*out] = aoKind != 0;
+			core::Scene_OnCreatePixelShader(*out, code);
+			Fx_OnCreatePixelShader(*out, code);
 		}
-		g_gameCode.erase(*out);
-		g_aoOutput[*out] = aoKind != 0;
-		core::Scene_OnCreatePixelShader(*out, code);
-		Fx_OnCreatePixelShader(*out, code);
-		if (haveSet)
+		const bool keepCode = g_dumpEnabled && (haveSet || aoKind);
+		std::vector<DWORD> gameCode;
+		for (size_t i = 0; keepCode && i < (1u << 20); i++)
 		{
-			g_softOriginal[*out] = set;
-			g_softAny = true;
+			gameCode.push_back(code[i]);
+			if (code[i] == 0x0000FFFF)
+				break;
 		}
-		if (g_dumpEnabled && (haveSet || aoKind))
+		SoftSet stale;
+		bool haveStale = false;
+		int hookAttempt = 0;
 		{
-			std::vector<DWORD>& keep = g_gameCode[*out];
-			for (size_t i = 0; i < (1u << 20); i++)
+			ShaderLock l;
+			// The address may belong to a shader released earlier that the Release hook didn't see:
+			// drop its stale data (its variants are released below, outside the lock).
+			auto it = g_softOriginal.find(*out);
+			if (it != g_softOriginal.end())
 			{
-				keep.push_back(code[i]);
-				if (code[i] == 0x0000FFFF)
-					break;
+				stale = std::move(it->second);
+				haveStale = true;
+				g_softOriginal.erase(it);
 			}
+			g_gameCode.erase(*out);
+			g_psSerial.erase(*out);
+			if (haveSet || keepCode)
+			{
+				HookPsRelease(*out, &hookAttempt);
+				if (++g_psNextSerial == 0)
+					g_psNextSerial = 1; // 0 means "none" to the Release hook
+				g_psSerial[*out] = g_psNextSerial;
+			}
+			if (haveSet)
+			{
+				g_softOriginal[*out] = std::move(set);
+				g_softAny = true;
+			}
+			if (keepCode)
+				g_gameCode[*out] = std::move(gameCode);
 		}
+		if (haveStale)
+			stale.Release();
+		if (hookAttempt > 0)
+			LogInfo("Pixel shader Release hooked (at %s): a shader's soft shadow variants go when the game releases it.",
+				Where((void*)o_PsRelease).c_str());
+		else if (hookAttempt < 0)
+			LogWarn("Could not hook pixel shader Release; soft shadow variants are freed only when a shader's address is reused.");
 	}
 	return hr;
 }
@@ -2127,7 +2294,7 @@ static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelS
 		{
 			std::vector<DWORD> rebuild;
 			{
-				Lock l;
+				ShaderLock l;
 				auto it = g_softOriginal.find(ps);
 				if (it != g_softOriginal.end())
 				{
@@ -2149,23 +2316,28 @@ static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelS
 				SoftShadowsPcss p;
 				version = SoftShadows_PcssBuilt(&p);
 				IDirect3DPixelShader9* fresh = CreatePcss(dev, rebuild.data(), p, nullptr, nullptr);
-				Lock l;
-				auto it = g_softOriginal.find(ps);
-				if (it != g_softOriginal.end())
+				IDirect3DPixelShader9* old = nullptr; // released after the lock, like every Release here
 				{
-					SoftSet& set = it->second;
-					if (fresh)
+					ShaderLock l;
+					auto it = g_softOriginal.find(ps);
+					if (it != g_softOriginal.end())
 					{
-						if (set.pcss && set.pcss != set.handed)
-							set.pcss->Release();
-						set.pcss = fresh;
-						fresh = nullptr;
+						SoftSet& set = it->second;
+						if (fresh)
+						{
+							if (set.pcss && set.pcss != set.handed)
+								old = set.pcss;
+							set.pcss = fresh;
+							fresh = nullptr;
+						}
+						set.pcssVersion = version; // also when it failed: keep the old variant, don't retry every draw
+						IDirect3DPixelShader9* sub = set.pcss ? set.pcss : set.byWidth[width];
+						if (sub)
+							ps = sub;
 					}
-					set.pcssVersion = version; // also when it failed: keep the old variant, don't retry every draw
-					IDirect3DPixelShader9* sub = set.pcss ? set.pcss : set.byWidth[width];
-					if (sub)
-						ps = sub;
 				}
+				if (old)
+					old->Release(); // if it is still bound, the device keeps it alive until it isn't
 				if (fresh)
 					fresh->Release();
 			}
@@ -2318,7 +2490,9 @@ void FrameDump_Request()
 
 void FrameDump_Init(bool deviceHooksNeeded)
 {
-	bool dump = IniInt("Debug", "FrameDump", 1) != 0;
+	// Off unless asked for, as in the shipped ini: on, it also substitutes the game's depth buffers
+	// (FrameDumpDepth), which an older ini without [Debug] must not get by default.
+	bool dump = IniInt("Debug", "FrameDump", 0) != 0;
 	if (!dump)
 	{
 		LogInfo("Frame dump disabled.");
@@ -2336,6 +2510,7 @@ void FrameDump_Init(bool deviceHooksNeeded)
 	if (g_framesToCapture > 4)
 		g_framesToCapture = 4;
 	InitializeCriticalSection(&g_lock);
+	InitializeCriticalSection(&g_shaderLock);
 	InitExeRange();
 	LogD3D9Module();
 

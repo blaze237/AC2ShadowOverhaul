@@ -63,6 +63,8 @@ static const Shader kSsgi[] = {
 	{ "VS_Fullscreen", "vs_3_0", "kGiFullscreenVs" },
 	{ "PS_Radiance", "ps_3_0", "kGiRadiancePs" },
 	{ "PS_Trace", "ps_3_0", "kGiTracePs" },
+	{ "PS_TraceQuarter", "ps_3_0", "kGiTraceQuarterPs" },
+	{ "PS_Upsample", "ps_3_0", "kGiUpsamplePs" },
 	{ "PS_Temporal", "ps_3_0", "kGiTemporalPs" },
 	{ "PS_Blur", "ps_3_0", "kGiBlurPs" },
 	{ "PS_Coarse", "ps_3_0", "kGiCoarsePs" },

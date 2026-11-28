@@ -9,13 +9,20 @@
 //   - from frame 2: right before the post draw (after TAA's output when TAA is on), prep, tile max,
 //     neighbour max and the blur into the scene colour (colour channels only), the z/w target read
 //   - the game's state at the post draw is its own again
-//   - none while the camera stands still, on a camera cut, on the first frame after a Reset, or
+//   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the F6 menu,
+//     which saves it
+//   - none while the camera stands still (or moves too little to blur a pixel), on a camera cut, on the first frame after a Reset, or
 //     while the all-effects key (F12) has everything off
 //
-// Usage: AssassinsCreedIIGame.exe [taa | off]
+// Usage: AssassinsCreedIIGame.exe [taa | off | retry | pure]
 //   (default) motion blur alone
 //   taa       with TAA: the passes come after TAA's resolve and output
 //   off       [MotionBlur] StartEnabled=0: nothing is drawn
+//   retry     its render targets fail to create twice in a row (the mock runs out of video memory):
+//             no blur while it waits, the pause grows (60, then 120 frames), then it works again;
+//             a Reset ends a pause at once. (core::CreateRetry, the same for every effect.)
+//   pure      every effect on, the device a pure device: none of them draws anything, binds a
+//             target into the game's pass or jitters the scene (the camera can't be read)
 #include "e2e_common.h"
 #include <windows.h>
 #include <d3d9.h>
@@ -163,17 +170,24 @@ struct Game
 	}
 };
 
-static bool g_taa = false, g_off = false;
+static bool g_taa = false, g_off = false, g_retry = false, g_pure = false;
 
 int main(int argc, char** argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	g_taa = argc > 1 && !strcmp(argv[1], "taa");
 	g_off = argc > 1 && !strcmp(argv[1], "off");
-	printf("Motion blur end to end, %s\n", g_taa ? "with TAA" : g_off ? "switched off" : "alone");
-	E2EEffects fx;
+	g_retry = argc > 1 && !strcmp(argv[1], "retry");
+	g_pure = argc > 1 && !strcmp(argv[1], "pure");
+	printf("Motion blur end to end, %s\n",
+		g_taa     ? "with TAA"
+		: g_off   ? "switched off"
+		: g_retry ? "its targets failing for a while"
+		: g_pure  ? "every effect on a pure device"
+				  : "alone");
+	E2EEffects fx = g_pure ? E2EEffects::All() : E2EEffects();
 	fx.mb = true;
-	fx.taa = g_taa;
+	fx.taa = g_taa || g_pure;
 	if (!E2E_WriteIni(fx))
 		return 1;
 	E2E_SetIni("MotionBlur", "StartEnabled", g_off ? "0" : "1"); // E2E_WriteIni leaves it off for the other suites
@@ -192,7 +206,8 @@ int main(int argc, char** argv)
 	pp.EnableAutoDepthStencil = TRUE;
 	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
 	Game g;
-	if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g.dev)))
+	const DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING | (g_pure ? D3DCREATE_PUREDEVICE : 0);
+	if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, flags, &pp, &g.dev)))
 		return printf("CreateDevice failed\n"), 1;
 	PFN_MockGetLog getLog = MockExport<PFN_MockGetLog>("MockGetLog");
 	g.log = getLog ? getLog() : nullptr;
@@ -206,6 +221,9 @@ int main(int argc, char** argv)
 	g.dev->CreatePixelShader(psCode.data(), &g.ps);
 	g.dev->CreatePixelShader(psCode.data(), &g.postPs);
 
+	// The near fade the prep pass should get in c10: no blur within x m, 1 / (full blur depth - x).
+	// The shipped ini's 3 and 7 m to begin with.
+	float wantNear[2] = { 3.0f, 1.0f / (7.0f - 3.0f) };
 	auto checkFrame = [&](const Game::Tags& t, bool expectBlur, const char* what) {
 		MockLog& L = *g.log;
 		std::vector<size_t> passes;
@@ -228,6 +246,9 @@ int main(int argc, char** argv)
 			CHECK(n && !strcmp(n, order[k]), "%s: pass %d is %s (expected %s)", what, k, n ? n : "?", order[k]);
 		}
 		CHECK(L.draws[passes[0]].tex[0] == g.t6, "%s: the prep pass doesn't read the z/w target", what);
+		const float* nearC = L.draws[passes[0]].psConst[10];
+		CHECK(nearC[0] == wantNear[0] && fabsf(nearC[1] - wantNear[1]) < 1e-6f, "%s: the prep pass's near fade (c10) is %g, %g (expected %g, %g)", what,
+			nearC[0], nearC[1], wantNear[0], wantNear[1]);
 		const MockDraw& rec = L.draws[passes.back()];
 		CHECK(rec.rt[0] == g.s2 && rec.colorWrite == 7, "%s: the blur doesn't write the scene colour's colour channels", what);
 		if (g_taa)
@@ -244,6 +265,94 @@ int main(int argc, char** argv)
 
 	const bool on = !g_off;
 	double eye = 93.5;
+
+	if (g_retry)
+	{
+		PFN_MockFailRenderTargets failRts = MockExport<PFN_MockFailRenderTargets>("MockFailRenderTargets");
+		if (!failRts)
+			return printf("the mock d3d9.dll has no MockFailRenderTargets\n"), 1;
+		// Frames until the blur is back, at most `limit` (-1: never).
+		auto framesUntilBlur = [&](int limit) {
+			for (int f = 1; f <= limit; f++)
+			{
+				eye += 0.05;
+				Game::Tags t = g.Frame(eye);
+				if (E2E_CountPasses(g.log, t.opaque, t.hud + 1).n[FX_MB])
+				{
+					checkFrame(t, true, "the first frame blurred again");
+					return f;
+				}
+			}
+			return -1;
+		};
+		printf("== the first two attempts fail\n");
+		eye += 0.05;
+		checkFrame(g.Frame(eye), false, "frame 1 (no camera to compare with)");
+		failRts(2);
+		eye += 0.05;
+		checkFrame(g.Frame(eye), false, "frame 2 (its targets can't be created)");
+		// Tried again 60 frames after the first failure (fails again), then 120 after that (works).
+		int n = framesUntilBlur(400);
+		CHECK(n == 180, "blurring again %d frames after the first failure (expected 180: a pause of 60, then 120)", n);
+		CHECK(E2E_LogCount("Motion blur: could not create its render targets (0x8876017C); trying again in 60 frames") == 1,
+			"the first failure wasn't logged with its pause");
+		CHECK(E2E_LogCount("Motion blur: could not create its render targets (0x8876017C); trying again in 120 frames") == 1,
+			"the second failure wasn't logged with a longer pause");
+		CHECK(E2E_LogCount("Motion blur: resources created after 2 failed attempts") == 1, "the recovery wasn't logged");
+		for (int f = 0; f < 3; f++)
+		{
+			eye += 0.05;
+			checkFrame(g.Frame(eye), true, "after the recovery");
+		}
+
+		printf("== a Reset ends the pause\n");
+		CHECK(SUCCEEDED(g.dev->Reset(&pp)), "Reset failed");
+		g.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g.bb);
+		eye += 0.05;
+		checkFrame(g.Frame(eye), false, "frame after Reset");
+		failRts(1);
+		eye += 0.05;
+		checkFrame(g.Frame(eye), false, "second frame after Reset (its targets can't be created)");
+		CHECK(E2E_LogCount("Motion blur: could not create its render targets") == 3, "the failure after the Reset wasn't logged");
+		CHECK(SUCCEEDED(g.dev->Reset(&pp)), "Reset failed");
+		g.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g.bb);
+		eye += 0.05;
+		checkFrame(g.Frame(eye), false, "frame after the second Reset");
+		eye += 0.05;
+		checkFrame(g.Frame(eye), true, "second frame after the second Reset (tried again at once)");
+
+		CHECK(E2E_Log().find("Motion blur disabled") == std::string::npos, "motion blur disabled itself for good: see the log");
+		printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
+		return g_failures ? 1 : 0;
+	}
+
+	if (g_pure)
+	{
+		printf("== a pure device: every effect stands down\n");
+		size_t from = g.log->draws.size();
+		std::vector<Game::Tags> frames;
+		for (int f = 0; f < 5; f++)
+		{
+			eye += 0.05;
+			frames.push_back(g.Frame(eye));
+		}
+		E2EPassCount c = E2E_CountPasses(g.log, from, g.log->draws.size());
+		CHECK(c.Effects() == 0, "%d effect passes drawn on a pure device (shared %d, AO %d, SSGI %d, volumetrics %d, TAA %d, motion blur %d)",
+			c.Effects(), c.n[FX_SHARED], c.n[FX_AO], c.n[FX_SSGI], c.n[FX_VOL], c.n[FX_TAA], c.n[FX_MB]);
+		for (const Game::Tags& t : frames)
+		{
+			const MockDraw& d = g.log->draws[t.opaque];
+			CHECK(d.rt[2] == nullptr && d.rt[3] == nullptr, "an effect bound its targets into the game's opaque pass");
+			CHECK(d.c255[0] == 0 && d.c255[1] == 0, "the scene was jittered (TAA) on a pure device");
+		}
+		CHECK(E2E_LogCount("The device is a pure device") == 1, "the pure device wasn't logged");
+		CHECK(E2E_LogCount("camera found") == 0, "the camera was read on a pure device");
+		CHECK(E2E_LogCount("without camera matrices") == 0, "an effect kept looking for the camera (skipped frames logged)");
+		CHECK(E2E_LogCount("targets created") == 0,
+			"an effect made its render targets on a pure device");
+		printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
+		return g_failures ? 1 : 0;
+	}
 	printf("== frames, the camera moving\n");
 	for (int f = 0; f < 5; f++)
 	{
@@ -257,6 +366,9 @@ int main(int argc, char** argv)
 
 	printf("== the camera standing still\n");
 	checkFrame(g.Frame(eye), false, "still camera");
+	// A tiny drift, as AC2's camera has while standing: far below a pixel of blur anywhere, so no passes.
+	eye += 1e-6;
+	checkFrame(g.Frame(eye), false, "camera drifting a millionth of a metre");
 	eye += 0.05;
 	checkFrame(g.Frame(eye), on, "moving again");
 
@@ -289,6 +401,57 @@ int main(int argc, char** argv)
 	eye += 0.05;
 	checkFrame(g.Frame(eye), on, "back on (F12)");
 	CHECK(E2E_LogCount("every effect back as it was") == 1, "turning everything back on wasn't logged");
+
+	// Switched on in its menu while F12 has everything off, motion blur stays on when F12 brings the
+	// rest back (the key's snapshot from before is older than that and mustn't switch it off again).
+	printf("== switched on in the menu while F12 has everything off\n");
+	auto press = [&](int vk) { // held for one Present, where the keys are polled
+		g_keys[vk] = true;
+		eye += 0.05;
+		g.Frame(eye);
+		g_keys[vk] = false;
+		eye += 0.05;
+		g.Frame(eye);
+	};
+	press(VK_F12);
+	CHECK(E2E_LogCount("every effect off (vanilla)") == 2, "the all-effects key didn't switch everything off again");
+	press(VK_F6);
+	press('1');
+	press(VK_RIGHT);
+	CHECK(E2E_LogCount("Menu: Motion blur = ON") == 1, "the menu didn't switch motion blur on");
+	press(VK_F6);
+	eye += 0.05;
+	const bool taaRun = g_taa;
+	g_taa = false; // TAA is still off with the rest, so there is no TAA output to follow
+	checkFrame(g.Frame(eye), true, "switched on in the menu, everything else still off");
+	g_taa = taaRun;
+	press(VK_F12);
+	CHECK(E2E_LogCount("every effect back as it was") == 2, "the all-effects key didn't bring everything back");
+	eye += 0.05;
+	checkFrame(g.Frame(eye), true, "back on (F12) after the menu switched it on");
+
+	// The near fade's two items (6 and 7): the start up a step, the end down one; the prep pass gets
+	// them at once, and they are saved a second after the last change.
+	printf("== the near fade from the menu\n");
+	press(VK_F6);
+	press('6');
+	press(VK_RIGHT);
+	press('7');
+	press(VK_LEFT);
+	press(VK_F6);
+	CHECK(E2E_LogCount("Menu: Near fade: no blur within = 3.5 m") == 1, "the menu didn't raise the near fade's start");
+	CHECK(E2E_LogCount("Menu: Near fade: full blur beyond = 6.5 m") == 1, "the menu didn't lower the near fade's end");
+	wantNear[0] = 3.5f;
+	wantNear[1] = 1.0f / (6.5f - 3.5f);
+	eye += 0.05;
+	checkFrame(g.Frame(eye), true, "after changing the near fade");
+	Sleep(1100);
+	eye += 0.05;
+	g.Frame(eye); // the menu saves at this Present
+	char saved[2][32];
+	GetPrivateProfileStringA("MotionBlur", "NearFadeStart", "", saved[0], sizeof(saved[0]), E2E_INI);
+	GetPrivateProfileStringA("MotionBlur", "NearFadeEnd", "", saved[1], sizeof(saved[1]), E2E_INI);
+	CHECK(!strcmp(saved[0], "3.5") && !strcmp(saved[1], "6.5"), "the near fade wasn't saved (NearFadeStart=%s, NearFadeEnd=%s)", saved[0], saved[1]);
 
 	CHECK(E2E_Log().find("Motion blur disabled") == std::string::npos, "motion blur disabled itself: see the log");
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);

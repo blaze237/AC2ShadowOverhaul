@@ -16,6 +16,12 @@
 //     where no normal was found; every shader with the ambient cube and the light found must have
 //     its normal found. The rewrite with the SSGI bounce light too (as the plugin makes it with both
 //     on) must write the same normal.
+//  6. the zero-only rewrite (LitParts::zeroOnly, what the plugin creates when the driver rejects
+//     the full one) must be the shader token for token plus "def Ka" and "mov oC2 / oC3, Ka.x",
+//     disassemble, give the same oC0 / oC1 bit for bit, and write oC2 = oC3 = 0.
+//  7. SSGI with the AO outputs as zero (LitParts::aoZero, tried when the driver rejects the ones
+//     carrying AO's light) must, wherever both parts apply, give the full rewrite's oC0 / oC1 bit
+//     for bit and write oC2 = oC3 = 0.
 // The same for the contact hardening variant of the soft shadow rewrite, which must also leave
 // the lighting rewrite room: the same match as without it, both parts (AO and SSGI) still fitting,
 // and the stacked shader within ps_3_0's 512 instruction slots.
@@ -27,6 +33,7 @@
 #include <math.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 struct Blob
 {
@@ -326,7 +333,7 @@ static void OctDecode(float ex, float ey, float n[3])
 		n[k] /= l;
 }
 
-static int g_normalShaders = 0, g_normalMissing = 0;
+static int g_normalShaders = 0, g_normalMissing = 0, g_zeroGiShaders = 0;
 
 // Checks one input program (the game's shader, possibly soft-shadow rewritten).
 static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& failed, bool count = false)
@@ -355,6 +362,65 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 	const core::ShaderConstant* lm = vars.Find("g_WorldLightMapSampler", core::RS_SAMPLER);
 	const core::ShaderConstant* cloud = vars.Find("g_CloudShadowSampler", core::RS_SAMPLER);
 
+	// The zero-only rewrite (the plugin's last resort when the driver rejects the full one): the
+	// shader exactly as it was plus "def Ka" (x = 0) and "mov oC2, Ka.x ; mov oC3, Ka.x", nothing
+	// else. Checked here token by token; its outputs are checked with the others below.
+	std::vector<DWORD> zeroOut;
+	std::string zeroErr;
+	{
+		LitParts zp;
+		zp.zeroOnly = true;
+		LitRewriteResult zr;
+		std::string ztext;
+		std::vector<Inst> zi;
+		size_t zEnd = 0;
+		if (!Lit_RewritePS(code.data(), zp, zeroOut, zr) || !zr.ao || zr.aoMatched || zr.gi || zr.normal)
+			zeroErr = "zero-only rewrite refused";
+		else if (!Disassemble(zeroOut, ztext) || ztext.find("error") != std::string::npos)
+			zeroErr = "zero-only disassembly failed";
+		else if (!Parse(zeroOut.data(), zi, zEnd))
+			zeroErr = "zero-only rewrite unparsable";
+		else
+		{
+			const int K = g_aoLastLayout.constReg;
+			auto isKx = [&](DWORD s) {
+				if (RegType(s) != REG_CONST || RegNum(s) != K || SrcMod(s) != 0)
+					return false;
+				for (int k = 0; k < 4; k++)
+					if (SwzComp(s, k) != 0)
+						return false;
+				return true;
+			};
+			std::vector<DWORD> stripped(1, zeroOut[0]);
+			int defs = 0, movs = 0;
+			for (const Inst& in : zi)
+			{
+				const DWORD d = in.len ? zeroOut[in.pos + 1] : 0;
+				if (in.op == OP_DEF && in.len == 5 && RegType(d) == REG_CONST && RegNum(d) == K && zeroOut[in.pos + 2] == FloatBits(0.0f))
+				{
+					defs++;
+					continue;
+				}
+				if (in.op == OP_MOV && in.len == 2 && RegType(d) == REG_COLOROUT && (RegNum(d) == 2 || RegNum(d) == 3) &&
+					DstMask(d) == 0xF && isKx(zeroOut[in.pos + 2]))
+				{
+					movs++;
+					continue;
+				}
+				stripped.insert(stripped.end(), zeroOut.begin() + in.pos, zeroOut.begin() + in.pos + 1 + in.len);
+			}
+			stripped.push_back(0x0000FFFF);
+			if (defs != 1 || movs != 2 || zEnd != endPos + 6 + 3 + 3 || stripped.size() != endPos + 1 ||
+				!std::equal(stripped.begin(), stripped.end(), code.begin()))
+				zeroErr = "zero-only rewrite changed more than the zero outputs";
+		}
+	}
+	if (!zeroErr.empty())
+	{
+		failed = true;
+		return "FAILED (" + zeroErr + ")";
+	}
+
 	// With the SSGI part as well (its own temps come first, so the normal's register moves).
 	std::vector<DWORD> merged;
 	{
@@ -364,7 +430,33 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 		if (L.normal && (!Lit_RewritePS(code.data(), both, merged, mr) || !mr.normal))
 			merged.clear();
 	}
-	int trials = 0, mism = 0, indBad = 0, cutBad = 0, zeroBad = 0, sunBad = 0, cloudBad = 0, normalBad = 0, normalTrials = 0, mergedBad = 0;
+	// SSGI with the AO outputs as zero (LitParts::aoZero, what the plugin creates when the driver
+	// rejected the rewrites carrying AO's light): where both parts apply, the same colour and depth
+	// as the full rewrite, bit for bit, and oC2 = oC3 = 0 written.
+	std::vector<DWORD> fullGi, zeroGi;
+	std::string zeroGiErr;
+	{
+		LitParts both, zg;
+		both.ao = both.gi = true;
+		zg.gi = zg.aoZero = true;
+		LitRewriteResult fr, zr;
+		std::string ztext;
+		if (!Lit_RewritePS(code.data(), both, fullGi, fr) || !fr.gi)
+			fullGi.clear();
+		else if (!Lit_RewritePS(code.data(), zg, zeroGi, zr) || !zr.ao || zr.aoMatched || !zr.gi || zr.normal)
+			zeroGiErr = "SSGI with zero AO outputs refused or incomplete";
+		else if (!Disassemble(zeroGi, ztext) || ztext.find("error") != std::string::npos)
+			zeroGiErr = "SSGI with zero AO outputs: disassembly failed";
+		if (count && !zeroGi.empty())
+			g_zeroGiShaders++;
+	}
+	if (!zeroGiErr.empty())
+	{
+		failed = true;
+		return "FAILED (" + zeroGiErr + ")";
+	}
+	int trials = 0, mism = 0, indBad = 0, cutBad = 0, zeroBad = 0, sunBad = 0, cloudBad = 0, normalBad = 0, normalTrials = 0, mergedBad = 0,
+	    zeroOnlyBad = 0, zeroGiBad = 0;
 	float normalWorst = 0;
 	// The normal must be found in every shader with the light found and the ambient cube here.
 	const bool normalMissing = matched && amb && !L.normal;
@@ -414,6 +506,30 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 			return "interpreter (rewritten): " + err;
 		if (memcmp(a.oC[0], b.oC[0], 16) || memcmp(a.oC[1], b.oC[1], 16) || !b.written[2] || !b.written[3])
 			mism++;
+		{
+			// The zero-only rewrite: the game's colour and depth bit for bit, oC2 = oC3 = 0 written.
+			Outputs zo;
+			if (!Run(zeroOut, in, zo, err))
+				return "interpreter (zero-only): " + err;
+			bool nonZero = false;
+			for (int k = 0; k < 4; k++)
+				nonZero |= zo.oC[2][k] != 0 || zo.oC[3][k] != 0;
+			if (memcmp(a.oC[0], zo.oC[0], 16) || memcmp(a.oC[1], zo.oC[1], 16) || !zo.written[2] || !zo.written[3] || nonZero)
+				zeroOnlyBad++;
+		}
+		if (!zeroGi.empty())
+		{
+			Outputs f, zg;
+			if (!Run(fullGi, in, f, err))
+				return "interpreter (AO + SSGI): " + err;
+			if (!Run(zeroGi, in, zg, err))
+				return "interpreter (SSGI, zero AO): " + err;
+			bool nonZero = false;
+			for (int k = 0; k < 4; k++)
+				nonZero |= zg.oC[2][k] != 0 || zg.oC[3][k] != 0;
+			if (memcmp(f.oC[0], zg.oC[0], 16) || memcmp(f.oC[1], zg.oC[1], 16) || !zg.written[2] || !zg.written[3] || nonZero)
+				zeroGiBad++;
+		}
 		if (matched)
 		{
 			// The term found at the combine: zeroing it must remove exactly oC2 from the colour.
@@ -521,7 +637,7 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 							b.oC[3][1] != 0 || b.oC[3][2] != 0 || b.oC[3][3] != 0))
 			zeroBad++;
 	}
-	char buf[200];
+	char buf[256];
 	// Shaders with an if (an omni light) add that light into the same register as the shadowed sun
 	// before the combine, so there oC3 also holds the omni light: noted, not a failure.
 	bool branches = false;
@@ -531,14 +647,14 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 	if (branches)
 		cloudBad = 0;
 	if (mism || indBad || cutBad || zeroBad || sunBad || cloudBad || normalBad || normalMissing || (L.normal && !normalTrials) || mergedBad ||
-		(L.normal && merged.empty()) || !trials)
+		(L.normal && merged.empty()) || zeroOnlyBad || zeroGiBad || !trials)
 	{
 		failed = true;
 		snprintf(buf, sizeof(buf),
 			"FAILED (%d trials: %d changed oC0/oC1, %d term / %d ambient / %d sun / %d cloud mismatches (worst %g), %d non-zero, "
-			"%d normal mismatches (worst %g), %d with SSGI%s%s)",
-			trials, mism, cutBad, indBad, sunBad, cloudBad, worst, zeroBad, normalBad, normalWorst, mergedBad, normalMissing ? ", NORMAL NOT FOUND" : "",
-			L.normal && merged.empty() ? ", NO NORMAL WITH SSGI" : "");
+			"%d normal mismatches (worst %g), %d with SSGI, %d zero-only, %d SSGI + zero%s%s)",
+			trials, mism, cutBad, indBad, sunBad, cloudBad, worst, zeroBad, normalBad, normalWorst, mergedBad, zeroOnlyBad, zeroGiBad,
+			normalMissing ? ", NORMAL NOT FOUND" : "", L.normal && merged.empty() ? ", NO NORMAL WITH SSGI" : "");
 		return buf;
 	}
 	char nbuf[64] = "";
@@ -633,7 +749,7 @@ int main(int argc, char** argv)
 	} while (FindNextFileA(h, &fd));
 	FindClose(h);
 	printf("\n%d shaders: %d with the indirect and sun light found (%d of them with the shading normal, %d missing it), %d writing "
-		   "oC2 = oC3 = 0, %d with failures\n",
-		shaders, matchedCount, g_normalShaders, g_normalMissing, zeroCount, failures);
+		   "oC2 = oC3 = 0, %d checked with SSGI + zero AO outputs, %d with failures\n",
+		shaders, matchedCount, g_normalShaders, g_normalMissing, zeroCount, g_zeroGiShaders, failures);
 	return failures ? 3 : 0;
 }

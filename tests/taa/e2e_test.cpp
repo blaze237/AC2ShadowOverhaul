@@ -300,7 +300,7 @@ int Main()
 			late.n[FX_TAA]);
 		CHECK(late.Effects() == late.n[FX_TAA] && E2E_CountPasses(&L, t.post, t.hud + 1).Effects() == 0, "%s: other passes after the main pass", what);
 		E2EPassCount main = E2E_CountPasses(&L, t.opaque, t.transparent);
-		int wantAo = g_all ? 4 : 0, wantGi = g_all ? 6 : 0, wantShared = g_all ? 1 : 0;
+		int wantAo = g_all ? 4 : 0, wantGi = g_all ? 7 : 0, wantShared = g_all ? 1 : 0;
 		CHECK(main.n[FX_AO] == wantAo && main.n[FX_SSGI] == wantGi && main.n[FX_SHARED] == wantShared &&
 				early.Effects() == wantAo + wantGi + wantShared,
 			"%s: %d AO, %d SSGI and %d shared geometry prep passes at the end of the main pass (expected %d, %d, %d), %d effect passes "

@@ -176,7 +176,11 @@ static void SetCascades(float distanceScale, float splitScale)
 {
 	kRangeMax[0] = kVanillaMax[0] * distanceScale;
 	for (int i = 1; i < 4; i++)
-		kRangeMax[i] = fminf(kVanillaMax[i] * splitScale, kRangeMax[i - 1]); // kept ordered, as shadows.cpp does
+	{
+		// As shadows.cpp does: at most half the next split out, never inside the game's own value.
+		const float asked = kVanillaMax[i] * splitScale, cap = kRangeMax[i - 1] * 0.5f;
+		kRangeMax[i] = asked > cap ? fmaxf(cap, fminf(fminf(kVanillaMax[i], asked), kRangeMax[i - 1])) : asked;
+	}
 	for (int i = 0; i < 3; i++)
 		kRangeMin[i] = kRangeMax[i + 1];
 	kRangeMin[3] = 0;

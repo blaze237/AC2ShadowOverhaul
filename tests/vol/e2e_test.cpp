@@ -207,12 +207,18 @@ int main(int argc, char** argv)
 
 	auto vsCode = Compile(kGameVs, "vs_3_0");
 	auto litCode = Compile(kLitPs, "ps_3_0");
+	// The world's materials name their parameters Layer0...; kLitPs as it is stands for a character's.
+	std::string worldSrc = kLitPs;
+	worldSrc.replace(worldSrc.find("sampler2D g_ShadowSampler"), 0, "float4 Layer0Color_1 : register(c128); ");
+	worldSrc.replace(worldSrc.find("acc * s"), 7, "acc * s * Layer0Color_1");
+	auto worldCode = Compile(worldSrc.c_str(), "ps_3_0");
 	auto otherCode = Compile(kOtherPs, "ps_3_0");
 	auto casterCode = Compile(kCasterPs, "ps_3_0");
 	IDirect3DVertexShader9* gameVs;
-	IDirect3DPixelShader9 *litPs, *skyPs, *transPs, *postPs, *casterPs;
+	IDirect3DPixelShader9 *characterPs, *litPs, *skyPs, *transPs, *postPs, *casterPs;
 	dev->CreateVertexShader(vsCode.data(), &gameVs);
-	dev->CreatePixelShader(litCode.data(), &litPs);
+	dev->CreatePixelShader(litCode.data(), &characterPs);
+	dev->CreatePixelShader(worldCode.data(), &litPs);
 	dev->CreatePixelShader(otherCode.data(), &skyPs);
 	dev->CreatePixelShader(otherCode.data(), &transPs);
 	dev->CreatePixelShader(otherCode.data(), &postPs);
@@ -283,6 +289,12 @@ int main(int argc, char** argv)
 		dev->SetTexture(14, cloudTex);
 		dev->SetTexture(15, atlasTex);
 		dev->SetRenderTarget(1, zw);
+		// Characters drawn first, with the other sun colour the game gives them.
+		const float characterSun[4] = { 0.6260963f, 0.5647143f, 0.4849178f, 0 };
+		dev->SetPixelShaderConstantF(53, characterSun, 1);
+		dev->SetPixelShader(characterPs);
+		dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+		dev->SetPixelShaderConstantF(53, sunC + 4, 1);
 		dev->SetPixelShader(litPs);
 		for (int i = 0; i < 3; i++)
 			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
@@ -318,7 +330,7 @@ int main(int argc, char** argv)
 	int sky = -1, trans = -1, post = -1, lastOpaque = -1;
 	std::vector<int> ours, others[FX_COUNT]; // others: the other effects' passes
 	std::string sequence;
-	IDirect3DPixelShader9* gamePs[] = { litPs, skyPs, transPs, postPs, casterPs };
+	IDirect3DPixelShader9* gamePs[] = { characterPs, litPs, skyPs, transPs, postPs, casterPs };
 	for (int i = 0; i < (int)d.size(); i++)
 	{
 		const char* name = OurName(d[i]);
@@ -365,6 +377,8 @@ int main(int argc, char** argv)
 		Check(Near(c[4], &eyeC[0], 3, 1e-4f), "camera position recovered from the matrices");
 		Check(Near(c[5], &r.x, 3, 1e-3f) && Near(c[6], &u.x, 3, 1e-3f) && Near(c[7], &f.x, 3, 1e-3f), "camera axes recovered");
 		Check(Near(c[21], &sun.x, 3, 1e-4f), "sun direction (normalised) from g_ShadowedDirect");
+		const float expSun[3] = { sunC[4] * 0.30f, sunC[5] * 0.30f, sunC[6] * 0.30f };
+		Check(Near(c[22], expSun, 3, 1e-4f), "sun colour from the world's materials, not from the character drawn first");
 		Check(first.tex[0] == zwTex, "the game's z/w texture is sampled as depth");
 		if (!fogOff)
 		{
@@ -376,7 +390,7 @@ int main(int argc, char** argv)
 					c[19][2] == 1.0f && Near(c[20], cloudUV, 4, 1e-5f),
 				"cascades, bias, fade and cloud shadows from the game's constants");
 			Check(first.tex[1] == atlasTex && first.tex[2] == cloudTex, "the game's shadow atlas and cloud shadow texture are sampled");
-			Check(fabsf(c[24][0] - 0.0012f) < 1e-6f && fabsf(c[23][0] - fogColor[0] * 0.25f) < 1e-5f, "fog density and ambient colour from the ini / game");
+			Check(fabsf(c[24][0] - 0.0012f) < 1e-6f && fabsf(c[23][0] - fogColor[0] * 0.20f) < 1e-5f, "fog density and ambient colour from the ini / game");
 			// Sky occlusion: the ini's strength (the sun is high: all of it) and the cover height scale,
 			// sun height / atlas units per metre.
 			const float coverScale = sun.z / -nearFar[0];
@@ -419,9 +433,9 @@ int main(int argc, char** argv)
 			"the geometry prep AO and SSGI share runs once, before both");
 		Check(others[FX_AO].size() == 4 && within(others[FX_AO], lastOpaque, sky),
 			"ambient occlusion (4 passes) runs after the opaque pass and before the sky");
-		Check(others[FX_SSGI].size() == 6 && within(others[FX_SSGI], lastOpaque, sky) && !others[FX_AO].empty() &&
+		Check(others[FX_SSGI].size() == 7 && within(others[FX_SSGI], lastOpaque, sky) && !others[FX_AO].empty() &&
 				others[FX_SSGI].front() > others[FX_AO].back(),
-			"SSGI (6 passes) runs after the ambient occlusion and before the sky");
+			"SSGI (7 passes) runs after the ambient occlusion and before the sky");
 		Check(!ours.empty() && within(others[FX_TAA], ours.back(), post),
 			"the TAA resolve runs after ours, before the post-processing reads the scene");
 	}

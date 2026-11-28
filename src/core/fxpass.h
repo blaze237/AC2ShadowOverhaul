@@ -98,4 +98,33 @@ struct RenderTarget
 	void Release();
 };
 
+// Creating render targets or a state block can fail for a while and then work again: video memory
+// runs short after an alt-tab or a resolution change, and the game is a 32-bit process. So an effect
+// doesn't give up for good on such a failure: it releases what it made, and tries again after a
+// pause that grows with each failure in a row (kFirstWait frames, doubling up to kMaxWait, about
+// half a minute at 60 fps), so a lasting shortage doesn't cost a creation attempt (and a log line)
+// every frame. A success or a device Reset starts afresh. What can't get better (missing caps,
+// shaders the driver won't create) still switches the effect off for good, as before.
+//
+// Counted in presented frames (Scene().frame): nothing is retried while the game presents nothing,
+// and the end-to-end tests can step through the pause.
+class CreateRetry
+{
+public:
+	enum { kFirstWait = 60, kMaxWait = 1920 };
+	explicit CreateRetry(const char* effect) : m_effect(effect) {}
+	bool Due() const; // the resources may be created now (no failure, or its pause is over)
+	// Logs the failure (only the first few of a run, so a lasting shortage doesn't fill the log) and
+	// starts the pause. The caller releases what it made.
+	void Failed(const char* what, HRESULT hr);
+	void Succeeded(); // logs a recovery after failures
+	void Reset() { m_failures = 0; } // after a device Reset: video memory is freed, try at once
+	bool Waiting() const { return m_failures != 0; } // the last attempt failed (for the menus' status)
+
+private:
+	const char* m_effect;
+	unsigned m_failures = 0; // in a row
+	unsigned m_retryFrame = 0;
+};
+
 } // namespace core

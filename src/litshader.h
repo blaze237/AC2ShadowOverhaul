@@ -19,6 +19,15 @@ struct LitParts
 {
 	bool ao = false; // AO / contact shadow outputs oC2, oC3
 	bool gi = false; // SSGI bounce light
+	// The AO outputs as zero only ("def Ka ; mov oC2, Ka.x ; mov oC3, Ka.x", nothing else; implies
+	// ao, excludes gi): the last resort when the driver rejected the full rewrite. The main pass has
+	// AO's targets bound as RT2 / RT3, so a shader that writes nothing there would leave them holding
+	// a hidden surface's light, which the AO composite would then take away from this one.
+	bool zeroOnly = false;
+	// The AO outputs as zero, with SSGI's part still added where it applies: what the plugin tries
+	// when the driver rejected the rewrites carrying AO's light, so the bounce light isn't given up
+	// for AO and the AO targets still get written.
+	bool aoZero = false;
 };
 
 struct LitRewriteResult
@@ -33,5 +42,7 @@ struct LitRewriteResult
 
 // Rewrites `code` (the game's shader, possibly already rewritten for soft shadows) with the parts
 // asked for that apply to it. Returns false (out untouched) if none does. Shaders that don't write
-// the z/w target (oC1) are never changed.
+// the z/w target (oC1) are never changed, nor (for the AO part, zeroOnly included) ones that
+// already write oC2 or above. Where AO's light can't be carried (not found, no free temp register),
+// the AO outputs are still written, as zero.
 bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& out, LitRewriteResult& r);

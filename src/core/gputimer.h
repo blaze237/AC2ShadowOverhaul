@@ -1,4 +1,4 @@
-// GPU frame times of the effects, for the "Frame times" list ([Debug] ShowFrameTimes, F9 menu).
+// GPU frame times of the effects, for the "Frame times" list ([Debug] ShowFrameTimes, # key).
 //
 // Each effect brackets the passes it runs in a frame with GpuTimer_Begin / GpuTimer_End (D3D9
 // timestamp queries); GpuTimer_EndFrame at Present closes the frame. The results are read back a few

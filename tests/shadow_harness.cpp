@@ -136,6 +136,115 @@ static bool RunListAppend(const char* tag)
 	return ok;
 }
 
+// The cascade hook must leave EFLAGS as the two movs it replaces did, on both of its paths.
+// DriveCascadeHook(flags, settings, ebxBlock, frame) enters it with those flags and registers; its
+// jump back lands in CascadeHookReturn, which records what the game would continue with and
+// returns from DriveCascadeHook's call.
+static uint32_t g_hookFlagsOut, g_hookEsiOut, g_hookEaxOut;
+ASM(CascadeHookReturn)
+{
+	__asm
+	{
+		pushfd
+		pop dword ptr [g_hookFlagsOut]
+		mov dword ptr [g_hookEsiOut], esi
+		mov dword ptr [g_hookEaxOut], eax
+		ret
+	}
+}
+
+ASM(DriveCascadeHook)
+{
+	__asm
+	{
+		push ebp
+		push ebx
+		push esi
+		push edi
+		mov esi, [esp + 24]
+		mov ebx, [esp + 28]
+		mov ebp, [esp + 32]
+		mov eax, [esp + 20]
+		push eax
+		popfd
+		call SunShadowCascades_Hook
+		pop edi
+		pop esi
+		pop ebx
+		pop ebp
+		ret
+	}
+}
+
+// The inner split cap (ScaleSunShadowCascades): on a fake cascade builder frame, each scaled inner
+// split stays at most half the next one out, never inside the game's own value, and scales of 1.0
+// change nothing.
+static bool CheckSplitCap()
+{
+	struct Case { float distance, split, in[4], out[4]; const char* name; };
+	// splits far first, as the builder holds them
+	static const Case cases[] = {
+		{ 1.0f, 6.0f, { 64, 16, 4, 1 }, { 64, 32, 16, 6 }, "interior set, splits x6" },
+		{ 1.0f, 6.0f, { 400, 64, 16, 4 }, { 400, 200, 96, 24 }, "outdoor set, splits x6" },
+		{ 6.0f, 6.0f, { 400, 64, 16, 4 }, { 2400, 384, 96, 24 }, "outdoor set, both x6 (no cap needed)" },
+		{ 1.0f, 1.0f, { 400, 300, 290, 4 }, { 400, 300, 290, 4 }, "game's own close splits, x1 (unchanged)" },
+		{ 1.0f, 0.25f, { 64, 16, 4, 1 }, { 64, 4, 1, 0.25f }, "splits x0.25" },
+	};
+	const float savedD = g_ShadowDistanceScale, savedS = g_ShadowSplitScale;
+	bool ok = true;
+	for (const Case& c : cases)
+	{
+		float frame[0x80 / 4] = {};
+		uintptr_t ebp = (uintptr_t)(frame + 0x80 / 4);
+		float* splits = (float*)(ebp - 0x60);
+		for (int i = 0; i < 4; i++)
+			splits[i] = c.in[i];
+		*(float*)(ebp - 0x34) = -100.0f;
+		g_ShadowDistanceScale = c.distance;
+		g_ShadowSplitScale = c.split;
+		ScaleSunShadowCascades(ebp);
+		bool good = fabsf(*(float*)(ebp - 0x34) - -100.0f * c.distance) < 0.01f;
+		for (int i = 0; i < 4; i++)
+			good &= fabsf(splits[i] - c.out[i]) < 0.01f;
+		printf("split cap, %s: %.2f / %.2f / %.2f / %.2f: %s\n", c.name, splits[3], splits[2], splits[1], splits[0], good ? "PASS" : "FAIL");
+		ok &= good;
+	}
+	g_ShadowDistanceScale = savedD;
+	g_ShadowSplitScale = savedS;
+	return ok;
+}
+
+static bool CheckCascadeHookFlags()
+{
+	typedef void(__cdecl * PFN_Drive)(uint32_t, void*, void*, void*);
+	const PFN_Drive drive = (PFN_Drive)(void*)DriveCascadeHook;
+	const uintptr_t savedReturn = g_SunShadowCascades_Return;
+	g_SunShadowCascades_Return = (uintptr_t)CascadeHookReturn;
+	unsigned char* frame = Alloc(0x100) + 0x80; // ebp: splits at -0x60..-0x54, depth near at -0x34
+	const float splits[4] = { 80.0f, 40.0f, 15.0f, 5.0f };
+	unsigned char* block = Alloc(0x40); // ebx: [ebx+10h] -> eax, [ebx+14h] -> esi
+	*(uint32_t*)(block + 0x10) = 0x11111111;
+	*(uint32_t*)(block + 0x14) = 0x22222222;
+	const uint32_t kArith = 0x8D5; // CF PF AF ZF SF OF
+	const uint32_t cases[4] = { 0x2, 0x2 | kArith, 0x2 | 0x41 /* ZF CF */, 0x2 | 0x880 /* SF OF */ };
+	bool ok = true;
+	for (int path = 0; path < 2; path++) // no settings object (esi = 0), then the scaling path
+		for (uint32_t in : cases)
+		{
+			memcpy(frame - 0x60, splits, sizeof(splits));
+			*(float*)(frame - 0x34) = -40.0f;
+			drive(in, path ? (void*)block : nullptr, block, frame);
+			bool same = (g_hookFlagsOut & kArith) == (in & kArith) && g_hookEsiOut == 0x22222222 && g_hookEaxOut == 0x11111111;
+			if (!same)
+				printf("cascade hook: %s path, flags in %03X, out %03X, esi %08X, eax %08X\n", path ? "scaling" : "no settings",
+					in & kArith, g_hookFlagsOut & kArith, g_hookEsiOut, g_hookEaxOut);
+			ok &= same;
+		}
+	g_SunShadowCascades_Return = savedReturn;
+	printf("cascade hook keeps EFLAGS and loads esi / eax as the replaced movs (both paths): %s\n", ok ? "PASS" : "FAIL");
+	return ok;
+}
+
 static float CallFadeStub(void* stub, unsigned char* settings)
 {
 	float result;
@@ -245,14 +354,23 @@ int main(int argc, char** argv)
 	printf("toggle off == vanilla, on == patched: %s\n", toggleOk ? "PASS" : "FAIL");
 
 	bool ok = toggleOk && listsOk;
-	// Defaults (no ini): far cascade edge x3 (ShadowDistanceScale), inner splits x1.5
-	// (ShadowCascadeSplitScale). RangesMax = far, s1, s2, s3; RangesMin = s1, s2, s3, 0.
+	// Defaults (no ini): far cascade edge x1 (ShadowDistanceScale), inner splits x6
+	// (ShadowCascadeSplitScale), each held to at most half the split outside it (never inside the
+	// game's own). RangesMax = far, s1, s2, s3; RangesMin = s1, s2, s3, 0.
+	float want[4] = { before.rmax[0] };
+	for (int i = 1; i < 4; i++)
+	{
+		const float asked = before.rmax[i] * 6.0f, cap = want[i - 1] * 0.5f;
+		want[i] = asked > cap ? fmaxf(cap, fminf(fminf(before.rmax[i], asked), want[i - 1])) : asked;
+	}
 	for (int i = 0; i < 4; i++)
 	{
-		float maxScale = i == 0 ? 3.0f : 1.5f;
-		if (fabsf(after.rmax[i] - before.rmax[i] * maxScale) > 0.01f || fabsf(after.rmin[i] - before.rmin[i] * 1.5f) > 0.01f)
+		const float wantMin = i < 3 ? want[i + 1] : 0.0f;
+		if (fabsf(after.rmax[i] - want[i]) > 0.01f || fabsf(after.rmin[i] - wantMin) > 0.01f)
 			ok = false;
 	}
-	printf("cascade ranges scaled (far x3, inner splits x1.5): %s\n", ok ? "PASS" : "FAIL");
+	printf("cascade ranges scaled (far x1, inner splits x6, held to half the next): %s\n", ok ? "PASS" : "FAIL");
+	ok &= CheckCascadeHookFlags();
+	ok &= CheckSplitCap();
 	return ok ? 0 : 3;
 }

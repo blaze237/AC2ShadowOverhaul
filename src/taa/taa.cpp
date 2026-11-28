@@ -78,8 +78,11 @@ void Taa_SetSettings(const TaaSettings& t)
 	g_assist = t.assist;
 }
 
+static CRITICAL_SECTION& VsLock(); // (below)
+
 bool Taa_Init()
 {
+	VsLock(); // made here, on the main thread, before the game's loading threads create shaders
 	const char* S = "TAA";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
 	if (!g_enabled)
@@ -106,26 +109,30 @@ bool Taa_Init()
 
 // ---- Vertex shaders ----------------------------------------------------------------------------
 
-static CRITICAL_SECTION g_vsLock;
-static bool g_vsLockReady = false;
 static std::map<std::string, int> g_skipReasons;
 static int g_vsRewritten = 0, g_vsSkipped = 0;
 
-static void InitLock()
+// The lock around the counts above. Taa_RewriteVS runs on the game's loading threads, several at
+// once, so a "made yet?" flag could let two of them initialise it. A function-local static is
+// initialised exactly once even then (C++11; the build doesn't turn that off with
+// -fno-threadsafe-statics). Taa_Init makes it early anyway; the tests call Taa_RewriteVS without it.
+static CRITICAL_SECTION& VsLock()
 {
-	if (!g_vsLockReady)
+	struct Lock
 	{
-		InitializeCriticalSection(&g_vsLock);
-		g_vsLockReady = true;
-	}
+		CRITICAL_SECTION cs;
+		Lock() { InitializeCriticalSection(&cs); }
+	};
+	static Lock lock; // never deleted: loading threads may still use it while the process exits
+	return lock.cs;
 }
 
 bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info)
 {
-	InitLock();
 	std::string reason;
 	bool ok = VsJitter_Rewrite(code, out, info, reason);
-	EnterCriticalSection(&g_vsLock);
+	CRITICAL_SECTION& lock = VsLock();
+	EnterCriticalSection(&lock);
 	if (ok)
 		g_vsRewritten++;
 	else
@@ -138,7 +145,7 @@ bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& inf
 	int total = g_vsRewritten + g_vsSkipped;
 	if (total == 1 || total % 200 == 0)
 		LogInfo("TAA: %d vertex shaders jitterable, %d left alone.", g_vsRewritten, g_vsSkipped);
-	LeaveCriticalSection(&g_vsLock);
+	LeaveCriticalSection(&lock);
 	return ok && g_enabled;
 }
 
@@ -154,7 +161,10 @@ static core::Camera g_prevCam;
 
 static const core::DeviceFns& D = core::Orig();
 
-static bool g_failed = false; // TAA can't run on this device (logged once)
+static bool g_failed = false; // TAA can't run on this device: no shader model 3, or the shaders failed (logged once)
+static core::CreateRetry g_retry("TAA"); // its history targets / state block couldn't be made: later
+// A pure device never gives us the camera (core/scene.h): TAA is off, as if it had failed.
+static bool Unavailable() { return g_failed || core::Scene().pureDevice; }
 static core::RenderTarget g_hist[2];
 static int g_histIndex = 0; // the one written next
 static UINT g_histW, g_histH;
@@ -236,18 +246,24 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	}
 	if (g_hist[0].tex && g_histW == w && g_histH == h)
 		return true;
+	if (!g_retry.Due())
+		return false; // the last attempt failed: no resolve (so no jitter) until its pause is over
 	ReleaseResources();
-	for (int i = 0; i < 2; i++)
+	// A failure here may be a passing shortage of video memory (core::CreateRetry): release and try
+	// again later.
+	const char* what = nullptr;
+	for (int i = 0; i < 2 && !what; i++)
 		if (FAILED(hr = g_hist[i].Create(dev, w, h, D3DFMT_A16B16G16R16F)))
-		{
-			Fail("could not create its history targets", hr);
-			return false;
-		}
-	if (FAILED(hr = g_state.Create(dev)))
+			what = "could not create its history targets";
+	if (!what && FAILED(hr = g_state.Create(dev)))
+		what = "could not create a state block";
+	if (what)
 	{
-		Fail("could not create a state block", hr);
+		ReleaseResources();
+		g_retry.Failed(what, hr);
 		return false;
 	}
+	g_retry.Succeeded();
 	g_histW = w;
 	g_histH = h;
 	g_historyValid = false;
@@ -375,7 +391,7 @@ void Taa_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 // The game's z/w target bound as render target 1 next to a scene colour target of the same size.
 static bool IsMainPass(IDirect3DSurface9* s, IDirect3DSurface9* rt0, UINT& w, UINT& h, IDirect3DTexture9*& sceneTex)
 {
-	const core::ZwBinding b = core::InspectRt1(s, rt0);
+	const core::ZwBinding b = core::Scene_Rt1Binding(s, rt0); // inspected once per bind (core/scene.h)
 	if (!b.zw || !b.zwTexture)
 		return false;
 	if (b.colourMsaa || !b.colourTexture)
@@ -397,7 +413,7 @@ static bool IsMainPass(IDirect3DSurface9* s, IDirect3DSurface9* rt0, UINT& w, UI
 
 void Taa_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s)
 {
-	if (!g_enabled || g_failed)
+	if (!g_enabled || Unavailable())
 		return;
 	if (index == 0)
 	{
@@ -456,7 +472,7 @@ void Taa_BeforeCopyFrom(IDirect3DDevice9* dev, IDirect3DSurface9* src)
 
 void Taa_OnPresent(IDirect3DDevice9* dev)
 {
-	if (!g_enabled || g_failed)
+	if (!g_enabled || Unavailable())
 		return;
 	if (g_inScene && !g_resolved)
 	{
@@ -487,10 +503,14 @@ const char* Taa_Status()
 {
 	if (!g_enabled)
 		return "disabled in the ini";
+	if (core::Scene().pureDevice)
+		return "unavailable: pure device (the camera can't be read)";
 	if (g_failed)
 		return "unavailable (see AC2ShadowOverhaul.log)";
 	if (!g_on)
 		return "off";
+	if (g_retry.Waiting())
+		return "waiting: could not create its history, trying again (see AC2ShadowOverhaul.log)";
 	if (g_historyValid)
 		return g_assist ? "working (also averaging the fog)" : "working";
 	return "waiting for a 3D scene";
@@ -499,6 +519,7 @@ const char* Taa_Status()
 void Taa_OnLostDevice()
 {
 	ReleaseResources();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
 	g_inScene = g_resolved = g_resolvedOk = false;
 	g_sceneSurf = nullptr;
 	g_sceneTex = nullptr;

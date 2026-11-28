@@ -42,6 +42,10 @@ struct ZwBinding
 	bool MainPass() const { return zw && zwTexture && !colourMsaa; }
 };
 ZwBinding InspectRt1(IDirect3DSurface9* s, IDirect3DSurface9* rt0);
+// The same answer for the effects: what the tracker found when the game bound `s` as RT1 next to
+// `rt0` (it inspects every such bind before any effect sees it), or InspectRt1 afresh for other
+// targets. The effects' checks run on every opaque batch's bind; this keeps them to one inspection.
+ZwBinding Scene_Rt1Binding(IDirect3DSurface9* s, IDirect3DSurface9* rt0);
 
 // The sky (and the sun) is drawn behind everything with the viewport's depth range at 1..1.
 inline bool IsSkyViewport(const D3DVIEWPORT9& vp) { return vp.MinZ >= 0.99f; }
@@ -82,6 +86,12 @@ struct SceneState
 {
 	unsigned frame = 0; // frames presented so far
 
+	// The device was created with D3DCREATE_PUREDEVICE: its shader constants can't be read back, so
+	// the camera, sun and fog are never found and nothing here tries to. Every effect that needs the
+	// camera (all the screen-space ones) treats that as off for good. (Set at device creation; kept
+	// across Resets, which keep the device's behaviour flags.)
+	bool pureDevice = false;
+
 	// The game's current bindings (not referenced).
 	IDirect3DSurface9* rt0 = nullptr;
 	IDirect3DSurface9* rt1 = nullptr;
@@ -118,7 +128,9 @@ struct SceneState
 	// they were seen this frame; the values stay from the last frame that had them (contact shadows
 	// keep using the last known direction, the volumetrics want this frame's).
 	bool sunOk = false;       // sunDir read this frame
-	bool sunColourOk = false; // sunColour read this frame
+	bool sunColourOk = false; // sunColour read from a world material this frame
+	bool sunColourKnown = false; // sunColour read in some frame
+	bool sunColourWorld = false; // ... from a world material
 	bool fogOk = false;       // fogColour read this frame
 	bool sunKnown = false;    // sunDir read in some frame
 	float sunDir[3] = {};     // unit vector towards the sun
@@ -148,6 +160,7 @@ void Scene_BeforeDraw(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs, IDirect
 void Scene_EndFrame();     // at Present, after the effects: this frame's camera becomes the previous one
 void Scene_OnLostDevice();  // before Reset: this frame and the cameras are forgotten
 void Scene_OnDeviceReady(IDirect3DSurface9* backBuffer); // after creation / Reset: RT0 is the back buffer
+void Scene_SetPureDevice(bool pure); // at device creation (features.cpp Fx_OnDeviceCreated)
 
 // ---- TAA reports (taa.cpp only) ------------------------------------------------------------------
 

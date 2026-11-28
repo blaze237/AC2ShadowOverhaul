@@ -4,6 +4,11 @@
 //   MockGetGiStats - MockGiStats: the game draw state the SSGI test reads
 //   MockGetLog     - MockLog: every draw with its state, every vertex shader created, Presents and
 //                    Resets (volumetrics, TAA and combined tests)
+//   MockPsRef      - the references a pixel shader the mock created still has (they are never freed)
+//   MockFailRenderTargets - (int n) the next n CreateTexture calls for render targets fail with
+//                    D3DERR_OUTOFVIDEOMEMORY, like a passing shortage of video memory
+// A device created with D3DCREATE_PUREDEVICE can't read its shader constants back (Get*ShaderConstantF
+// fail), like the real runtime's.
 #pragma once
 #include <d3d9.h>
 #include <vector>
@@ -31,6 +36,8 @@ struct MockGiStats
 	int instancedUpDraws;         // DrawPrimitiveUP with a stream frequency set (invalid)
 	UINT freq1;                   // stream 1 frequency at the last game draw
 	IDirect3DPixelShader9* ps;    // pixel shader at the last game draw
+	int psLive;                   // pixel shaders with references left
+	int psOverReleased;           // Release calls on a pixel shader with none left
 };
 
 struct MockDraw
@@ -54,11 +61,16 @@ struct MockLog
 	std::vector<std::vector<DWORD>> vsCode; // every vertex shader created, as the mock received it
 	int presents = 0;
 	int resets = 0;
+	// Calls on the mock's surfaces (all of them): how often the plugin inspects a binding.
+	int surfaceGetDescs = 0;
+	int surfaceGetContainers = 0;
 };
 
 typedef MockAoStats*(WINAPI* PFN_MockGetStats)();
 typedef MockGiStats*(WINAPI* PFN_MockGetGiStats)();
 typedef MockLog*(WINAPI* PFN_MockGetLog)();
+typedef LONG(WINAPI* PFN_MockPsRef)(IDirect3DPixelShader9*);
+typedef void(WINAPI* PFN_MockFailRenderTargets)(int n);
 
 // The mock's exports, looked up in the loaded d3d9.dll (nullptr if it isn't the mock).
 template <class T> static T MockExport(const char* name)

@@ -12,7 +12,8 @@
 //
 // Pass order:
 //   PS_Prep            per pixel: the camera's motion (reprojection from the z/w target), as the
-//                      final half-velocity in pixels, and the linear depth
+//                      final half-velocity in pixels (faded out near the camera, see NearFade), and
+//                      the linear depth
 //   PS_TileMax         the longest velocity in each K x K tile
 //   PS_NeighborMax     ... and in its 3 x 3 tile neighbourhood (how far blur can reach into a pixel)
 //   PS_Reconstruct     samples along the neighbourhood's velocity, weighted by depth and by each
@@ -28,6 +29,7 @@ float4 c_Reproj3 : register(c6);
 float4 c_Blur   : register(c7); // strength, shutter, 0, K (tile size = longest half-streak, pixels)
 float4 c_Params : register(c8); // samples, soft depth extent (relative), debug view, 0
 float4 c_Tiles  : register(c9); // tiles across, tiles down, 1 / tiles across, 1 / tiles down
+float4 c_Near   : register(c10); // near fade: no blur nearer than x (m), 1 / (full blur depth - x), 0, 0
 
 sampler2D s_0 : register(s0);
 sampler2D s_1 : register(s1);
@@ -71,12 +73,27 @@ float2 CameraVelocity(float2 p, float z)
 	return (ndcNow - clipPrev.xy / clipPrev.w) * float2(0.5, -0.5) * c_Size.xy;
 }
 
+// The reprojection takes everything on screen to stand still in the world, but the camera follows
+// Ezio a few metres behind him: he (and what he rides or carries, and whoever walks beside him) keeps
+// roughly his place on screen while the reprojection says he moved like the world behind him at his
+// depth, and a short depth means a long streak. With no motion vectors to tell him apart, the blur
+// fades out with depth instead: none nearer than c_Near.x, all of it from c_Near.x + 1 / c_Near.y on,
+// a smooth step between (no visible edge where the ground passes through it). Done here, so the tile
+// max, the neighbour max and the gather all see the faded velocity: a still near pixel's own blur
+// is nil, and the depth weights of the gather keep the moving background behind it from smearing
+// over it (a farther sample only counts within the near pixel's own, now nil, motion).
+float NearFade(float z)
+{
+	float t = saturate((z - c_Near.x) * c_Near.y);
+	return t * t * (3.0 - 2.0 * t);
+}
+
 float4 PS_Prep(VPOS_T vpos : VPOS) : COLOR0
 {
 	float2 p = PIXEL(vpos);
 	float2 uv = PixUV(p);
 	float z = LinearZ(Fetch(s_0, uv).x);
-	float2 v = CameraVelocity(p, z) * (0.5 * c_Blur.x * c_Blur.y); // half: the streak runs from -v to +v
+	float2 v = CameraVelocity(p, z) * (0.5 * c_Blur.x * c_Blur.y * NearFade(z)); // half: the streak runs from -v to +v
 	float len = length(v);
 	if (len > c_Blur.w)
 		v *= c_Blur.w / len;
@@ -200,7 +217,10 @@ float4 PS_Reconstruct(VPOS_T vpos : VPOS) : COLOR0
 		float2 uvY = PixUV(pxY);
 		float4 pY = Fetch(s_1, uvY);
 		float dist = length(pxY - p); // to the pixel read (a sample rounded onto the next pixel is a pixel away)
-		float lenY = length(pY.xy);
+		// At least half a pixel, like lenX: the near fade leaves velocities of exactly 0, and the sample
+		// on the pixel itself (dist 0) would make Cylinder's smoothstep 0 / 0. Below half a pixel the
+		// weights are the same either way (dist is 0 or at least 1).
+		float lenY = max(length(pY.xy), 0.5);
 		float f = InFront(pY.z, zX, ext); // Y in front of X: Y's blur reaches X if X is within Y's own motion
 		float b = InFront(zX, pY.z, ext); // Y behind X: X's blur shows Y if Y is within X's motion
 		float w = f * Cone(dist, lenY) + b * Cone(dist, lenX) + Cylinder(dist, lenY) * Cylinder(dist, lenX) * 2.0;

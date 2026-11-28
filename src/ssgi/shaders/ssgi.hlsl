@@ -16,6 +16,9 @@
 //                          direction contributes its light. ("Screen Space Indirect Lighting with Visibility
 //                          Bitmask", Therrien et al. 2023, with float sectors since ps_3_0 has no
 //                          integer bit operations; slice integration as in GTAO.)
+//  PS_TraceQuarter (quarter res)  the same for one texel of each 2x2 half-res block, a different one
+//                          each frame ([SSGI] QuarterResTrace); PS_Upsample (half res) then fills in
+//                          the others from the traced texels around them that lie on the same surface
 //  PS_Temporal (half res)  blends with last frame's result at the reprojected position, where the
 //                          depth there matches, clipped to the range of this frame's trace around
 //                          the pixel
@@ -43,17 +46,19 @@ float4 c_Reproj0  : register(c6);  // (z/w, x, y, 1) of a full-res pixel -> u * 
 float4 c_Reproj1  : register(c7);  //                                     -> v * w
 float4 c_Reproj2  : register(c8);  //                                     -> w (view z then / view z now)
 float4 c_Temporal : register(c9);  // minimum blend, depth tolerance (relative), history valid, maximum frame count
-float4 c_Blur     : register(c10); // direction (half-res texels per tap), 1 = last pass (apply intensity), 0
+float4 c_Blur     : register(c10); // direction (half-res texels per tap), 1 = last pass (apply intensity),
+                                   // Temporal: extra spacing of the history clip's taps (1 with the quarter-res trace)
 float4 c_GiRow0   : register(c11); // (z/w, x, y, 1) of a full-res pixel -> u * w in the GI texture the game's shaders read this frame
 float4 c_GiRow1   : register(c12); //                                     -> v * w
 float4 c_GiRow2   : register(c13); //                                     -> w
 float4 c_Feedback : register(c14); // share of that bounce taken out of the radiance, history clip (sigmas, 0 = off),
                                    // depth tolerance of the GI texture (relative), its last mip level
+float4 c_Quarter  : register(c15); // quarter-res trace: width, height, the half-res texel of each 2x2 block traced this frame
 
 sampler2D s_Colour  : register(s1); // Radiance: game scene colour (linear)
 sampler2D s_Geo     : register(s0); // Trace/Temporal/Blur: the shared geometry prep (normal, z; z = 0: sky) (point)
 sampler2D s_Rad     : register(s1); // Trace: radiance (point)
-sampler2D s_Raw     : register(s1); // Temporal: trace output (point)
+sampler2D s_Raw     : register(s1); // Temporal: trace output; Upsample: the quarter-res one (point)
 sampler2D s_Hist    : register(s2); // Temporal: last frame's history (point)
 sampler2D s_Gi      : register(s2); // Radiance: the GI texture the game's shaders read this frame (linear)
 sampler2D s_PrevGeo : register(s3); // Temporal: last frame's geometry prep (point)
@@ -188,9 +193,10 @@ float Cover(float lo, float hi, inout float4 occ0, inout float4 occ1, inout floa
 
 // (The ambient occlusion keeps its own GTAO trace rather than reading one from this: see the
 // comment above PS_GTAO in src/shaders/ao.hlsl.)
-float4 PS_Trace(VPOS_T vposIn : VPOS) : COLOR
+// j: the half-res texel to trace; n2: where in the noise pattern (neighbouring traced texels are
+// neighbours there, so the pattern is as even at quarter res).
+float4 Trace(float2 j, float2 n2)
 {
-	float2 j = PIXEL(vposIn);
 	float4 geo = tex2Dlod(s_Geo, float4(HalfUv(j), 0, 0));
 	float z = geo.w;
 	if (z <= 0)
@@ -204,7 +210,7 @@ float4 PS_Trace(VPOS_T vposIn : VPOS) : COLOR
 	float radiusH = 0.5 * min(radius * c_Trace.y / z, c_Trace.z); // half-res texels
 	if (radiusH < 1.0)
 		return float4(0, 0, 0, 1);
-	float2 seed = j + 5.588238 * c_Proj2.z;
+	float2 seed = n2 + 5.588238 * c_Proj2.z;
 	float noiseA = Ign(seed);
 	float noiseB = Ign(seed + float2(47.0, 17.0));
 	float slices = c_Trace2.x, steps = c_Trace2.y;
@@ -299,6 +305,58 @@ float4 PS_Trace(VPOS_T vposIn : VPOS) : COLOR
 	return float4(gi / slices, saturate(1.0 - occlusion / slices));
 }
 
+float4 PS_Trace(VPOS_T vposIn : VPOS) : COLOR
+{
+	float2 j = PIXEL(vposIn);
+	return Trace(j, j);
+}
+
+// ---- Quarter-res trace -------------------------------------------------------------------------
+
+float2 TracedTexel(float2 q) { return min(q * 2.0 + c_Quarter.zw, c_Half.xy - 1.0); }
+
+float4 PS_TraceQuarter(VPOS_T vposIn : VPOS) : COLOR
+{
+	float2 q = PIXEL(vposIn);
+	return Trace(TracedTexel(q), q);
+}
+
+// The four traced texels around this one, each by its distance and by how well it fits this texel's
+// surface: the distance from its tangent plane (so a floor seen at a grazing angle still counts as
+// one surface) and the normal. Where none fits (something thinner than the traced grid), the tiny
+// remainder decides: the one nearest in depth. A texel traced this frame gets its own light.
+float4 PS_Upsample(VPOS_T vposIn : VPOS) : COLOR
+{
+	float2 j = PIXEL(vposIn);
+	float4 geo = tex2Dlod(s_Geo, float4(HalfUv(j), 0, 0));
+	if (geo.w <= 0)
+		return float4(0, 0, 0, 1);
+	float3 P = ViewPos(j * 2.0, geo.w);
+	float2 tq = (j - c_Quarter.zw) * 0.5;
+	float2 i0 = floor(tq);
+	float2 f = tq - i0;
+	float4 sum = 0;
+	float wsum = 0;
+	const float2 offs[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+	[unroll] for (int k = 0; k < 4; k++)
+	{
+		float2 o = offs[k];
+		float2 q = clamp(i0 + o, 0.0, c_Quarter.xy - 1.0);
+		float2 t = TracedTexel(q);
+		float4 g = tex2Dlod(s_Geo, float4(HalfUv(t), 0, 0));
+		float w = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
+		float plane = abs(dot(geo.xyz, ViewPos(t * 2.0, g.w) - P));
+		float n = saturate(dot(g.xyz, geo.xyz));
+		n *= n;
+		float fit = saturate(1.0 - plane / (0.02 * geo.w)) * n * n;
+		float dz = (g.w - geo.w) / (0.01 * geo.w);
+		w *= g.w > 0 ? fit + 1e-3 / (1.0 + dz * dz) : 0.0;
+		sum += tex2Dlod(s_Raw, float4((q + 0.5) / c_Quarter.xy, 0, 0)) * w;
+		wsum += w;
+	}
+	return wsum > 0 ? sum / wsum : float4(0, 0, 0, 1);
+}
+
 // ---- Temporal accumulation (half res) ----------------------------------------------------------
 // Output: rgb = accumulated light, a = number of frames accumulated (0 = sky).
 
@@ -345,13 +403,14 @@ float4 PS_Temporal(VPOS_T vposIn : VPOS) : COLOR
 		// standard deviations over 3x3 texels): where the light changed (a sunlit wall's bounce on the
 		// floor as someone walks past) the old light goes at once instead of fading over ~10 frames.
 		// The trace is noisy, but its noise pattern is spread over each 3x3 block (interleaved gradient
-		// noise), so the block's spread covers the noise and settled light stays inside the box.
+		// noise), so the block's spread covers the noise and settled light stays inside the box. After a
+		// quarter-res trace the taps are two texels apart: the upsampling evens out closer ones.
 		float3 m1 = 0, m2 = 0;
 		[unroll] for (int y = -1; y <= 1; y++)
 		{
 			[unroll] for (int x = -1; x <= 1; x++)
 			{
-				float3 r = tex2Dlod(s_Raw, float4(uv + float2(x, y) * c_Half.zw, 0, 0)).rgb;
+				float3 r = tex2Dlod(s_Raw, float4(uv + float2(x, y) * (1.0 + c_Blur.w) * c_Half.zw, 0, 0)).rgb;
 				m1 += r;
 				m2 += r * r;
 			}

@@ -169,6 +169,8 @@ struct Game
 	struct Tags
 	{
 		size_t begin, shadow, firstOpaque, lastOpaque, sky, trans, bloom, post, end;
+		// Surface GetDesc / GetContainer calls while the second batch binds the z/w target again.
+		int rebindDescs, rebindContainers;
 	};
 
 	bool Create()
@@ -293,7 +295,10 @@ struct Game
 		for (int i = 0; i < 2; i++)
 			draw();
 		dev->SetRenderTarget(1, nullptr);
+		const int descs = log->surfaceGetDescs, containers = log->surfaceGetContainers;
 		dev->SetRenderTarget(1, zw);
+		t.rebindDescs = log->surfaceGetDescs - descs;
+		t.rebindContainers = log->surfaceGetContainers - containers;
 		dev->SetPixelShader(litPs);
 		t.lastOpaque = draw();
 		dev->SetRenderTarget(1, nullptr);
@@ -383,8 +388,8 @@ static int TestOrder()
 	// The game's draws are all there, and nothing but them and the effects' passes.
 	size_t game = t.end - t.begin - at[FX_SHARED].size() - at[FX_AO].size() - at[FX_SSGI].size() - at[FX_VOL].size() - at[FX_TAA].size();
 	Check(game == 9, "the game's 9 draws are all there (%zu)", game);
-	Check(at[FX_SHARED].size() == 1 && at[FX_AO].size() == 4 && at[FX_SSGI].size() == 6 && at[FX_VOL].size() == 7 && at[FX_TAA].size() == 2,
-		"passes: shared geometry prep 1, AO 4, SSGI 6, volumetrics 7, TAA 2 (got %zu, %zu, %zu, %zu, %zu)", at[FX_SHARED].size(),
+	Check(at[FX_SHARED].size() == 1 && at[FX_AO].size() == 4 && at[FX_SSGI].size() == 7 && at[FX_VOL].size() == 7 && at[FX_TAA].size() == 2,
+		"passes: shared geometry prep 1, AO 4, SSGI 7, volumetrics 7, TAA 2 (got %zu, %zu, %zu, %zu, %zu)", at[FX_SHARED].size(),
 		at[FX_AO].size(), at[FX_SSGI].size(), at[FX_VOL].size(), at[FX_TAA].size());
 	Check(between(at[FX_SHARED], t.lastOpaque, t.sky) && !at[FX_AO].empty() && at[FX_SHARED].front() < at[FX_AO].front(),
 		"the geometry prep AO and SSGI share: once, after the opaque pass, before both");
@@ -416,6 +421,12 @@ static int TestOrder()
 	Check(post.ps == g.postPs && post.rt[0] == g.bb && post.tex[0] == g.sceneTex && post.tex[1] == g.bloomTex && post.colorWrite == 0xF,
 		"post draw: the game's shader, target, textures and colour mask");
 	Check(E2E_LogCount("(MSAA) is on") == 0 && E2E_LogCount("multisampled") == 0, "no MSAA warning");
+	// The game binds its z/w target again for every opaque batch: the scene tracker inspects the
+	// binding once (its MSAA check: 2 GetDesc; InspectRt1: 2 GetDesc, 2 GetContainer) and AO, SSGI and
+	// the volumetrics take its answer rather than each asking the surfaces again (core/scene.h).
+	Check(t.rebindContainers == 2 && t.rebindDescs == 4,
+		"binding the z/w target again inspects it once, not once per effect (%d GetDesc, %d GetContainer; expected 4, 2)", t.rebindDescs,
+		t.rebindContainers);
 
 	// SSGI's bounce comes from the occluded light: its radiance pass (the only SSGI pass that reads the
 	// lit colour) samples the scene colour after the AO composite (AO and contact shadows) has drawn
@@ -610,7 +621,7 @@ static TaaFrame Inspect(const Game& g, const Game::Tags& t)
 		if (!name)
 			continue;
 		f.passesClean &= d.c255[0] == 0 && d.c255[1] == 0 && d.c255[2] == 0 && d.c255[3] == 0 && BiasOf(d.lodBias0) == 0.0f && d.vs != g.gameVs;
-		const char* const kept[4] = { "gtao", "march", "gi-trace", "gi-temporal" };
+		const char* const kept[4] = { "gtao", "march", "gi-trace-quarter", "gi-temporal" };
 		const MockDraw** slot[4] = { &f.gtao, &f.march, &f.trace, &f.temporal };
 		for (int k = 0; k < 4; k++)
 			if (!strcmp(name, kept[k]))

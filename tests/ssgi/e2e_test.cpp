@@ -263,7 +263,7 @@ int main(int argc, char** argv)
 		r.sharedFirst = !r.fx.n[FX_SHARED] || (shared < firstAo && shared < firstOurs);
 		return r;
 	};
-	const int ours = 6;              // radiance, trace, temporal, blur x2, the GI texture's last level
+	const int ours = 7;              // radiance, trace (quarter res), upsample, temporal, blur x2, the GI texture's last level
 	const int ao = all ? 4 : 0;      // GTAO, blur x2, composite
 	// Our passes, and everything else: alone, nothing else draws; with every effect on, the AO
 	// passes run too, before ours. Either way the geometry prep shared with AO runs once, first
@@ -366,6 +366,34 @@ int main(int argc, char** argv)
 		printf("debug view: %s\n", describe(fm).c_str());
 		CHECK(passesOk(fm, ours + 1), "menu: debug view on, %s", describe(fm).c_str());
 		menuKey(VK_LEFT, "Menu: Debug view = off");
+		// Trace resolution (the last item, one Up from the first): quarter by default, with its
+		// upsampling; half is one pass fewer; back to quarter again.
+		tap('1');
+		tap(VK_UP);
+		size_t q0 = log->draws.size();
+		FrameResult fq = frame(vp1);
+		int traceQ = 0, up = 0, traceH = 0;
+		for (size_t i = q0; i < log->draws.size(); i++)
+			if (const char* name = E2E_PassName(log->draws[i]))
+			{
+				const MockDraw& d = log->draws[i];
+				if (!strcmp(name, "gi-trace-quarter"))
+					traceQ++;
+				if (!strcmp(name, "gi-upsample"))
+				{
+					up++;
+					CHECK(TexWidth(d.tex[1]) == ((W + 1) / 2 + 1) / 2, "upsample reads a texture %u wide", TexWidth(d.tex[1]));
+				}
+				traceH += !strcmp(name, "gi-trace");
+			}
+		CHECK(passesOk(fq, ours) && traceQ == 1 && up == 1 && traceH == 0, "quarter-res trace: %s, trace %d, upsample %d, half-res trace %d",
+			describe(fq).c_str(), traceQ, up, traceH);
+		menuKey(VK_LEFT, "Menu: Trace resolution = half");
+		FrameResult fh = frame(vp1);
+		CHECK(passesOk(fh, ours - 1), "switched to the half-res trace: %s", describe(fh).c_str());
+		menuKey(VK_RIGHT, "Menu: Trace resolution = quarter");
+		FrameResult fb = frame(vp1);
+		CHECK(passesOk(fb, ours), "back to the quarter-res trace: %s", describe(fb).c_str());
 		tap('3'); // Intensity
 		// One step up from what the ini holds (0.05 below 1, 0.25 from 1).
 		char v[32] = {};

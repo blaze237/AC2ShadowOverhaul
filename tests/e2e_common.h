@@ -210,6 +210,8 @@ static const E2EShader kE2EShaders[] = {
 	{ kAoCompositePs, sizeof(kAoCompositePs), FX_AO, "ao-composite" },
 	{ ssgi::kGiRadiancePs, sizeof(ssgi::kGiRadiancePs), FX_SSGI, "gi-radiance" },
 	{ ssgi::kGiTracePs, sizeof(ssgi::kGiTracePs), FX_SSGI, "gi-trace" },
+	{ ssgi::kGiTraceQuarterPs, sizeof(ssgi::kGiTraceQuarterPs), FX_SSGI, "gi-trace-quarter" },
+	{ ssgi::kGiUpsamplePs, sizeof(ssgi::kGiUpsamplePs), FX_SSGI, "gi-upsample" },
 	{ ssgi::kGiTemporalPs, sizeof(ssgi::kGiTemporalPs), FX_SSGI, "gi-temporal" },
 	{ ssgi::kGiBlurPs, sizeof(ssgi::kGiBlurPs), FX_SSGI, "gi-blur" },
 	{ ssgi::kGiCoarsePs, sizeof(ssgi::kGiCoarsePs), FX_SSGI, "gi-coarse" },

@@ -519,6 +519,7 @@ int main()
 			cur->GetFunction(nullptr, &curSize);
 		printf("soft shadows off: device has the game's filter (%u bytes, AO output added; soft %u): %s\n", curSize, got,
 			cur != gp && curSize > bytes && curSize < got ? "yes" : "NO");
+		IDirect3DPixelShader9* origVariant = cur;
 
 		// Back on: Right twice (0 -> 2).
 		press(VK_RIGHT);
@@ -530,6 +531,7 @@ int main()
 			cur->GetFunction(nullptr, &w2);
 		printf("debug menu width 2: device has another variant (%u bytes; width 3 %u, original %u): %s\n", w2, got, curSize,
 			cur != gp && w2 != got && w2 > curSize ? "yes" : "NO");
+		IDirect3DPixelShader9* w2Variant = cur;
 		press(VK_RIGHT);
 		dev->SetPixelShader(gp);
 		dev->GetPixelShader(&cur);
@@ -603,6 +605,57 @@ int main()
 		// Leave the test ini as it was.
 		WritePrivateProfileStringA("SoftShadows", "ContactHardening", NULL, ini);
 		WritePrivateProfileStringA("SoftShadows", "PenumbraScale", NULL, ini);
+
+		// The variants made for the game's shader belong to it: they stay while the game holds any
+		// reference and are released with its last one (the pixel shader Release hook). The game's
+		// shader itself is the game's to release, and nothing is released twice. The mock counts
+		// references like the runtime but never frees, so each one can still be asked.
+		auto psRef = MockExport<PFN_MockPsRef>("MockPsRef");
+		MockGiStats* gi = MockExport<PFN_MockGetGiStats>("MockGetGiStats")();
+		if (!psRef || !gi)
+		{
+			printf("soft shadows: shader release: NOT checked (not the mock d3d9.dll)\n");
+			break;
+		}
+		const int overBefore = gi->psOverReleased;
+		IDirect3DPixelShader9* variants[4] = { origVariant, w2Variant, pcss, rebuilt };
+		bool distinct = origVariant && w2Variant && rebuilt && origVariant != w2Variant;
+		gp->AddRef();
+		ULONG left = gp->Release();
+		bool kept = left == 1 && psRef(origVariant) == 1 && psRef(w2Variant) == 1 && psRef(rebuilt) == 1;
+		printf("soft shadows: an extra reference to the game's shader released: its variants stay: %s\n",
+			distinct && kept ? "yes" : "NO");
+		int liveBefore = gi->psLive;
+		left = gp->Release();
+		bool gone = left == 0 && psRef(origVariant) == 0 && psRef(w2Variant) == 0 && psRef(rebuilt) == 0;
+		for (IDirect3DPixelShader9* v : variants)
+			gone &= psRef(v) == 0; // `pcss` went when it was rebuilt
+		// Width 2 and the game's filter are counted above; widths 1 and 4 too (the debug menu builds them).
+		printf("soft shadows: the game releases its shader: its variants go too (%d -> %d live shaders), none twice: %s\n",
+			liveBefore, gi->psLive, gone && liveBefore - gi->psLive >= 6 && gi->psOverReleased == overBefore ? "yes" : "NO");
+		// A new shadow shader afterwards is rewritten and gets variants as before; releasing it frees them.
+		IDirect3DPixelShader9* gp2 = nullptr;
+		dev->CreatePixelShader(game.data(), &gp2);
+		UINT got2 = 0;
+		if (gp2)
+			gp2->GetFunction(nullptr, &got2);
+		press('5');
+		press(VK_LEFT); // width 2
+		dev->SetPixelShader(gp2);
+		dev->GetPixelShader(&cur);
+		IDirect3DPixelShader9* gp2Variant = cur;
+		press(VK_RIGHT); // back to 3, as saved
+		dev->SetPixelShader(gp2);
+		liveBefore = gi->psLive;
+		left = gp2 ? gp2->Release() : 1;
+		printf("soft shadows: a shader created afterwards gets its own variants, released with it (%d -> %d live): %s\n", liveBefore,
+			gi->psLive,
+			got2 > bytes && gp2Variant && gp2Variant != gp2 && left == 0 && psRef(gp2Variant) == 0 &&
+					gi->psOverReleased == overBefore
+				? "yes"
+				: "NO");
+		Sleep(1200);
+		dev->Present(NULL, NULL, NULL, NULL); // the width saved back as it was
 	} while (0);
 
 	// [Debug] FrameDumpKey (F8 here; off by default): a second dump without the menu.

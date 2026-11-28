@@ -1,5 +1,7 @@
 // See fxpass.h.
 #include "core/fxpass.h"
+#include "core/scene.h"
+#include "common.h"
 
 namespace core
 {
@@ -173,6 +175,30 @@ void RenderTarget::Release()
 		tex->Release();
 	surf = nullptr;
 	tex = nullptr;
+}
+
+// ---- CreateRetry ---------------------------------------------------------------------------------
+
+bool CreateRetry::Due() const { return m_failures == 0 || (int)(Scene().frame - m_retryFrame) >= 0; }
+
+void CreateRetry::Failed(const char* what, HRESULT hr)
+{
+	const unsigned shift = m_failures < 5 ? m_failures : 5;
+	unsigned wait = (unsigned)kFirstWait << shift;
+	if (wait > (unsigned)kMaxWait)
+		wait = kMaxWait;
+	m_failures++;
+	m_retryFrame = Scene().frame + wait;
+	if (m_failures <= 3)
+		LogWarn("%s: %s (0x%08lX); trying again in %u frames%s.", m_effect, what, hr, wait,
+			m_failures == 3 ? " (further failures in a row are not logged)" : "");
+}
+
+void CreateRetry::Succeeded()
+{
+	if (m_failures)
+		LogInfo("%s: resources created after %u failed attempt%s.", m_effect, m_failures, m_failures == 1 ? "" : "s");
+	m_failures = 0;
 }
 
 } // namespace core

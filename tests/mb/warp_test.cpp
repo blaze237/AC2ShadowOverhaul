@@ -10,6 +10,12 @@
 //           wall and the tile limit on the block; the wall's stripes blur; the nearer block streaks
 //           over the wall
 //   short - the same with a 4 px limit: the block's streak stops at it
+// The cases above run without the near fade; these with the default one (no blur within 4 m, all of
+// it from 8 m):
+//   near  - pan's camera: the wall (20 m) blurs exactly as in pan; the block (5 m, early in the fade)
+//           keeps a short streak; the post (3 m, where Ezio would be) doesn't move and stays sharp:
+//           neither the wall behind it nor the block smears over it, and it doesn't streak over them
+//   debug - near with the debug view: it shows the faded velocity (the post as standing still)
 // Writes mb_warp_<case>.png (top: input, bottom: output).
 //
 // The HLSL is compiled for shader model 4 in backwards-compatibility mode with MB_D3D11 defined.
@@ -288,6 +294,8 @@ struct Case
 	double camMovePx; // the wall's screen motion from the camera (px, x right); things at depth z move camMovePx * 20 / z
 	float strength;
 	UINT K;           // tile size = longest half-streak (px)
+	float nearStart = 0.0f, nearEnd = 0.0f; // the near fade (m); both 0: none
+	float debugView = 0.0f;
 };
 
 struct Result
@@ -337,7 +345,8 @@ static Result RunCase(const Case& cs)
 	float reproj[4][4];
 	bool camValid = ReprojectionMatrix(now, then, reproj);
 	CHECK(camValid, "%s: reprojection matrix", cs.name);
-	const float c[10][4] = {
+	const float nearScale = cs.nearEnd > cs.nearStart ? 1.0f / (cs.nearEnd - cs.nearStart) : 1e4f; // as motionblur.cpp
+	const float c[11][4] = {
 		{ (float)W, (float)H, 1.0f / W, 1.0f / H },
 		{ now.f.A, now.f.B, now.f.P00, now.f.P11 },
 		{ now.f.P02, now.f.P12, 0, 0 },
@@ -346,12 +355,13 @@ static Result RunCase(const Case& cs)
 		{ reproj[2][0], reproj[2][1], reproj[2][2], reproj[2][3] },
 		{ reproj[3][0], reproj[3][1], reproj[3][2], reproj[3][3] },
 		{ cs.strength, 1.0f, 0.0f, (float)K }, // shutter 1: the streak is the whole frame's motion
-		{ 16.0f, 0.05f, 0.0f, 0.0f },
+		{ 16.0f, 0.05f, cs.debugView, 0.0f },
 		{ (float)tx, (float)ty, 1.0f / tx, 1.0f / ty },
+		{ cs.nearStart, nearScale, 0.0f, 0.0f },
 	};
-	const char* names[10] = { "c_Size", "c_Proj", "c_Proj2", "c_Reproj0", "c_Reproj1", "c_Reproj2", "c_Reproj3", "c_Blur", "c_Params", "c_Tiles" };
+	const char* names[11] = { "c_Size", "c_Proj", "c_Proj2", "c_Reproj0", "c_Reproj1", "c_Reproj2", "c_Reproj3", "c_Blur", "c_Params", "c_Tiles", "c_Near" };
 	for (Pass* p : { &g_prep, &g_tileMax, &g_nmax, &g_recon })
-		for (int k = 0; k < 10; k++)
+		for (int k = 0; k < 11; k++)
 			SetConst(*p, names[k], c[k]);
 
 	Draw(g_prep, tPrep, { { "s_0", tZw.srv } });
@@ -512,6 +522,7 @@ int main()
 
 	int fx, fy;
 	const int cy = (OY0 + OY1) / 2;
+	Result pan; // for the near fade cases
 	{
 		printf("== still: the camera doesn't move\n");
 		Case cs = { "still", 0.0, 1.0f, K };
@@ -534,6 +545,7 @@ int main()
 		Case cs = { "pan", 8.0, 1.0f, K };
 		Result r = RunCase(cs);
 		SavePng(cs.name, r);
+		pan = r;
 		CHECK(!AnyNan(r), "pan: NaN or huge values");
 		// Velocities: half the motion (the streak runs from -v to +v), clamped to K; nearer = longer.
 		float vWall = At(r.prep, 20, 20, 0), vBlock = At(r.prep, OX0 + 20, cy, 0);
@@ -565,6 +577,71 @@ int main()
 		printf("  block's half-velocity %.2f px; red 10 px left of the block %.3f\n", vBlock, red);
 		CHECK(fabsf(fabsf(vBlock) - 4.0f) < 0.05f, "short: the block's half-velocity is %.3f px, expected 4", vBlock);
 		CHECK(fabsf(red) < 0.01f, "short: the streak is longer than the limit (%.3f)", red);
+	}
+	// Blue over the grey wall (r = g = b there) just left of the post where it sticks out above the
+	// block: the post streaking over the wall.
+	auto postBlue = [&](const Result& r) { return At(r.out, PX0 - 2, PY0 + 4, 2) - At(r.out, PX0 - 2, PY0 + 4, 1); };
+	{
+		printf("== near: pan's camera with the near fade (none within 4 m, full from 8 m)\n");
+		Case cs = { "near", 8.0, 1.0f, K, 4.0f, 8.0f };
+		Result r = RunCase(cs);
+		SavePng(cs.name, r);
+		CHECK(!AnyNan(r), "near: NaN or huge values");
+		// The wall is past the fade: the same velocity as without it. The block at 5 m is a quarter
+		// into the ramp: smoothstep 0.15625 of its 16 px. The post at 3 m: nothing.
+		float vWall = At(r.prep, 20, 20, 0), vBlock = At(r.prep, OX0 + 5, cy, 0), vPost = At(r.prep, PX0 + 2, PY0 + 4, 0);
+		const float vBlockWant = 16.0f * 0.15625f;
+		printf("  half-velocity: wall %.2f px, block %.2f px (expected %.2f), post %.2f px\n", vWall, vBlock, vBlockWant, vPost);
+		CHECK(vWall == At(pan.prep, 20, 20, 0), "near: the wall's velocity %.3f differs from pan's %.3f", vWall, At(pan.prep, 20, 20, 0));
+		CHECK(fabsf(fabsf(vBlock) - vBlockWant) < 0.05f && vBlock * vWall > 0, "near: the block's half-velocity is %.3f px, expected %.3f", vBlock,
+			vBlockWant);
+		bool postStill = true;
+		for (int y = PY0; y < PY1; y++)
+			for (int x = PX0; x < PX1; x++)
+				postStill = postStill && At(r.prep, x, y, 0) == 0.0f && At(r.prep, x, y, 1) == 0.0f;
+		CHECK(postStill, "near: the post (3 m) has a velocity");
+		// Far from the near things (tile rows 0-1 and their neighbours, less the quarter tile jitter)
+		// the output is pan's, bit for bit.
+		bool sameFar = true;
+		for (int y = 0; y < 24 && sameFar; y++)
+			for (int x = 0; x < (int)W && sameFar; x++)
+				for (int k = 0; k < 3; k++)
+					if (At(r.out, x, y, k) != At(pan.out, x, y, k))
+					{
+						sameFar = false;
+						fx = x, fy = y;
+					}
+		CHECK(sameFar, "near: the far wall's blur differs from pan's at %d,%d", fx, fy);
+		// The post is untouched: the moving wall behind it (and the block) don't smear over it.
+		float worst = 0;
+		for (int y = PY0; y < PY1; y++)
+			for (int x = PX0; x < PX1; x++)
+				for (int k = 0; k < 3; k++)
+					worst = fmaxf(worst, fabsf(At(r.out, x, y, k) - At(r.in, x, y, k)));
+		printf("  post: largest change %.5f\n", worst);
+		CHECK(worst < 1e-3f, "near: the post changed by up to %.4f (the background smeared over it)", worst);
+		// ... and it doesn't streak over the wall either, while without the fade it does.
+		printf("  blue left of the post: pan %.3f, near %.3f\n", postBlue(pan), postBlue(r));
+		CHECK(postBlue(pan) > 0.05f, "near: without the fade the post should streak over the wall (%.3f)", postBlue(pan));
+		CHECK(fabsf(postBlue(r)) < 0.01f, "near: the still post streaks over the wall (%.3f)", postBlue(r));
+		// The block (5 m) still streaks over the wall, but only about its faded 2.5 px half-velocity.
+		auto red = [&](const Result& q, int d) { return At(q.out, OX0 - d, cy, 0) - At(q.out, OX0 - d, cy, 1); };
+		printf("  red left of the block: 1 px pan %.3f near %.3f, 3 px pan %.3f near %.3f, 10 px pan %.3f near %.3f\n", red(pan, 1), red(r, 1),
+			red(pan, 3), red(r, 3), red(pan, 10), red(r, 10));
+		CHECK(red(r, 1) > 0.02f, "near: the block (5 m, partly faded) doesn't streak at all (%.3f)", red(r, 1));
+		CHECK(red(r, 3) < 0.25f * red(pan, 3) && fabsf(red(r, 10)) < 0.01f, "near: the block streaks further than its faded motion (%.3f, %.3f)",
+			red(r, 3), red(r, 10));
+	}
+	{
+		printf("== debug: the debug view shows the faded velocity\n");
+		Case cs = { "debug", 8.0, 1.0f, K, 4.0f, 8.0f, 1.0f };
+		Result r = RunCase(cs);
+		// DebugView: (0.5 + 0.5 d, 0.5) * saturate(2 |d| + 0.15), d = velocity / K. Still: 0.075 grey.
+		float post = At(r.out, PX0 + 2, PY0 + 4, 0), wall = At(r.out, 20, 20, 2);
+		const float wallWant = 0.5f * (2.0f * 4.0f / K + 0.15f);
+		printf("  post %.3f (expected 0.075), wall blue %.3f (expected %.3f)\n", post, wall, wallWant);
+		CHECK(fabsf(post - 0.075f) < 0.002f && fabsf(At(r.out, PX0 + 2, PY0 + 4, 1) - 0.075f) < 0.002f, "debug: the post isn't shown still (%.3f)", post);
+		CHECK(fabsf(wall - wallWant) < 0.002f, "debug: the wall's velocity shows as %.3f, expected %.3f", wall, wallWant);
 	}
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
 	return g_failures ? 1 : 0;

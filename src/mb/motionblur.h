@@ -5,7 +5,9 @@
 // z/w target, reprojected with last frame's camera. Then a reconstruction filter
 // (shaders/motionblur.hlsl: tile max, neighbour max and a depth-aware gather) blurs the HDR scene
 // colour along it. Only the camera's motion blurs: the game has no motion vectors for its
-// characters, and a figure the camera follows moves with the camera anyway.
+// characters. A figure the camera follows moves with the camera, so it shouldn't blur at all, but
+// the reprojection takes it for part of the still world: the blur fades out over the first few
+// metres of depth (the near fade), where Ezio and those beside him are.
 //
 // It runs on its own; with TAA it blurs TAA's resolved image (TAA's history stays sharp). Nothing
 // runs while the camera stands still. The menu is [Menu] MotionBlurMenuKey (F6, mb/menu.cpp).
@@ -30,6 +32,11 @@ struct MbSettings
 	int maxBlur;    // longest streak, pixels at 1080p (scaled with the resolution)
 	int samples;    // gather samples per pixel
 	int debugView;  // 0 off, 1 velocity
+	// Near fade (metres of view depth): the camera follows Ezio, who moves with it and so shouldn't
+	// blur, but the camera-only reprojection says he moved like the world behind him. No blur
+	// nearer than nearStart, all of it from nearEnd on, a smooth step between.
+	float nearStart;
+	float nearEnd;  // at least nearStart (equal: a hard step; both 0: no fade)
 };
 MbSettings Mb_GetSettings();
 void Mb_SetSettings(const MbSettings& s); // clamps

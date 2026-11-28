@@ -35,7 +35,9 @@
 //                           rT.w, rS.w = octahedral encoding of rN + 2 (Ka.x = 0 without a normal) ;
 //                           mov oC2, rT ; mov oC3, rS
 //   Shaders that write oC1 but don't match get "mov oC2, Ka.x ; mov oC3, Ka.x" at the top, so the
-//   targets never keep a value from a surface hidden behind them.
+//   targets never keep a value from a surface hidden behind them. LitParts::zeroOnly asks for just
+//   that (and Ka's def), skipping the analysis: what the plugin falls back to when the driver
+//   rejects the full rewrite, rather than the game's shader writing nothing to those targets.
 //   The encoding: p = N / (|N.x| + |N.y| + |N.z|); where N.z < 0, p.xy = (1 - |p.yx|) * sign(p.xy);
 //   + 2 so that 0 (a target cleared, an unmatched shader) is never a normal (core/geoprep.hlsl).
 // SSGI (fresh temps G, Q; constant Kg = (1, 0, 0, 0)), right before the combine:
@@ -693,6 +695,14 @@ int FreeConst(const bool used[256], int top, int reserveLo = -1, int reserveHi =
 bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result, LitRewriteResult& r)
 {
 	r = LitRewriteResult();
+	// Zero outputs only: no analysis, no temps, no SSGI; the same path as an unmatched AO shader.
+	// aoZero: the same AO outputs, with SSGI's part where it applies.
+	const bool zeroOnly = parts.zeroOnly;
+	const bool aoZero = zeroOnly || parts.aoZero;
+	if (zeroOnly)
+		parts.gi = false;
+	if (aoZero)
+		parts.ao = true;
 	if (parts.gi)
 		ssgi::g_giLastLayout = ssgi::GiRewriteLayout();
 	bool ao = parts.ao, gi = parts.gi;
@@ -757,10 +767,10 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 
 	Lighting L;
 	std::string why;
-	const bool found = AnalyseLighting(code, insts, vars, L, why);
-	bool aoMatched = ao && found && L.fogNegatable;
+	const bool found = (gi || (ao && !aoZero)) && AnalyseLighting(code, insts, vars, L, why);
+	bool aoMatched = ao && !aoZero && found && L.fogNegatable;
 	if (ao && !aoMatched)
-		r.aoWhy = !found ? why : "unusual fog factor";
+		r.aoWhy = aoZero ? "zero outputs asked for" : !found ? why : "unusual fog factor";
 	if (gi && !(found && L.albedoFound))
 	{
 		gi = false;
@@ -785,7 +795,7 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 	// the reprojection) and S takes A's place (dead after the bounce light is added), so 3.
 	const int base = maxTemp + 1;
 	int G = -1, Q = -1, A = -1, T = -1, S = -1;
-	if (ao && gi && base + 2 > 31)
+	if (aoMatched && gi && base + 2 > 31)
 	{
 		gi = false; // keep AO, the shader's first job in this plugin
 		r.giWhy = "no free temp register";
@@ -801,13 +811,15 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 			r.giWhy = "no free temp register";
 		}
 	}
-	if (ao)
+	if (aoMatched) // the zero outputs need no temps (and the shader may have none left)
 	{
 		T = gi ? Q : base;
 		S = gi ? base + 2 : base + 1;
 		if (S > 31)
 		{
-			ao = aoMatched = false;
+			// Too few temps for the light: the outputs as zero instead (only Ka), never left unwritten.
+			aoMatched = false;
+			T = S = -1;
 			r.aoWhy = "no free temp register";
 		}
 	}

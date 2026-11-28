@@ -28,12 +28,13 @@ static bool g_enabled = false;
 static volatile bool g_on = true;
 static volatile float g_intensity = 1.0f;
 static volatile int g_view = 0;
-static float g_radius = 10.0f, g_maxScreenRadius = 1.0f, g_thickness = 0.5f, g_minBlend = 0.1f, g_radianceClamp = 4.0f, g_depthTolerance = 0.05f;
+static float g_radius = 7.0f, g_maxScreenRadius = 1.0f, g_thickness = 0.5f, g_minBlend = 0.1f, g_radianceClamp = 4.0f, g_depthTolerance = 0.05f;
 static volatile float g_historyClip = 1.5f; // history clipped to this frame's mean +- this many standard deviations (0 = off)
 // Intensity is capped at 2: the radiance pass keeps the bounce feeding back into itself from gaining
 // more than it does at intensity 1 (see PS_Radiance in shaders/ssgi.hlsl), which holds up to 2.
 static const float kMaxIntensity = 2.0f;
-static int g_slices = 3, g_steps = 8;
+static int g_slices = 1, g_steps = 8;
+static volatile bool g_quarter = true; // trace one texel of each 2x2 half-res block per frame, then upsample
 static volatile bool g_historyReset = false; // set when switched on/off (no stale light when turned back on)
 
 bool GI_Enabled() { return g_enabled; }
@@ -54,18 +55,19 @@ bool GI_Init()
 	}
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
 	g_intensity = Clamp(IniFloat(S, "Intensity", 1.0f), 0.0f, kMaxIntensity);
-	g_radius = Clamp(IniFloat(S, "Radius", 10.0f), 0.25f, 50.0f);
+	g_radius = Clamp(IniFloat(S, "Radius", 7.0f), 0.25f, 50.0f);
 	g_maxScreenRadius = Clamp(IniFloat(S, "MaxScreenRadius", 1.0f), 0.05f, 4.0f);
 	g_thickness = Clamp(IniFloat(S, "Thickness", 0.5f), 0.02f, 10.0f);
-	g_slices = (int)Clamp((float)IniInt(S, "Slices", 3), 1, 8);
+	g_slices = (int)Clamp((float)IniInt(S, "Slices", 1), 1, 8);
 	g_steps = (int)Clamp((float)IniInt(S, "Steps", 8), 2, 24);
 	g_minBlend = Clamp(IniFloat(S, "TemporalBlend", 0.1f), 0.02f, 1.0f);
 	g_radianceClamp = Clamp(IniFloat(S, "RadianceClamp", 4.0f), 0.1f, 1000.0f);
 	g_historyClip = Clamp(IniFloat(S, "HistoryClamp", 1.5f), 0.0f, 4.0f);
+	g_quarter = IniInt(S, "QuarterResTrace", 1) != 0;
 	g_view = (int)Clamp((float)IniInt(S, "DebugView", 0), 0, 3);
-	LogInfo("SSGI: intensity %.2f, radius %.2f m (at most %.2f x screen height), thickness %.2f m, %d slices x %d steps, temporal blend %.2f, radiance clamp %.1f, history clamp %.2f%s.",
+	LogInfo("SSGI: intensity %.2f, radius %.2f m (at most %.2f x screen height), thickness %.2f m, %d slices x %d steps, temporal blend %.2f, radiance clamp %.1f, history clamp %.2f, %s-res trace%s.",
 		(double)g_intensity, (double)g_radius, (double)g_maxScreenRadius, (double)g_thickness, g_slices, g_steps, (double)g_minBlend, (double)g_radianceClamp,
-		(double)g_historyClip, g_on ? "" : " (starting off)");
+		(double)g_historyClip, g_quarter ? "quarter" : "half", g_on ? "" : " (starting off)");
 	return true;
 }
 
@@ -86,6 +88,7 @@ float GI_GetSetting(int s)
 	case GS_BLEND: return g_minBlend;
 	case GS_CLAMP: return g_radianceClamp;
 	case GS_HISTORY_CLAMP: return g_historyClip;
+	case GS_QUARTER: return g_quarter ? 1.0f : 0.0f;
 	}
 	return 0;
 }
@@ -111,6 +114,7 @@ void GI_SetSetting(int s, float v)
 	case GS_BLEND: g_minBlend = Clamp(v, 0.02f, 1.0f); break;
 	case GS_CLAMP: g_radianceClamp = Clamp(v, 0.1f, 1000.0f); break;
 	case GS_HISTORY_CLAMP: g_historyClip = Clamp(v, 0.0f, 4.0f); break;
+	case GS_QUARTER: g_quarter = v > 0.5f; break;
 	}
 }
 
@@ -134,6 +138,9 @@ static const core::Camera& Cam() { return core::Scene().rasterCamera; }
 
 static const core::DeviceFns& D = core::Orig();
 
+static core::RenderTarget g_rawQuarter; // made when first wanted (QuarterTarget)
+static UINT g_qw, g_qh;
+static bool g_quarterFailed = false;    // it couldn't be made: half res until the targets are made again
 static core::RenderTarget g_rad, g_raw, g_hist[2], g_tmp, g_out[2], g_black, g_colourCopy;
 // g_out has GI_LEVELS mip levels; only the first and the last are written and read (see gi.h). The
 // last is drawn into g_coarse and copied into g_outLast (drawing into it while reading the first
@@ -144,10 +151,11 @@ static D3DFORMAT g_colourCopyFmt = D3DFMT_UNKNOWN;
 static UINT g_w, g_h, g_hw, g_hh;
 static core::PassState g_state;
 static IDirect3DVertexShader9* g_vsFull;
-static IDirect3DPixelShader9 *g_psRadiance, *g_psTrace, *g_psTemporal, *g_psBlur, *g_psCoarse, *g_psDebug;
+static IDirect3DPixelShader9 *g_psRadiance, *g_psTrace, *g_psTraceQuarter, *g_psUpsample, *g_psTemporal, *g_psBlur, *g_psCoarse, *g_psDebug;
 static IDirect3DVertexDeclaration9* g_decl;
-static bool g_failed = false;
+static bool g_failed = false; // can't run on this device: no pixel shader 3.0, or the shaders failed (for good)
 static bool g_capsChecked = false;
+static core::CreateRetry g_retry("SSGI"); // its render targets / state block couldn't be made: later
 
 // Frame-to-frame state.
 static int g_cur = 0;             // history written this frame; 1 - g_cur = last frame's
@@ -157,8 +165,19 @@ static bool g_histValid = false;  // g_hist[1 - g_cur] holds last frame's (its g
 static bool g_wroteThisFrame = false;
 static unsigned g_frame = 0;
 
-static void ReleaseTargets()
+static bool g_inPass, g_pending, g_giBound;
+static IDirect3DSurface9 *g_depthSurf, *g_colourSurf;
+static IDirect3DBaseTexture9* g_gameTex13;
+
+// dev: if our texture is bound to s13, the game's (or nothing) goes back there first, so the
+// rewritten shaders don't keep sampling a texture we no longer hold (nullptr: a Reset, which
+// clears every binding itself).
+static void ReleaseTargets(IDirect3DDevice9* dev)
 {
+	// Not g_giBound alone: UnbindGi leaves our black there when the game has no texture of its own.
+	if (dev && g_black.tex && (g_giBound || !g_gameTex13))
+		D.SetTexture(dev, GI_SAMPLER, g_gameTex13);
+	g_giBound = false;
 	for (int i = 0; i < 2; i++)
 	{
 		g_hist[i].Release();
@@ -170,6 +189,8 @@ static void ReleaseTargets()
 	g_coarse.Release();
 	g_rad.Release();
 	g_raw.Release();
+	g_rawQuarter.Release();
+	g_quarterFailed = false;
 	g_tmp.Release();
 	g_black.Release();
 	g_colourCopy.Release();
@@ -179,11 +200,11 @@ static void ReleaseTargets()
 	g_outValid = g_histValid = g_wroteThisFrame = false;
 }
 
-static void Fail(const char* what, HRESULT hr)
+static void Fail(IDirect3DDevice9* dev, const char* what, HRESULT hr)
 {
 	LogWarn("SSGI disabled: %s (0x%08lX).", what, hr);
 	g_failed = true;
-	ReleaseTargets();
+	ReleaseTargets(dev);
 }
 
 static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
@@ -197,7 +218,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 		dev->GetDeviceCaps(&caps);
 		if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0))
 		{
-			Fail("the GPU lacks pixel shader 3.0", 0);
+			Fail(dev, "the GPU lacks pixel shader 3.0", 0);
 			return false;
 		}
 	}
@@ -206,18 +227,22 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 		HRESULT hr;
 		if (FAILED(hr = D.CreateVertexShader(dev, kGiFullscreenVs, &g_vsFull)) || FAILED(hr = D.CreatePixelShader(dev, kGiRadiancePs, &g_psRadiance)) ||
 			FAILED(hr = D.CreatePixelShader(dev, kGiTracePs, &g_psTrace)) ||
+			FAILED(hr = D.CreatePixelShader(dev, kGiTraceQuarterPs, &g_psTraceQuarter)) ||
+			FAILED(hr = D.CreatePixelShader(dev, kGiUpsamplePs, &g_psUpsample)) ||
 			FAILED(hr = D.CreatePixelShader(dev, kGiTemporalPs, &g_psTemporal)) ||
 			FAILED(hr = D.CreatePixelShader(dev, kGiBlurPs, &g_psBlur)) || FAILED(hr = D.CreatePixelShader(dev, kGiCoarsePs, &g_psCoarse)) ||
 			FAILED(hr = D.CreatePixelShader(dev, kGiDebugPs, &g_psDebug)) ||
 			!(g_decl = core::FullscreenDecl(dev)))
 		{
-			Fail("could not create its shaders", hr);
+			Fail(dev, "could not create its shaders", hr);
 			return false;
 		}
 	}
 	if (g_out[0].tex && g_w == w && g_h == h)
 		return true;
-	ReleaseTargets();
+	if (!g_retry.Due())
+		return false; // the last attempt failed: no SSGI until its pause is over
+	ReleaseTargets(dev);
 	UINT hw = (w + 1) / 2, hh = (h + 1) / 2;
 	const D3DFORMAT F = D3DFMT_A16B16G16R16F;
 	bool ok = SUCCEEDED(g_rad.Create(dev, hw, hh, F)) && SUCCEEDED(g_raw.Create(dev, hw, hh, F)) && SUCCEEDED(g_tmp.Create(dev, hw, hh, F)) &&
@@ -234,10 +259,26 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	HRESULT hr = ok ? g_state.Create(dev) : E_FAIL;
 	if (!ok || FAILED(hr))
 	{
-		Fail(ok ? "could not create a state block" : "could not create its render targets", hr);
+		// May be a passing shortage of video memory (core::CreateRetry): release and try again later.
+		ReleaseTargets(dev);
+		g_retry.Failed(ok ? "could not create a state block" : "could not create its render targets", hr);
 		return false;
 	}
+	g_retry.Succeeded();
 	dev->ColorFill(g_black.surf, NULL, 0);
+	// The GI texture's middle levels are never drawn (only the first and the last are, gi.h) nor
+	// read today (the shaders pick their level explicitly), but a new render target holds whatever
+	// was in that memory, NaN included: black, so a later change that reads them can't pick that up.
+	for (int i = 0; i < 2; i++)
+		for (UINT level = 1; level + 1 < GI_LEVELS; level++)
+		{
+			IDirect3DSurface9* s = nullptr;
+			if (SUCCEEDED(g_out[i].tex->GetSurfaceLevel(level, &s)) && s)
+			{
+				dev->ColorFill(s, NULL, 0);
+				s->Release();
+			}
+		}
 	g_w = w;
 	g_h = h;
 	g_hw = hw;
@@ -246,13 +287,10 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	return true;
 }
 
-static bool g_inPass, g_pending, g_giBound;
-static IDirect3DSurface9 *g_depthSurf, *g_colourSurf;
-static IDirect3DBaseTexture9* g_gameTex13;
-
 void GI_OnLostDevice()
 {
-	ReleaseTargets();
+	ReleaseTargets(nullptr);
+	g_retry.Reset(); // the Reset frees video memory: try again at once
 	g_inPass = g_pending = g_giBound = false;
 	g_depthSurf = g_colourSurf = nullptr;
 	g_gameTex13 = nullptr;
@@ -263,7 +301,7 @@ void GI_OnLostDevice()
 // g_inPass: the game's z/w target is bound as RT1. g_pending: the pass ended; our passes are due
 // before the next thing that draws. g_giBound: s13 holds our texture (else black or the game's).
 // g_depthSurf / g_colourSurf: the game's z/w and scene colour targets of the pass. g_gameTex13:
-// what the game itself last bound to s13. (Declared above GI_OnLostDevice.)
+// what the game itself last bound to s13. (Declared above ReleaseTargets.)
 static bool g_done = false;      // our passes ran this frame (or were skipped for good)
 static bool g_constsDirty = false;
 static bool g_cut = false;       // this frame's camera jumped: no GI from the last frame
@@ -281,7 +319,7 @@ void GI_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 
 static bool IsOpaquePass(IDirect3DSurface9* s, IDirect3DSurface9* rt0, UINT& w, UINT& h)
 {
-	const core::ZwBinding b = core::InspectRt1(s, rt0);
+	const core::ZwBinding b = core::Scene_Rt1Binding(s, rt0); // inspected once per bind (core/scene.h)
 	if (!b.zw)
 		return false;
 	if (b.colourMsaa)
@@ -341,7 +379,8 @@ bool GI_BeforeSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfa
 
 void GI_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s, IDirect3DSurface9* rt0)
 {
-	if (!g_enabled || g_failed)
+	// A pure device never gives us the camera (core/scene.h): off, as if the resources had failed.
+	if (!g_enabled || g_failed || core::Scene().pureDevice)
 		return;
 	if (index == 0)
 	{
@@ -525,6 +564,24 @@ static IDirect3DTexture9* ColourTexture(IDirect3DDevice9* dev)
 	return g_colourCopy.tex;
 }
 
+// The quarter-res trace target; false (trace at half res) if it can't be made.
+static bool QuarterTarget(IDirect3DDevice9* dev)
+{
+	if (g_rawQuarter.tex)
+		return true;
+	if (g_quarterFailed)
+		return false;
+	g_qw = (g_hw + 1) / 2;
+	g_qh = (g_hh + 1) / 2;
+	HRESULT hr = g_rawQuarter.Create(dev, g_qw, g_qh, D3DFMT_A16B16G16R16F);
+	if (SUCCEEDED(hr))
+		return true;
+	g_rawQuarter.Release();
+	g_quarterFailed = true;
+	LogWarn("SSGI: could not create the quarter-res trace target (0x%08lX); tracing at half res.", hr);
+	return false;
+}
+
 static void RunPasses(IDirect3DDevice9* dev)
 {
 	g_pending = false;
@@ -573,7 +630,11 @@ static void RunPasses(IDirect3DDevice9* dev)
 	float giRows[3][4];
 	GiRows(giRows);
 	const float feedback = giRead != g_black.tex && g_intensity > 1.0f ? 1.0f - 1.0f / g_intensity : 0.0f;
-	const float c[15][4] = {
+	// Which texel of each 2x2 block this frame traces: all four in turn, opposite corners first.
+	static const float kTraced[4][2] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+	const bool quarter = g_quarter && QuarterTarget(dev);
+	const float* traced = kTraced[g_frame % 4];
+	const float c[16][4] = {
 		{ (float)g_w, (float)g_h, 1.0f / g_w, 1.0f / g_h },
 		{ (float)g_hw, (float)g_hh, 1.0f / g_hw, 1.0f / g_hh },
 		{ cam.A, cam.B, cam.P00, cam.P11 },
@@ -584,13 +645,14 @@ static void RunPasses(IDirect3DDevice9* dev)
 		{ rows[1][0], rows[1][1], rows[1][2], rows[1][3] },
 		{ rows[2][0], rows[2][1], rows[2][2], rows[2][3] },
 		{ minBlend, g_depthTolerance, reproject ? 1.0f : 0.0f, 1.0f / minBlend },
-		{ 1.5f, 0, 0, 0 },
+		{ 1.5f, 0, 0, quarter ? 1.0f : 0.0f },
 		{ giRows[0][0], giRows[0][1], giRows[0][2], giRows[0][3] },
 		{ giRows[1][0], giRows[1][1], giRows[1][2], giRows[1][3] },
 		{ giRows[2][0], giRows[2][1], giRows[2][2], giRows[2][3] },
 		{ feedback, g_historyClip, kGiDepthTolerance, (float)(GI_LEVELS - 1) },
+		{ (float)g_qw, (float)g_qh, traced[0], traced[1] },
 	};
-	dev->SetPixelShaderConstantF(0, &c[0][0], 15);
+	dev->SetPixelShaderConstantF(0, &c[0][0], 16);
 	g_frame++;
 
 	if (geo)
@@ -611,11 +673,21 @@ static void RunPasses(IDirect3DDevice9* dev)
 		D.SetTexture(dev, 2, nullptr);
 
 		// Trace.
-		core::SetTarget(dev, g_raw.surf, g_hw, g_hh);
+		if (quarter)
+			core::SetTarget(dev, g_rawQuarter.surf, g_qw, g_qh);
+		else
+			core::SetTarget(dev, g_raw.surf, g_hw, g_hh);
 		D.SetTexture(dev, 0, geo);
 		D.SetTexture(dev, 1, g_rad.tex);
-		D.SetPixelShader(dev, g_psTrace);
+		D.SetPixelShader(dev, quarter ? g_psTraceQuarter : g_psTrace);
 		core::DrawFullscreen(dev);
+		if (quarter)
+		{
+			core::SetTarget(dev, g_raw.surf, g_hw, g_hh);
+			D.SetTexture(dev, 1, g_rawQuarter.tex);
+			D.SetPixelShader(dev, g_psUpsample);
+			core::DrawFullscreen(dev);
+		}
 
 		// Temporal.
 		core::SetTarget(dev, g_hist[cur].surf, g_hw, g_hh);
@@ -690,8 +762,11 @@ GiStatus GI_GetStatus()
 	GiStatus st;
 	st.framesTraced = g_frame;
 	st.failed = g_failed;
-	st.traceW = g_hw;
-	st.traceH = g_hh;
+	st.retrying = g_retry.Waiting();
+	st.pureDevice = core::Scene().pureDevice;
+	const bool quarter = g_quarter && g_rawQuarter.tex;
+	st.traceW = quarter ? g_qw : g_hw;
+	st.traceH = quarter ? g_qh : g_hh;
 	return st;
 }
 

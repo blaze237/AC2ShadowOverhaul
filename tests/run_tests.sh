@@ -12,6 +12,9 @@
 #     shader rewrite, the F9 menu (frame dump, on/off switches, soft shadow width), ini saving
 #   - the AO shaders on WARP (D3D11's software renderer, part of Windows) over a synthetic scene
 #   - soft shadow and AO output rewrites on the game's real pixel shaders (*)
+#   - the shadow distance hooks on the game's own code (shadow_harness.cpp: the real
+#     AssassinsCreedIIGame.exe, UPlay, mapped without running; skipped if ../AssassinsCreedIIGame.exe
+#     is absent): cascades, fade, detail distances, render list guards, the cascade hook's EFLAGS
 #  SSGI (tests/ssgi/)
 #   - the SSGI passes on WARP; the rewrite on the game's shaders (*), also stacked on the soft
 #     shadow and AO rewrites, and merged with the AO outputs as the plugin does it (oC2 = the baked
@@ -27,6 +30,8 @@
 #  Motion blur (tests/mb/)
 #   - the passes on WARP (a still camera, a sideways move, near and far, the length limit)
 #   - end to end: alone, with TAA, and switched off; a still camera, a cut, a Reset, the F12 key
+#   - end to end: its render targets failing for a while (the retry every effect shares), and every
+#     effect on a pure device (none of them runs)
 #  Everything at once (combined_test.cpp, combined/)
 #   - the frame order of all effects, one menu open at a time, MSAA, refusal next to an old plugin
 #   - the effects with TAA: the jitter they get is the game's c255, their noise offsets move only while
@@ -150,6 +155,12 @@ if build "AO WARP test" $CXX $OLDFLAGS -o ao_warp_test.exe ao_warp_test.cpp -ld3
 	run "shadows: AO shaders on WARP" . -- ./ao_warp_test.exe
 	run "shadows: AO shaders on WARP (pitched camera)" . -- ./ao_warp_test.exe pitched
 fi
+if [ -f ../AssassinsCreedIIGame.exe ]; then
+	build "shadow harness" $CXX $FLAGS -o shadow_harness.exe shadow_harness.cpp &&
+		run "shadows: distance hooks on the game's code" . -- ./shadow_harness.exe ../AssassinsCreedIIGame.exe
+else
+	echo "== shadows: distance hook harness skipped (no ../AssassinsCreedIIGame.exe)"
+fi
 if [ -n "$SHADERS" ]; then
 	build "soft shadow shader test" $CXX $OLDFLAGS -o softshadow_test.exe softshadow_test.cpp &&
 		run "shadows: soft shadow rewrite on the game's shaders" . '$p' -- ./softshadow_test.exe "$SHADERS"
@@ -230,6 +241,8 @@ if build "motion blur end to end" $CXX $SUB -o e2e_test.exe e2e_test.cpp -ld3d9;
 	run "motion blur: end to end, alone" e2e -- ./AssassinsCreedIIGame.exe
 	run "motion blur: end to end, with TAA" e2e -- ./AssassinsCreedIIGame.exe taa
 	run "motion blur: end to end, switched off" e2e -- ./AssassinsCreedIIGame.exe off
+	run "motion blur: end to end, its targets failing for a while (retried, as every effect does)" e2e -- ./AssassinsCreedIIGame.exe retry
+	run "every effect on a pure device: all stand down" e2e -- ./AssassinsCreedIIGame.exe pure
 fi
 cd ..
 

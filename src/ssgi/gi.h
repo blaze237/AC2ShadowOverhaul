@@ -57,6 +57,7 @@ enum GiSettingId
 	GS_BLEND,      // temporal blend
 	GS_CLAMP,      // radiance clamp
 	GS_HISTORY_CLAMP, // history clipped to this many standard deviations of the trace (0 = off)
+	GS_QUARTER,    // the trace at quarter res (else half)
 	GS_COUNT
 };
 float GI_GetSetting(int id);
@@ -65,7 +66,9 @@ void GI_SetSetting(int id, float v);
 struct GiStatus
 {
 	unsigned framesTraced = 0; // counts up while the passes run
-	bool failed = false;       // resources couldn't be created (see the log)
+	bool failed = false;       // can't run on this GPU: no pixel shader 3.0 or its shaders failed (see the log)
+	bool retrying = false;     // its textures couldn't be created; tried again after a pause (see the log)
+	bool pureDevice = false;   // a pure device: the camera can't be read, so it is off
 	unsigned traceW = 0, traceH = 0;
 };
 GiStatus GI_GetStatus();

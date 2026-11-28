@@ -232,6 +232,8 @@ static void CheckOwnShaders()
 		{ "kGeoPrepNormalsPs", core::kGeoPrepNormalsPs },
 		{ "kGiRadiancePs", ssgi::kGiRadiancePs },
 		{ "kGiTracePs", ssgi::kGiTracePs },
+		{ "kGiTraceQuarterPs", ssgi::kGiTraceQuarterPs },
+		{ "kGiUpsamplePs", ssgi::kGiUpsamplePs },
 		{ "kGiTemporalPs", ssgi::kGiTemporalPs },
 		{ "kGiBlurPs", ssgi::kGiBlurPs },
 		{ "kGiDebugPs", ssgi::kGiDebugPs },

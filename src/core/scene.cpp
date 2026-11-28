@@ -84,6 +84,31 @@ ZwBinding InspectRt1(IDirect3DSurface9* s, IDirect3DSurface9* rt0)
 	return b;
 }
 
+// The last RT1 binding the tracker inspected, and the targets it was inspected with. The game binds
+// RT1 again for every opaque batch, and the effects each ask what that binding is (AO, SSGI, the
+// volumetrics, TAA): four GetDesc and two GetContainer calls per ask, through objects that may be
+// wrapped (ReShade), several times per batch. The tracker sees every bind first (framedump.cpp), so
+// it inspects once and the effects take its answer. Keyed on both surfaces: RT0 can change after RT1
+// was bound, and an effect called with other targets (the tests do) gets them inspected afresh. Only
+// the game's binds reach the tracker (the effects' own go through the original functions or a
+// pass-through scope), so the effects' passes can't leave another surface here.
+static struct
+{
+	bool valid = false;
+	IDirect3DSurface9* s = nullptr;   // not referenced
+	IDirect3DSurface9* rt0 = nullptr; // not referenced
+	ZwBinding b;
+} g_rt1;
+
+static void ForgetRt1() { g_rt1.valid = false; g_rt1.s = g_rt1.rt0 = nullptr; }
+
+ZwBinding Scene_Rt1Binding(IDirect3DSurface9* s, IDirect3DSurface9* rt0)
+{
+	if (g_rt1.valid && s == g_rt1.s && rt0 == g_rt1.rt0)
+		return g_rt1.b;
+	return InspectRt1(s, rt0);
+}
+
 // ---- Vertex shaders: where the camera matrices are ------------------------------------------------
 
 // Game vertex shader -> its g_WorldViewProj / g_World registers. Shaders are created on the loading
@@ -112,6 +137,7 @@ void Scene_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* code)
 struct LightRegisters
 {
 	int sun = -1, sunCount = 0, fog = -1;
+	bool world = false; // a world material (see CaptureLights)
 };
 static SRWLOCK g_psLock = SRWLOCK_INIT;
 static std::unordered_map<void*, LightRegisters> g_psLights;
@@ -128,6 +154,8 @@ void Scene_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* code)
 		{
 			r.sun = c->reg;
 			r.sunCount = c->count;
+			for (const ShaderConstant& k : t.constants)
+				r.world = r.world || k.name.compare(0, 6, "Layer0") == 0;
 		}
 		r.fog = t.Register("g_FogColor", RS_FLOAT4);
 	}
@@ -139,6 +167,11 @@ void Scene_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* code)
 	ReleaseSRWLockExclusive(&g_psLock);
 }
 
+// The game lights its characters with another sun colour than the world, in the same constant (frame
+// dumps: 0.63, 0.56, 0.48 on every character shader, 1.32, 1.11, 0.84 on the world's), and which is
+// drawn first changes with the view. So the colour is the one the world's materials get (their
+// parameters are named Layer0...), kept through frames that draw none; the characters' only stands
+// in until the first world material is seen.
 static void CaptureLights(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
 {
 	if (!ps)
@@ -150,7 +183,7 @@ static void CaptureLights(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
 		r = it->second;
 	ReleaseSRWLockShared(&g_psLock);
 	float v[8];
-	if (r.sun >= 0 && (!S.sunOk || (!S.sunColourOk && r.sunCount >= 2)) &&
+	if (r.sun >= 0 && (!S.sunOk || (r.world && !S.sunColourOk && r.sunCount >= 2)) &&
 		SUCCEEDED(dev->GetPixelShaderConstantF(r.sun, v, r.sunCount >= 2 ? 2 : 1)))
 	{
 		float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -161,11 +194,13 @@ static void CaptureLights(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
 			if (!S.sunKnown)
 				LogInfo("Main pass: sun direction found (%.3f, %.3f, %.3f).", S.sunDir[0], S.sunDir[1], S.sunDir[2]);
 			S.sunOk = S.sunKnown = true;
-			if (r.sunCount >= 2)
+			if (r.sunCount >= 2 && (r.world || !S.sunColourWorld))
 			{
 				for (int k = 0; k < 3; k++)
 					S.sunColour[k] = v[4 + k] > 0 ? v[4 + k] : 0;
-				S.sunColourOk = true;
+				S.sunColourKnown = true;
+				if (r.world)
+					S.sunColourOk = S.sunColourWorld = true;
 			}
 		}
 	}
@@ -235,6 +270,9 @@ void Scene_AfterSetRenderTarget(DWORD index, IDirect3DSurface9* s)
 {
 	if (index == 0)
 	{
+		// The answer cached for RT1 was for the old RT0 (the key would miss anyway; this also keeps a
+		// freed surface's address, reused by a new one, from matching it).
+		ForgetRt1();
 		S.rt0 = s;
 		if (s)
 		{
@@ -248,6 +286,7 @@ void Scene_AfterSetRenderTarget(DWORD index, IDirect3DSurface9* s)
 	if (index != 1)
 		return;
 	S.rt1 = s;
+	ForgetRt1();
 	if (!s)
 	{
 		// Between batches, or the end of the opaque pass.
@@ -265,6 +304,10 @@ void Scene_AfterSetRenderTarget(DWORD index, IDirect3DSurface9* s)
 	}
 	// Binding something else as RT1 doesn't end the pass (only unbinding does), as in the effects.
 	const ZwBinding b = InspectRt1(s, S.rt0);
+	g_rt1.valid = true;
+	g_rt1.s = s;
+	g_rt1.rt0 = S.rt0;
+	g_rt1.b = b;
 	if (!b.MainPass())
 		return;
 	S.passSeen = S.inOpaquePass = true;
@@ -286,8 +329,10 @@ void Scene_BeforeDraw(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs, IDirect
 	if (S.inOpaquePass)
 	{
 		// The first opaque draw with the camera matrices sets this frame's camera; the first ones
-		// with the sun and fog constants, the sun and fog (needs a device whose constants can be
-		// read back, not a pure device).
+		// with the sun and fog constants, the sun and fog. A pure device can't read its constants
+		// back: no point asking it on every opaque draw of every frame.
+		if (S.pureDevice)
+			return;
 		if (!S.camera.ok)
 			CaptureCamera(dev, vs);
 		if (!S.sunOk || !S.sunColourOk || !S.fogOk)
@@ -325,6 +370,7 @@ void Scene_EndFrame()
 
 void Scene_OnLostDevice()
 {
+	ForgetRt1(); // Reset frees the game's targets: their addresses may come back as other surfaces
 	S.passSeen = S.inOpaquePass = S.skySeen = false;
 	S.sceneColour = nullptr;
 	S.sceneColourTexture = nullptr;
@@ -337,6 +383,8 @@ void Scene_OnLostDevice()
 	float zero[2] = { 0, 0 };
 	Scene_TaaJitter(false, zero, zero); // Reset sets every shader constant to 0
 }
+
+void Scene_SetPureDevice(bool pure) { S.pureDevice = pure; }
 
 void Scene_OnDeviceReady(IDirect3DSurface9* backBuffer)
 {

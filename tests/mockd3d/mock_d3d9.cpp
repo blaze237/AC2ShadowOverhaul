@@ -23,6 +23,12 @@ extern "C" __declspec(dllexport) MockAoStats* WINAPI MockGetStats() { return &g_
 extern "C" __declspec(dllexport) MockGiStats* WINAPI MockGetGiStats() { return &g_gi; }
 extern "C" __declspec(dllexport) MockLog* WINAPI MockGetLog() { return &g_log; }
 
+// The next n render target textures fail with D3DERR_OUTOFVIDEOMEMORY (a passing shortage).
+static int g_failRenderTargets = 0;
+extern "C" __declspec(dllexport) void WINAPI MockFailRenderTargets(int n) { g_failRenderTargets = n; }
+// The device was created with D3DCREATE_PUREDEVICE: its shader constants can't be read back.
+static bool g_pureDevice = false;
+
 struct MockTexture;
 
 struct MockSurface : Gen_IDirect3DSurface9
@@ -50,6 +56,7 @@ struct MockSurface : Gen_IDirect3DSurface9
 	STDMETHOD_(ULONG, Release)() override { return --ref; } // never freed (keeps pointers unique)
 	STDMETHOD(GetDesc)(D3DSURFACE_DESC* d) override
 	{
+		g_log.surfaceGetDescs++;
 		*d = desc;
 		return S_OK;
 	}
@@ -84,6 +91,7 @@ struct MockTexture : Gen_IDirect3DTexture9
 
 HRESULT MockSurface::GetContainer(REFIID riid, void** out)
 {
+	g_log.surfaceGetContainers++;
 	if (container && IsEqualGUID(riid, kIID_Tex))
 	{
 		container->AddRef();
@@ -134,11 +142,29 @@ static std::vector<DWORD> CopyCode(const DWORD* code)
 	return v;
 }
 
+// Counted like the real runtime's (Release returns what is left), but never freed, so pointers
+// stay unique and a test can still ask how many references one has (MockPsRef).
 struct MockPS : Gen_IDirect3DPixelShader9
 {
 	std::vector<DWORD> code;
-	STDMETHOD_(ULONG, AddRef)() override { return 1; }
-	STDMETHOD_(ULONG, Release)() override { return 0; }
+	LONG ref = 1;
+	STDMETHOD_(ULONG, AddRef)() override
+	{
+		if (ref++ == 0)
+			g_gi.psLive++;
+		return ref;
+	}
+	STDMETHOD_(ULONG, Release)() override
+	{
+		if (ref <= 0)
+		{
+			g_gi.psOverReleased++; // the real runtime would have freed it already
+			return 0;
+		}
+		if (--ref == 0)
+			g_gi.psLive--;
+		return ref;
+	}
 	STDMETHOD(GetFunction)(void* data, UINT* size) override
 	{
 		*size = (UINT)(code.size() * 4);
@@ -147,6 +173,8 @@ struct MockPS : Gen_IDirect3DPixelShader9
 		return S_OK;
 	}
 };
+
+extern "C" __declspec(dllexport) LONG WINAPI MockPsRef(IDirect3DPixelShader9* ps) { return ps ? static_cast<MockPS*>(ps)->ref : 0; }
 
 struct MockVS : MockUnknown<IDirect3DVertexShader9>
 {
@@ -375,7 +403,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(GetVertexShaderConstantF)(UINT r, float* v, UINT n) override
 	{
-		if (r + n > 256)
+		if (r + n > 256 || g_pureDevice)
 			return D3DERR_INVALIDCALL;
 		memcpy(v, st.vsConst[r], n * 16);
 		return S_OK;
@@ -389,7 +417,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(GetPixelShaderConstantF)(UINT r, float* v, UINT n) override
 	{
-		if (r + n > 224)
+		if (r + n > 224 || g_pureDevice)
 			return D3DERR_INVALIDCALL;
 		memcpy(v, st.psConst[r], n * 16);
 		return S_OK;
@@ -454,6 +482,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		auto ps = new MockPS;
 		ps->code = CopyCode(code);
 		g_gi.psCreated++;
+		g_gi.psLive++;
 		g_gi.psWithS13 += Declares(ps->code, 0xA00F080D);
 		g_gi.psWithOC2 += WritesOC2(ps->code);
 		*out = ps;
@@ -553,6 +582,12 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreateTexture)(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL, IDirect3DTexture9** out, HANDLE*) override
 	{
+		if ((usage & D3DUSAGE_RENDERTARGET) && g_failRenderTargets > 0)
+		{
+			g_failRenderTargets--;
+			*out = nullptr;
+			return D3DERR_OUTOFVIDEOMEMORY;
+		}
 		auto t = new MockTexture;
 		t->count = levels ? (levels > 4 ? 4 : levels) : 1;
 		for (DWORD i = 0; i < t->count; i++)
@@ -618,8 +653,9 @@ struct MockD3D : Gen_IDirect3D9
 		m->Format = D3DFMT_X8R8G8B8;
 		return S_OK;
 	}
-	STDMETHOD(CreateDevice)(UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) override
+	STDMETHOD(CreateDevice)(UINT, D3DDEVTYPE, HWND, DWORD flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) override
 	{
+		g_pureDevice = (flags & D3DCREATE_PUREDEVICE) != 0;
 		*out = new MockDevice(pp);
 		return S_OK;
 	}

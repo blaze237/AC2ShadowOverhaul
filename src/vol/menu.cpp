@@ -89,9 +89,12 @@ void SetAllOn(bool on)
 	}
 	else
 	{
-		g_set.fogOn = g_allSaved.fog;
-		g_set.shaftsOn = g_allSaved.shafts;
-		g_set.view = g_allSaved.view;
+		// Only switch back on what was on before: anything the user switched on in the menu while
+		// everything was off stays on (the snapshot is older than that edit, so it mustn't win).
+		g_set.fogOn = g_set.fogOn || g_allSaved.fog;
+		g_set.shaftsOn = g_set.shaftsOn || g_allSaved.shafts;
+		if (!g_set.view)
+			g_set.view = g_allSaved.view;
 	}
 }
 

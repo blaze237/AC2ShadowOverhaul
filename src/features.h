@@ -18,7 +18,7 @@
 //
 // Every effect draws its own passes through the original device functions, below the hooks, so no
 // effect ever sees another's draws. Text overlays (the menus, the MSAA warning) go through the
-// device's vtable, so the hooks pass straight through while g_fxPassthrough is set.
+// device's vtable, so the hooks pass straight through while Fx_Passthrough() holds.
 #pragma once
 
 #include <windows.h>
@@ -27,7 +27,27 @@
 #include <string>
 #include <stdint.h>
 
-extern volatile bool g_fxPassthrough;
+// Pass-through for the device calls of one thread: the render thread while an effect runs its
+// passes or the overlays draw. Only that thread's calls may skip the hooks: the game creates its
+// shaders on its loading threads as well (core/scene.cpp), and one created there while the render
+// thread is inside an effect must still get the soft shadow, AO / SSGI and TAA jitter rewrites and
+// be registered with the scene. The owner's thread id rather than a thread_local flag, so nothing
+// depends on how the toolchain implements TLS in a DLL loaded with LoadLibrary; thread ids are never
+// 0, so 0 means no owner. Only the render thread sets it (from Present and the hooks of its
+// drawing calls), so one owner at a time is enough.
+extern volatile DWORD g_fxPassthroughThread;
+inline bool Fx_Passthrough() { return g_fxPassthroughThread == GetCurrentThreadId(); }
+
+// Makes this thread's device calls pass straight through for the scope's lifetime; nests (restores
+// what it found, so an inner scope doesn't end an outer one's pass-through early).
+struct FxPassthroughScope
+{
+	DWORD was;
+	FxPassthroughScope() : was(g_fxPassthroughThread) { g_fxPassthroughThread = GetCurrentThreadId(); }
+	~FxPassthroughScope() { g_fxPassthroughThread = was; }
+	FxPassthroughScope(const FxPassthroughScope&) = delete;
+	FxPassthroughScope& operator=(const FxPassthroughScope&) = delete;
+};
 
 // The original (unhooked) device functions the effects draw through are core::Orig() (core/fxpass.h).
 

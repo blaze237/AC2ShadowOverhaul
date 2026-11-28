@@ -358,7 +358,8 @@ static core::PassState g_state;
 static IDirect3DVertexShader9* g_vs;
 static IDirect3DPixelShader9 *g_psMarch, *g_psBlur, *g_psMask, *g_psRadial, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
-static bool g_failed = false;
+static bool g_failed = false; // can't run on this device: no shader model 3.0, or the shaders failed (for good)
+static core::CreateRetry g_retry("Volumetrics"); // its render targets / state block couldn't be made: later
 static const UINT kShaftsDiv = 4;
 // The noise volume (noise.h): kNoiseSize^3 L8 with mips, the cube kNoiseTile x NoiseSize metres
 // across. Made the first time the noise is wanted; if it can't be (no volume texture support, or a
@@ -393,14 +394,19 @@ static void Fail(const char* what, HRESULT hr)
 	ReleaseTargets();
 }
 
+// A render target or the state block couldn't be made: that may pass (core::CreateRetry).
+static bool Retry(const char* what, HRESULT hr)
+{
+	ReleaseTargets();
+	g_retry.Failed(what, hr);
+	return false;
+}
+
 static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, core::RenderTarget& t)
 {
 	HRESULT hr = t.Create(dev, w, h, D3DFMT_A16B16G16R16F);
 	if (FAILED(hr))
-	{
-		Fail("could not create its render targets", hr);
-		return false;
-	}
+		return Retry("could not create its render targets", hr);
 	dev->ColorFill(t.surf, NULL, 0); // nothing undefined (NaN) is ever sampled
 	return true;
 }
@@ -436,6 +442,8 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	UINT div = (UINT)g_set.resolution;
 	if (g_state.Ready() && g_w == w && g_h == h && g_div == div)
 		return true;
+	if (!g_retry.Due())
+		return false; // the last attempt failed: none until its pause is over
 	ReleaseTargets();
 	UINT lw = (w + div - 1) / div, lh = (h + div - 1) / div;
 	UINT sw = (w + kShaftsDiv - 1) / kShaftsDiv, sh = (h + kShaftsDiv - 1) / kShaftsDiv;
@@ -444,10 +452,8 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 			return false;
 	HRESULT hr = g_state.Create(dev);
 	if (FAILED(hr))
-	{
-		Fail("could not create a state block", hr);
-		return false;
-	}
+		return Retry("could not create a state block", hr);
+	g_retry.Succeeded();
 	g_w = w;
 	g_h = h;
 	g_div = div;
@@ -521,6 +527,7 @@ void Vol_OnLostDevice()
 {
 	ReleaseFrameRefs();
 	ReleaseTargets();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
 }
 
 // ---- Frame tracking ----------------------------------------------------------------------------
@@ -546,11 +553,20 @@ static IDirect3DSurface9* g_depthRt;  // the game's z/w target during the pass
 static const char* g_status = "waiting for the game's 3D scene";
 static int g_framesApplied = 0;
 
-const char* Vol_Status() { return g_status; }
+const char* Vol_Status()
+{
+	if (core::Scene().pureDevice)
+		return "unavailable: pure device (the camera can't be read)";
+	if (g_failed)
+		return "unavailable: not supported on this GPU (see AC2ShadowOverhaul.log)";
+	if (g_retry.Waiting())
+		return "waiting: could not create its textures, trying again (see AC2ShadowOverhaul.log)";
+	return g_status;
+}
 
 static bool IsZwTarget(IDirect3DSurface9* s, IDirect3DSurface9* rt0)
 {
-	const core::ZwBinding b = core::InspectRt1(s, rt0);
+	const core::ZwBinding b = core::Scene_Rt1Binding(s, rt0); // inspected once per bind (core/scene.h)
 	if (!b.zw)
 		return false;
 	if (b.colourMsaa)
@@ -583,7 +599,9 @@ void Vol_BeforeSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurf
 
 void Vol_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s)
 {
-	if (index != 1)
+	// A pure device never gives us the camera (core/scene.h): the pass is never followed, so nothing
+	// runs (nor reads constants per draw).
+	if (index != 1 || core::Scene().pureDevice)
 		return;
 	IDirect3DSurface9* rt0 = core::Scene().rt0;
 	if (s)
@@ -696,7 +714,7 @@ static void Apply(IDirect3DDevice9* dev)
 		return;
 	// The sun and fog of this frame, as the scene tracker read them from the opaque draws.
 	const core::SceneState& sc = core::Scene();
-	g_frame.sun = sc.sunOk && sc.sunColourOk;
+	g_frame.sun = sc.sunOk && sc.sunColourKnown;
 	g_frame.fog = sc.fogOk;
 	for (int k = 0; k < 3; k++)
 	{
@@ -705,6 +723,28 @@ static void Apply(IDirect3DDevice9* dev)
 	}
 	memcpy(g_frame.fogColor, sc.fogColour, sizeof(g_frame.fogColor));
 	const FrameData& F = g_frame;
+	// Anything that turns the fog off or changes its look from one frame to the next, logged as it
+	// changes (the first 200 times), for reports of fog that comes and goes with the view.
+	{
+		static int state = -1, lines = 0;
+		static float col[6];
+		const int now = (F.cam ? 1 : 0) | (F.sun ? 2 : 0) | (F.fog ? 4 : 0) | (F.shadow ? 8 : 0) | (F.light ? 16 : 0) | (g_skySeen ? 32 : 0) | (F.cloudTex ? 64 : 0);
+		bool changed = now != state;
+		for (int k = 0; k < 6; k++)
+		{
+			const float v = k < 3 ? F.sunCol[k] : F.fogColor[k - 3];
+			changed = changed || fabsf(v - col[k]) > 0.1f * fmaxf(fabsf(col[k]), 0.01f);
+		}
+		if (changed && lines < 200)
+		{
+			lines++;
+			state = now;
+			memcpy(col, F.sunCol, 12);
+			memcpy(col + 3, F.fogColor, 12);
+			LogInfo("Volumetrics inputs changed: camera %d sun %d fog %d shadow map %d light matrix %d sky %d clouds %d, sun colour (%.2f, %.2f, %.2f), fog colour (%.2f, %.2f, %.2f).",
+				F.cam, F.sun, F.fog, F.shadow, F.light, g_skySeen, F.cloudTex != nullptr, col[0], col[1], col[2], col[3], col[4], col[5]);
+		}
+	}
 	if (!F.cam || !F.sun)
 	{
 		static bool warned = false;

@@ -32,6 +32,7 @@
 
 #include "common.h"
 #include <float.h>
+#include <math.h>
 #include <string.h>
 
 static float g_ShadowDistanceScale = 1.0f; // far cascade end, depth range and fade-out
@@ -77,12 +78,26 @@ static void __cdecl ScaleSunShadowCascades(uintptr_t frame)
 	ReportDroppedListEntries();
 	float original[4] = { splits[0], splits[1], splits[2], splits[3] };
 
+	// A scaled inner split stays at most half the one outside it. A plain "keep them ordered" clamp
+	// let an inner scale well above the outer one stack two splits on the same distance (vanilla's
+	// 1 / 4 / 16 / 64 m interior set with splits x6 and distance x1 became 6 / 24 / 64 / 64 m), so a
+	// cascade covered nothing and its quarter of the shadow map was wasted. With the cap that set is
+	// 6 / 16 / 32 / 64 m. The cap never pulls a split in past the game's own value (or what was
+	// asked, below 1.0), so scales of 1.0 leave the game's splits exactly as they were.
+	const float kMaxInnerRatio = 0.5f;
 	splits[0] *= g_ShadowDistanceScale;
+	bool limited = false;
 	for (int i = 1; i < 4; i++)
 	{
-		float v = splits[i] * g_ShadowSplitScale;
-		if (v > splits[i - 1]) // keep cascades ordered if the inner scale exceeds the outer one
-			v = splits[i - 1];
+		const float asked = splits[i] * g_ShadowSplitScale;
+		float v = asked;
+		const float cap = splits[i - 1] * kMaxInnerRatio;
+		if (v > cap)
+		{
+			const float floorV = fminf(fminf(splits[i], asked), splits[i - 1]); // also keeps them ordered
+			v = fmaxf(cap, floorV);
+			limited |= v < asked;
+		}
 		splits[i] = v;
 	}
 	*depthNear *= g_ShadowDistanceScale;
@@ -94,17 +109,24 @@ static void __cdecl ScaleSunShadowCascades(uintptr_t frame)
 	{
 		lastLoggedFar = original[0];
 		logCount++;
-		LogInfo("Sun shadow cascades: %.1f / %.1f / %.1f / %.1f m -> %.1f / %.1f / %.1f / %.1f m",
-			original[3], original[2], original[1], original[0], splits[3], splits[2], splits[1], splits[0]);
+		LogInfo("Sun shadow cascades: %.1f / %.1f / %.1f / %.1f m -> %.1f / %.1f / %.1f / %.1f m%s",
+			original[3], original[2], original[1], original[0], splits[3], splits[2], splits[1], splits[0],
+			limited ? " (inner splits held to half the next one: the split scale is above what this cascade set can use)" : "");
 	}
 }
 
 // Replaces "mov esi, [ebx+14h]; mov eax, [ebx+10h]" right after the builder has loaded
 // its split / depth locals. xmm0 holds the depth range about to be stored to [ebp-0x2C].
+// The two movs leave EFLAGS alone and the test and call here don't, so they are saved around the
+// whole hook (both paths) and the game continues with the flags its own code set. (On UPlay
+// nothing reads them: the next flag-setting instruction, "xor edi, edi" at 0x158C84A, comes
+// before any jcc. Saved anyway, so the hook stays exactly equivalent to what it replaced.)
+// pushfd goes first, so the xmm save area below sits at the same offsets from esp as before.
 ASM(SunShadowCascades_Hook)
 {
 	__asm
 	{
+		pushfd
 		test esi, esi // shadow settings object (always present in practice)
 		jz _noSettings
 
@@ -132,9 +154,10 @@ ASM(SunShadowCascades_Hook)
 		movups xmm7, [esp + 0x70]
 		add esp, 0x80
 
-		mulss xmm0, dword ptr [g_ShadowDistanceScale]
+		mulss xmm0, dword ptr [g_ShadowDistanceScale] // SSE: sets only MXCSR flags, not EFLAGS
 
 	_noSettings:
+		popfd
 		mov esi, [ebx + 0x14]
 		mov eax, [ebx + 0x10]
 		jmp dword ptr [g_SunShadowCascades_Return]
@@ -142,6 +165,8 @@ ASM(SunShadowCascades_Hook)
 }
 
 // Each replaces a 6-byte "fld dword ptr [esi+xxx]" (esi = sun shadow settings) with a call.
+// call, fld, fmul and ret leave EFLAGS as they were, like the fld they replace (fmul changes only
+// the x87 status word, which the game doesn't read here).
 ASM(SunShadowFadeStart_Hook)
 {
 	__asm
@@ -215,6 +240,10 @@ static void __fastcall SetVisibilityDistances_Hook(uint8_t* vis, void* /*edx*/, 
 // The append function 0x15A7FC0 (UPlay) has four append loops, one per list group:
 //   main pass lists (container + (layer*6 + pass) * 0x18), lists at +0x240 (6 passes),
 //   sun shadow cascade lists at +0x2D0 + i*0x90 and a second cascade set at +0x510 + i*0x90.
+// The guards leave EFLAGS (from their cmp) and ecx different from the replaced code (flags from
+// the xadd / inc, ecx = list + 4), which is safe because nothing reads either: on UPlay every
+// continue target starts with "mov ecx, [edx]" and reaches an "and" before any jcc, and every skip
+// target (the loop tail, given the registers it expects below) reaches a "shr" or "add" first.
 static const unsigned kShadowListCapacity = 0x3FFF; // stays clear of any 14/16-bit packing
 static volatile LONG g_droppedEntries[4] = {};
 static uintptr_t g_guardContinue[4] = {}, g_guardSkip[4] = {};
@@ -408,10 +437,10 @@ void Shadows_SetSetting(int which, float value)
 void Shadows_Init(HMODULE patternModule, bool forceInstall)
 {
 	const char* S = "Shadows";
-	float master = ClampScale(IniFloat(S, "ShadowDistanceScale", 3.0f), 1.0f);
-	float split = IniFloat(S, "ShadowCascadeSplitScale", 1.5f);
-	float caster = IniFloat(S, "ShadowCasterDistanceScale", 4.0f);
-	g_DetailDrawScale = ClampScale(IniFloat(S, "DetailDrawDistanceScale", 2.0f), 1.0f);
+	float master = ClampScale(IniFloat(S, "ShadowDistanceScale", 1.0f), 1.0f);
+	float split = IniFloat(S, "ShadowCascadeSplitScale", 6.0f);
+	float caster = IniFloat(S, "ShadowCasterDistanceScale", 10.0f);
+	g_DetailDrawScale = ClampScale(IniFloat(S, "DetailDrawDistanceScale", 20.0f), 1.0f);
 	g_ShadowDistanceScale = master;
 	g_ShadowSplitScale = (split > 0.0f) ? ClampScale(split, master) : master;
 	g_ShadowCasterScale = (caster > 0.0f) ? ClampScale(caster, master) : master;

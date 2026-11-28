@@ -36,7 +36,7 @@ static bool g_aoConfigured = false; // [AmbientOcclusion] Enabled
 static bool g_csConfigured = false; // [ContactShadows] Enabled
 static bool g_ssgiConfigured = false; // [SSGI] Enabled: the shaders get the outputs for the normals
 static volatile bool g_on = true, g_csOn = true, g_normalsOn = true;
-static volatile float g_radius = 1.5f, g_strength = 0.5f, g_csLength = 0.5f;
+static volatile float g_radius = 1.0f, g_strength = 0.5f, g_csLength = 0.5f;
 static volatile int g_view = 0;
 
 bool AO_Enabled() { return g_enabled; }
@@ -69,7 +69,7 @@ bool AO_Init()
 		LogInfo("Ambient occlusion: off ([AmbientOcclusion] Enabled=0).");
 		return g_enabled;
 	}
-	AO_SetRadius(IniFloat(S, "Radius", 1.5f));
+	AO_SetRadius(IniFloat(S, "Radius", 1.0f));
 	AO_SetStrength(IniFloat(S, "Strength", 0.5f));
 	AO_SetView(IniInt(S, "DebugView", 0));
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
@@ -110,6 +110,7 @@ static IDirect3DPixelShader9 *g_psGtao, *g_psBlur, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
 static bool g_failed = false;     // AO can't run on this device (logged once)
 static bool g_capsChecked = false;
+static core::CreateRetry g_retry("Ambient occlusion"); // its render targets / state block couldn't be made: later
 
 static void ReleaseTargets()
 {
@@ -126,6 +127,14 @@ static void Fail(const char* what, HRESULT hr)
 	LogWarn("Ambient occlusion disabled: %s (0x%08lX).", what, hr);
 	g_failed = true;
 	ReleaseTargets();
+}
+
+// A render target or the state block couldn't be made: that may pass (core::CreateRetry).
+static bool Retry(const char* what, HRESULT hr)
+{
+	ReleaseTargets();
+	g_retry.Failed(what, hr);
+	return false;
 }
 
 static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
@@ -157,30 +166,21 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	}
 	if (g_indirect.tex && g_w == w && g_h == h)
 		return true;
+	if (!g_retry.Due())
+		return false; // the last attempt failed: no AO (nor our targets bound) until its pause is over
 	ReleaseTargets();
 	HRESULT hr;
 	UINT hw = (w + 1) / 2, hh = (h + 1) / 2;
 	if (FAILED(hr = g_indirect.Create(dev, w, h, D3DFMT_A16B16G16R16F)))
-	{
-		Fail("could not create its indirect light target", hr);
-		return false;
-	}
+		return Retry("could not create its indirect light target", hr);
 	if (FAILED(hr = g_sun.Create(dev, w, h, D3DFMT_A16B16G16R16F)))
-	{
-		Fail("could not create its sun light target", hr);
-		return false;
-	}
+		return Retry("could not create its sun light target", hr);
 	for (int i = 0; i < 2; i++)
 		if (FAILED(hr = g_ao[i].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
-		{
-			Fail("could not create its AO targets", hr);
-			return false;
-		}
+			return Retry("could not create its AO targets", hr);
 	if (FAILED(hr = g_state.Create(dev)))
-	{
-		Fail("could not create a state block", hr);
-		return false;
-	}
+		return Retry("could not create a state block", hr);
+	g_retry.Succeeded();
 	g_w = w;
 	g_h = h;
 	g_hw = hw;
@@ -189,7 +189,11 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	return true;
 }
 
-void AO_OnLostDevice() { ReleaseTargets(); }
+void AO_OnLostDevice()
+{
+	ReleaseTargets();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
 
 // ---- Opaque pass tracking ----------------------------------------------------------------------
 
@@ -204,7 +208,7 @@ static IDirect3DSurface9* g_colourSurf; // the game's scene colour target during
 // The game's z/w target being bound as RT1 next to a scene colour target of the same size.
 static bool IsOpaquePass(IDirect3DSurface9* s, IDirect3DSurface9* rt0, UINT& w, UINT& h)
 {
-	const core::ZwBinding b = core::InspectRt1(s, rt0);
+	const core::ZwBinding b = core::Scene_Rt1Binding(s, rt0); // inspected once per bind (core/scene.h)
 	if (!b.zw)
 		return false;
 	if (b.colourMsaa)
@@ -261,7 +265,9 @@ bool AO_BeforeSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfa
 
 void AO_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s, IDirect3DSurface9* rt0)
 {
-	if (!AO_Outputs() || g_failed || index == 0)
+	// On a pure device the camera can never be read (core/scene.h): our targets are never bound, so
+	// the rewritten shaders' extra outputs go nowhere, as without AO.
+	if (!AO_Outputs() || g_failed || index == 0 || core::Scene().pureDevice)
 		return;
 	if (index >= 2)
 	{
@@ -279,6 +285,20 @@ void AO_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfac
 			{
 				warned = true;
 				LogWarn("Ambient occlusion: the game bound its own render target %lu during the opaque pass; AO skipped there.", index);
+			}
+			// Ours in the other slot (2 or 3) would stay bound into whatever the game draws next, and
+			// nothing unbinds it later (the pass is over for us): take it out now. The slot the game
+			// just bound holds its own target, which stays.
+			const DWORD other = index == 2 ? 3 : 2;
+			if (IDirect3DSurface9* ours = OurTarget(other))
+			{
+				IDirect3DSurface9* bound = nullptr;
+				if (SUCCEEDED(dev->GetRenderTarget(other, &bound)) && bound)
+				{
+					if (bound == ours)
+						D.SetRenderTarget(dev, other, nullptr);
+					bound->Release();
+				}
 			}
 			g_inPass = false;
 			g_done = true;

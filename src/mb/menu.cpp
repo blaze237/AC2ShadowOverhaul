@@ -16,6 +16,8 @@ enum
 	ITEM_SHUTTER,
 	ITEM_MAX,
 	ITEM_SAMPLES,
+	ITEM_NEAR_START,
+	ITEM_NEAR_END,
 	ITEM_DEBUG,
 	ITEM_COUNT
 };
@@ -29,6 +31,8 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Shutter (blur length)", "MotionBlur", "Shutter", true },
 	{ "Longest blur (px at 1080p)", "MotionBlur", "MaxBlur", true },
 	{ "Samples", "MotionBlur", "Samples", true },
+	{ "Near fade: no blur within", "MotionBlur", "NearFadeStart", true },
+	{ "Near fade: full blur beyond", "MotionBlur", "NearFadeEnd", true },
 	{ "Debug view", "MotionBlur", "DebugView", true },
 };
 // Saves aren't logged (each change is).
@@ -42,6 +46,8 @@ float* FloatOf(MbSettings& s, int item)
 	{
 	case ITEM_STRENGTH: return &s.strength;
 	case ITEM_SHUTTER: return &s.shutter;
+	case ITEM_NEAR_START: return &s.nearStart;
+	case ITEM_NEAR_END: return &s.nearEnd;
 	}
 	return nullptr;
 }
@@ -63,6 +69,8 @@ protected:
 			snprintf(buf, n, "%d", s.samples);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%s", kDebugViews[s.debugView]);
+		else if (item == ITEM_NEAR_START || item == ITEM_NEAR_END)
+			snprintf(buf, n, "%.1f m", *FloatOf(s, item));
 		else
 			snprintf(buf, n, "%.2f", *FloatOf(s, item));
 	}
@@ -79,6 +87,8 @@ protected:
 			snprintf(buf, n, "%d", s.samples);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%d", s.debugView);
+		else if (item == ITEM_NEAR_START || item == ITEM_NEAR_END)
+			snprintf(buf, n, "%.1f", *FloatOf(s, item));
 		else
 			snprintf(buf, n, "%.2f", *FloatOf(s, item));
 	}
@@ -97,13 +107,14 @@ protected:
 			s.debugView = (s.debugView + dir + 2) % 2;
 		else
 		{
-			const float step = item == ITEM_SHUTTER ? 0.05f : 0.1f;
+			const float step = item == ITEM_SHUTTER ? 0.05f : item == ITEM_NEAR_START || item == ITEM_NEAR_END ? 0.5f : 0.1f;
 			float* v = FloatOf(s, item);
 			*v = roundf((*v + dir * step) / step) * step; // stay on the step grid
 		}
 		Mb_SetSettings(s); // clamps; Format then shows the clamped value
 		s = Mb_GetSettings();
-		return s.on != before.on || s.strength != before.strength || s.shutter != before.shutter || s.maxBlur != before.maxBlur || s.samples != before.samples || s.debugView != before.debugView;
+		return s.on != before.on || s.strength != before.strength || s.shutter != before.shutter || s.maxBlur != before.maxBlur || s.samples != before.samples ||
+			s.debugView != before.debugView || s.nearStart != before.nearStart || s.nearEnd != before.nearEnd;
 	}
 
 	bool Status(char* buf, size_t n) override

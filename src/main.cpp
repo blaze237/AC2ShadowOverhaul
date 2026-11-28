@@ -77,7 +77,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved)
 	IniInit(self);
 	char logPath[MAX_PATH];
 	snprintf(logPath, sizeof(logPath), "%sAC2ShadowOverhaul.log", ModuleDir());
-	LogInit(logPath, IniInt("Debug", "EnableLogging", 1) != 0);
+	// Off unless asked for, as in the shipped ini (an older ini without [Debug] must not turn it on).
+	LogInit(logPath, IniInt("Debug", "EnableLogging", 0) != 0);
 
 	char exe[MAX_PATH];
 	GetModuleFileNameA(NULL, exe, MAX_PATH);
