@@ -190,8 +190,11 @@ void CreateRetry::Failed(const char* what, HRESULT hr)
 	m_failures++;
 	m_retryFrame = Scene().frame + wait;
 	if (m_failures <= 3)
+	{
 		LogWarn("%s: %s (0x%08lX); trying again in %u frames%s.", m_effect, what, hr, wait,
 			m_failures == 3 ? " (further failures in a row are not logged)" : "");
+		LogMemoryState("after the failure");
+	}
 }
 
 void CreateRetry::Succeeded()

@@ -219,7 +219,7 @@ if build "vsjitter test" $CXX $SUB -o vsjitter_test.exe vsjitter_test.cpp ../../
 fi
 build "TAA WARP test" $CXX $SUB -o taa_warp_test.exe taa_warp_test.cpp ../../src/core/camera.cpp -ld3d11 &&
 	run "TAA: shaders on WARP" . -- ./taa_warp_test.exe
-build "TAA menu test" $CXX $SUB -o menu_test.exe menu_test.cpp ../../src/taa/taa.cpp ../../src/common.cpp ../../src/taa/vsjitter.cpp \
+build "TAA menu test" $CXX $SUB -o menu_test.exe menu_test.cpp ../../src/taa/taa.cpp ../../src/common.cpp ../../src/crashlog.cpp ../../src/taa/vsjitter.cpp \
 	$CORE &&
 	run "TAA: menu (input and saving)" . -- ./menu_test.exe
 if build "TAA end to end" $CXX $SUB -o e2e_test.exe e2e_test.cpp -ld3d9; then

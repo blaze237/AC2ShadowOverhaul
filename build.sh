@@ -25,7 +25,7 @@ mkdir -p dist/scripts
 "$CXX" -shared -O2 -std=c++17 -fms-extensions -fasm-blocks -Wall -Wno-unused-function \
 	-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -Isrc \
 	-fuse-ld=lld -static -static-libgcc -static-libstdc++ -s \
-	-o dist/scripts/AC2ShadowOverhaul.asi $SRC
+	-o dist/scripts/AC2ShadowOverhaul.asi $SRC -lversion
 cp AC2ShadowOverhaul.ini dist/scripts/
 cp README.md LICENSE dist/
 ls -l dist dist/scripts

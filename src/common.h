@@ -65,3 +65,7 @@ void FrameDump_Request();   // dump the next frame(s) (the menu's "Frame dump" i
 void CrashLog_Init();
 void CrashLog_Detach(bool processExit);
 void LogMemoryState(const char* when);
+// The game exe's LARGE_ADDRESS_AWARE flag (the "4GB patch"): without it a 32-bit game gets 2 GB of
+// address space instead of 4 GB (on 64-bit Windows), and runs out much sooner with the effects'
+// render targets and ReShade on top of its own memory.
+bool GameLargeAddressAware();

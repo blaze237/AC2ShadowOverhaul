@@ -110,7 +110,12 @@ lighting effects the 2009 renderer never had.
    patching the game twice) and shows a message box listing them at startup.
 4. In the game's graphics options, **switch anti-aliasing off**: ambient occlusion, contact shadows,
    SSGI, the volumetrics, TAA and motion blur all need it off (TAA replaces it).
-5. It works alongside EaglePatch+ but doesn't depend on it. EaglePatch+ is strongly recommended
+5. **Apply a 4GB patch** (large address aware) to `AssassinsCreedIIGame.exe` if you haven't already.
+   Without it the game only gets 2 GB of memory to address, and the game, ReShade and the effects
+   together can run out of it. The game doesn't catch that, so it shows as a white or garbled sky,
+   missing textures or a black screen. With logging on, `AC2ShadowOverhaul.log` says whether the patch
+   is applied.
+6. It works alongside EaglePatch+ but doesn't depend on it. EaglePatch+ is strongly recommended
    for the shadow resolution boost below.
 
 Every effect is on by default. Each has `Enabled` in its ini section (`0` leaves the game

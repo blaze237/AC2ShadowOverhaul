@@ -5,6 +5,8 @@
 #include "common.h"
 #include <math.h>
 #include <unordered_map>
+#include <string>
+#include <stdio.h>
 
 namespace core
 {
@@ -208,6 +210,82 @@ static void CaptureLights(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
 		S.fogOk = true;
 }
 
+// ---- Pass census (log only) ------------------------------------------------------------------------
+//
+// Every z/w pass of a frame (RT1 an R32F target the size of RT0) counts as the main pass, and the
+// camera is the first one read in any of them. A frame with more than one such pass (a full-size
+// reflection, say) or a camera with the other handedness would point every effect at the wrong
+// target or view. The log gets the frame's passes, where the camera came from and its handedness,
+// the first time and whenever that changes, so players' logs can be compared with ours.
+
+static struct
+{
+	IDirect3DSurface9* colour[8] = {}; // not referenced
+	UINT w[8] = {}, h[8] = {};
+	int binds[8] = {};
+	int n = 0;
+	int cameraPass = -1; // index into colour[] of the pass the camera was read in
+	double handedness = 0;
+	std::string last;
+} g_census;
+
+static int CensusPass(IDirect3DSurface9* colour)
+{
+	for (int i = 0; i < g_census.n; i++)
+		if (g_census.colour[i] == colour)
+			return i;
+	return -1;
+}
+
+static void CensusBind(IDirect3DSurface9* colour, UINT w, UINT h)
+{
+	if (!LogEnabled())
+		return;
+	int i = CensusPass(colour);
+	if (i < 0 && g_census.n < 8)
+	{
+		i = g_census.n++;
+		g_census.colour[i] = colour;
+		g_census.w[i] = w;
+		g_census.h[i] = h;
+		g_census.binds[i] = 0;
+	}
+	if (i >= 0)
+		g_census.binds[i]++;
+}
+
+static void CensusEndFrame()
+{
+	if (g_census.n > 0 && LogEnabled())
+	{
+		std::string d, key; // key: what's compared with the last line logged (not the batch counts, which vary)
+		char buf[160];
+		for (int i = 0; i < g_census.n; i++)
+		{
+			snprintf(buf, sizeof(buf), "%ux%u%s;", g_census.w[i], g_census.h[i], i == g_census.cameraPass ? "c" : "");
+			key += buf;
+			snprintf(buf, sizeof(buf), "%s#%d %ux%u (%d batch%s)%s", i ? ", " : "", i + 1, g_census.w[i], g_census.h[i], g_census.binds[i],
+				g_census.binds[i] == 1 ? "" : "es", i == g_census.cameraPass ? " [camera]" : "");
+			d += buf;
+		}
+		if (g_census.cameraPass < 0)
+			d += "; no camera";
+		else
+		{
+			snprintf(buf, sizeof(buf), "; camera handedness %s", g_census.handedness > 0 ? "+" : "-");
+			d += buf;
+			key += buf;
+		}
+		if (key != g_census.last)
+		{
+			g_census.last = key;
+			LogInfo("Scene passes (z/w target next to a same-size colour target) in frame %u: %s.", S.frame, d.c_str());
+		}
+	}
+	g_census.n = 0;
+	g_census.cameraPass = -1;
+}
+
 // ---- Camera ------------------------------------------------------------------------------------
 
 static void CaptureCamera(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs)
@@ -262,6 +340,16 @@ static void CaptureCamera(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs)
 			cam.f.B / (1.0f - cam.f.A), 2.0 * atan(1.0 / cam.f.P00) * 57.29578);
 	}
 	S.camera = cam;
+	if (LogEnabled())
+	{
+		g_census.cameraPass = CensusPass(S.sceneColour);
+		// Sign of det(right row, up row, forward row) of the view-projection: a mirrored view flips it.
+		const double* r0 = cam.viewProj.m[0];
+		const double* r1 = cam.viewProj.m[1];
+		const double* r3 = cam.viewProj.m[3];
+		g_census.handedness = r0[0] * (r1[1] * r3[2] - r1[2] * r3[1]) - r0[1] * (r1[0] * r3[2] - r1[2] * r3[0]) +
+			r0[2] * (r1[0] * r3[1] - r1[1] * r3[0]);
+	}
 }
 
 // ---- Hooks ---------------------------------------------------------------------------------------
@@ -316,6 +404,7 @@ void Scene_AfterSetRenderTarget(DWORD index, IDirect3DSurface9* s)
 	S.zw = s;
 	S.width = b.width;
 	S.height = b.height;
+	CensusBind(S.rt0, b.width, b.height);
 }
 
 void Scene_AfterSetViewport(const D3DVIEWPORT9* vp)
@@ -345,6 +434,7 @@ void Scene_BeforeDraw(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs, IDirect
 
 void Scene_EndFrame()
 {
+	CensusEndFrame();
 	if (S.camera.ok)
 	{
 		S.prevCamera = S.camera;
@@ -371,6 +461,8 @@ void Scene_EndFrame()
 void Scene_OnLostDevice()
 {
 	ForgetRt1(); // Reset frees the game's targets: their addresses may come back as other surfaces
+	g_census.n = 0;
+	g_census.cameraPass = -1;
 	S.passSeen = S.inOpaquePass = S.skySeen = false;
 	S.sceneColour = nullptr;
 	S.sceneColourTexture = nullptr;

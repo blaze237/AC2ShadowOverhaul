@@ -272,6 +272,7 @@ static void DrawWarning(IDirect3DDevice9* dev)
 void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DWORD flags, const D3DPRESENT_PARAMETERS* pp)
 {
 	NotePresentParams(pp);
+	LogMemoryState("device created");
 	// Before the effects hear of the device: they (and AO, which framedump.cpp calls directly) read
 	// the flag from the scene tracker and stand down. The shader rewrites stay: they were made at load
 	// time and are harmless without the passes (unbound outputs and samplers).
@@ -308,6 +309,7 @@ void Fx_OnLostDevice()
 void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
 {
 	NotePresentParams(pp);
+	LogMemoryState("after Reset");
 	if (g_vol)
 		vol::Vol_OnDeviceReady(dev);
 	core::Menu_OnResetDevice();

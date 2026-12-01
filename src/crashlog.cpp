@@ -37,8 +37,22 @@ static bool IsCode(uintptr_t a)
 
 static unsigned g_lastUsedMB = 0;
 
+bool GameLargeAddressAware()
+{
+	const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+	auto dos = (const IMAGE_DOS_HEADER*)base;
+	if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return true; // can't tell: don't warn
+	auto nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return true;
+	return (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
+}
+
 void LogMemoryState(const char* when)
 {
+	if (!LogEnabled())
+		return; // the walk over the address space is only for the log
 	MEMORYSTATUSEX ms = { sizeof(ms) };
 	GlobalMemoryStatusEx(&ms);
 	size_t largestFree = 0, totalFree = 0;
@@ -151,6 +165,17 @@ static DWORD WINAPI MemoryWatchThread(void*)
 		unsigned used = (unsigned)((ms.ullTotalVirtual - ms.ullAvailVirtual) >> 20);
 		if (used > g_lastUsedMB + 64 || used + 64 < g_lastUsedMB)
 			LogMemoryState("changed");
+		// Once per run: video memory allocations (the game's, ReShade's, ours) start failing well
+		// before the address space is completely used, and the game doesn't check all of its own.
+		static bool warnedLow = false;
+		if (!warnedLow && (ms.ullAvailVirtual >> 20) < 256)
+		{
+			warnedLow = true;
+			LogWarn("Address space nearly used up (%u MB of %u MB free): the game and the effects may fail to create textures and "
+					"render targets, which can show as a white or garbled sky, missing textures, a black screen or a crash.%s",
+				(unsigned)(ms.ullAvailVirtual >> 20), (unsigned)(ms.ullTotalVirtual >> 20),
+				GameLargeAddressAware() ? "" : " The game exe has no 4GB patch: applying one doubles the space.");
+		}
 	}
 	return 0;
 }
@@ -221,6 +246,15 @@ void CrashLog_Init()
 	g_gameEnd = g_gameBase + nt->OptionalHeader.SizeOfImage;
 	AddVectoredExceptionHandler(1, CrashHandler);
 	LogMemoryState("startup");
+	MEMORYSTATUSEX ms = { sizeof(ms) };
+	GlobalMemoryStatusEx(&ms);
+	if (GameLargeAddressAware())
+		LogInfo("Game exe is large address aware (4GB patch applied): %u MB of address space.", (unsigned)(ms.ullTotalVirtual >> 20));
+	else
+		LogWarn("Game exe is NOT large address aware (no 4GB patch): only %u MB of address space. The game, ReShade and the effects "
+				"can run out of it, which shows as a white or garbled sky, missing textures, a black screen or a crash. Apply a 4GB "
+				"patch to AssassinsCreedIIGame.exe.",
+			(unsigned)(ms.ullTotalVirtual >> 20));
 	if (LogEnabled())
 	{
 		HookImport("KERNEL32.dll", "ExitProcess", ExitProcess_Hook, &g_origExitProcess);

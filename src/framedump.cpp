@@ -23,6 +23,7 @@
 #include "core/fxpass.h"
 #include "core/geoprep.h"
 #include <d3d9.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -2412,6 +2413,45 @@ static PFN_CreateDevice o_CreateDevice;
 typedef IDirect3D9*(WINAPI* PFN_Direct3DCreate9)(UINT);
 static PFN_Direct3DCreate9 o_Direct3DCreate9;
 
+static void LogD3D9Module();
+
+// Every DLL in the game that isn't part of Windows, with its version, once the device exists (by
+// then ReShade and its add-ons, DXVK, other ASI mods, overlays and driver hooks are all loaded): the
+// differences between two players' setups that the rest of the log doesn't show.
+static void LogLoadedModules()
+{
+	if (!LogEnabled())
+		return;
+	char winDir[MAX_PATH] = "";
+	GetWindowsDirectoryA(winDir, MAX_PATH);
+	const size_t winLen = strlen(winDir);
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+	if (snap == INVALID_HANDLE_VALUE)
+		return;
+	MODULEENTRY32 me = {};
+	me.dwSize = sizeof(me);
+	int windows = 0;
+	for (BOOL ok = Module32First(snap, &me); ok; ok = Module32Next(snap, &me))
+	{
+		if (winLen && _strnicmp(me.szExePath, winDir, winLen) == 0)
+		{
+			windows++;
+			continue;
+		}
+		char ver[48] = "";
+		DWORD dummy = 0, size = GetFileVersionInfoSizeA(me.szExePath, &dummy);
+		std::vector<char> info(size ? size : 1);
+		VS_FIXEDFILEINFO* fi = nullptr;
+		UINT len = 0;
+		if (size && GetFileVersionInfoA(me.szExePath, 0, size, info.data()) && VerQueryValueA(info.data(), "\\", (void**)&fi, &len) && fi)
+			snprintf(ver, sizeof(ver), " (version %lu.%lu.%lu.%lu)", fi->dwFileVersionMS >> 16, fi->dwFileVersionMS & 0xFFFF,
+				fi->dwFileVersionLS >> 16, fi->dwFileVersionLS & 0xFFFF);
+		LogInfo("Module: %s%s", me.szExePath, ver);
+	}
+	CloseHandle(snap);
+	LogInfo("Module: (%d more from %s not listed)", windows, winDir);
+}
+
 static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND wnd, DWORD flags, D3DPRESENT_PARAMETERS* pp,
 	IDirect3DDevice9** out)
 {
@@ -2450,6 +2490,8 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 	g_deviceInfo += "\n";
 	g_deviceInfo += buf;
 	LogInfo("%s", buf);
+	LogD3D9Module(); // at startup d3d9.dll is usually not loaded yet
+	LogLoadedModules();
 	HookDevice(*out);
 	AfterDeviceReady(*out);
 	Fx_OnDeviceCreated(d3d, adapter, *out, flags, pp);
