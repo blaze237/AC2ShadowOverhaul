@@ -10,6 +10,8 @@
 #  Shadows, soft shadows, ambient occlusion, contact shadows, frame dump (tests/)
 #   - end to end (fdtest/): the .asi in a fake AssassinsCreedIIGame.exe over the mock d3d9.dll; the
 #     shader rewrite, the F9 menu (frame dump, on/off switches, soft shadow width), ini saving
+#   - attaching to Direct3D (hookwatch/): through the game's import, with the import bypassed by
+#     another hook (the fallback vtable hook), and loaded too late (the warning)
 #   - the AO shaders on WARP (D3D11's software renderer, part of Windows) over a synthetic scene
 #   - soft shadow and AO output rewrites on the game's real pixel shaders (*)
 #   - the shadow distance hooks on the game's own code (shadow_harness.cpp: the real
@@ -150,6 +152,13 @@ if build "shadow end to end" $CXX $OLDFLAGS -o fdtest/AssassinsCreedIIGame.exe f
 		PASSED=$((PASSED - 1))
 		fail "shadows: end to end (a check printed NO)"
 	fi
+fi
+if build "hook watch end to end" $CXX $FLAGS -o hookwatch_test.exe hookwatch_test.cpp -ld3d9; then
+	e2e_dir hookwatch
+	mv hookwatch_test.exe hookwatch/AssassinsCreedIIGame.exe
+	for mode in normal bypass late; do
+		run "Direct3D hooks: $mode" hookwatch -- ./AssassinsCreedIIGame.exe $mode
+	done
 fi
 if build "AO WARP test" $CXX $OLDFLAGS -o ao_warp_test.exe ao_warp_test.cpp -ld3d11; then
 	run "shadows: AO shaders on WARP" . -- ./ao_warp_test.exe

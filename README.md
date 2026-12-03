@@ -100,7 +100,10 @@ lighting effects the 2009 renderer never had.
 
 ## Install
 
-1. You need an ASI loader (Ultimate ASI Loader as `dinput8.dll`, as used by EaglePatch+).
+1. You need an ASI loader (Ultimate ASI Loader as `dinput8.dll` in the game folder, as used by
+   EaglePatch+). It has to load plugins when the game starts, before the game sets up Direct3D: a
+   loader or injector that loads them later leaves only the longer shadow distances working (blocky
+   shadows, no menus). AC2 Shadow Overhaul notices that and says so in a message box.
 2. Copy `scripts\AC2ShadowOverhaul.asi` and `scripts\AC2ShadowOverhaul.ini` into the game's
    `scripts` folder, replacing an older AC2 Shadow Overhaul. The shadow and AO section and key
    names are unchanged, so you can copy your old values across into the new ini.
@@ -189,6 +192,16 @@ on, and a change to its penumbra or widths rebuilds the shadow shaders a moment 
 press (a short hitch). With `[Debug] FrameDump=1` the last entry of the F9
 menu, "Frame dump", writes a frame dump (diagnostic); `[Debug] FrameDumpKey` can also give it a
 hotkey for debugging (off by default).
+
+## Troubleshooting
+
+**The menus don't open, F12 does nothing and shadows are longer but blocky.** The plugin is loaded
+but couldn't attach to the game's Direct3D device, so only the shadow distance patches run: soft
+shadows, the effects and the menus all need the device. A message box at startup says so (turn it
+off with `[Debug] HookWarning=0`). Usually the ASI loader loads plugins too late: use Ultimate ASI
+Loader as `dinput8.dll` next to `AssassinsCreedIIGame.exe`. If that doesn't fix it, set
+`[Debug] EnableLogging=1` and include `AC2ShadowOverhaul.log` with your report; it lists every mod
+and loader DLL in the game at startup.
 
 ## Building
 

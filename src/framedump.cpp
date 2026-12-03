@@ -11,6 +11,10 @@
 // Hooks: the game's import of d3d9!Direct3DCreate9 -> IDirect3D9::CreateDevice -> the device
 // vtable. If ReShade is installed as d3d9.dll these are ReShade's wrapper objects, so we see the
 // calls exactly as the game makes them, and the return addresses point into the game exe.
+// The import hook alone misses the device if something else hooks the same import without passing
+// the call on, so CreateDevice is also hooked in the IDirect3D9 vtable directly (shared by every
+// IDirect3D9 that d3d9.dll makes). If neither sees a device while the game shows a window (the
+// plugin was loaded after the game set up Direct3D), the player is told; see the hook watch below.
 
 #include "common.h"
 #include "softshadows.h"
@@ -2412,16 +2416,25 @@ typedef HRESULT(__stdcall* PFN_CreateDevice)(IDirect3D9*, UINT, D3DDEVTYPE, HWND
 static PFN_CreateDevice o_CreateDevice;
 typedef IDirect3D9*(WINAPI* PFN_Direct3DCreate9)(UINT);
 static PFN_Direct3DCreate9 o_Direct3DCreate9;
+static volatile LONG g_importCalled = 0; // the game called Direct3DCreate9 through our import hook
+static volatile LONG g_deviceSeen = 0;   // h_CreateDevice saw a device
 
 static void LogD3D9Module();
 
-// Every DLL in the game that isn't part of Windows, with its version, once the device exists (by
-// then ReShade and its add-ons, DXVK, other ASI mods, overlays and driver hooks are all loaded): the
-// differences between two players' setups that the rest of the log doesn't show.
-static void LogLoadedModules()
+// Every DLL in the game that isn't part of Windows, with its version: the differences between two
+// players' setups that the rest of the log doesn't show. Listed at startup (the ASI loader and the
+// mods loaded with us, even if the device is never seen), then once the device exists only those
+// loaded since (by then ReShade and its add-ons, DXVK, overlays and driver hooks).
+static std::vector<std::string> g_loggedModules;
+
+static void LogLoadedModules(const char* when)
 {
 	if (!LogEnabled())
 		return;
+	Lock l; // the hook watch thread and the device thread
+	const bool first = g_loggedModules.empty();
+	LogInfo("Modules %s%s:", first ? "" : "loaded since, ", when);
+	int listed = 0;
 	char winDir[MAX_PATH] = "";
 	GetWindowsDirectoryA(winDir, MAX_PATH);
 	const size_t winLen = strlen(winDir);
@@ -2438,6 +2451,13 @@ static void LogLoadedModules()
 			windows++;
 			continue;
 		}
+		bool seen = false;
+		for (const std::string& m : g_loggedModules)
+			seen = seen || _stricmp(m.c_str(), me.szExePath) == 0;
+		if (seen)
+			continue;
+		g_loggedModules.push_back(me.szExePath);
+		listed++;
 		char ver[48] = "";
 		DWORD dummy = 0, size = GetFileVersionInfoSizeA(me.szExePath, &dummy);
 		std::vector<char> info(size ? size : 1);
@@ -2449,7 +2469,10 @@ static void LogLoadedModules()
 		LogInfo("Module: %s%s", me.szExePath, ver);
 	}
 	CloseHandle(snap);
-	LogInfo("Module: (%d more from %s not listed)", windows, winDir);
+	if (first)
+		LogInfo("Module: (%d more from %s not listed)", windows, winDir);
+	else if (!listed)
+		LogInfo("Module: (none)");
 }
 
 static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND wnd, DWORD flags, D3DPRESENT_PARAMETERS* pp,
@@ -2462,6 +2485,9 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 		LogWarn("CreateDevice failed: 0x%08lX (%s)", hr, params.c_str());
 		return hr;
 	}
+	if (!InterlockedExchange(&g_deviceSeen, 1) && !g_importCalled)
+		LogInfo("The game's Direct3DCreate9 didn't go through our import hook (another mod or the loader hooks it too); "
+				"the device was caught in the IDirect3D9 vtable instead.");
 	char buf[1024];
 	snprintf(buf, sizeof(buf), "Device: adapter %u, behaviour flags 0x%lX, %s", adapter, flags, params.c_str());
 	g_deviceInfo = buf;
@@ -2491,23 +2517,165 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 	g_deviceInfo += buf;
 	LogInfo("%s", buf);
 	LogD3D9Module(); // at startup d3d9.dll is usually not loaded yet
-	LogLoadedModules();
+	LogLoadedModules("at device creation");
 	HookDevice(*out);
 	AfterDeviceReady(*out);
 	Fx_OnDeviceCreated(d3d, adapter, *out, flags, pp);
 	return hr;
 }
 
+static bool InModuleImage(const void* p)
+{
+	HMODULE m = NULL;
+	return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &m) && m;
+}
+
+// Hooks CreateDevice in this IDirect3D9's vtable, once per vtable: from the import hook and from the
+// fallback below, possibly on two threads at once. A vtable we hooked is never hooked again, even if
+// something else has since put its own hook in the slot (that one calls ours; taking it as the
+// original would make the two call each other). Only a vtable in a DLL's image is shared by every
+// object of its class; one on the heap belongs to that object alone, so it is hooked as before but
+// not remembered (the address may be reused), and the fallback (`sharedOnly`) leaves it alone.
+static bool HookCreateDevice(IDirect3D9* d3d, bool sharedOnly)
+{
+	static std::vector<void**> hooked;
+	void** vt = *(void***)d3d;
+	const bool shared = InModuleImage(vt);
+	if (!shared && sharedOnly)
+		return false;
+	Lock l;
+	if (shared)
+	{
+		if (std::find(hooked.begin(), hooked.end(), vt) != hooked.end())
+			return false;
+		hooked.push_back(vt);
+	}
+	HookSlot(vt, D3D9_CreateDevice, h_CreateDevice, o_CreateDevice);
+	return true;
+}
+
 static IDirect3D9* WINAPI h_Direct3DCreate9(UINT sdk)
 {
+	InterlockedExchange(&g_importCalled, 1);
 	IDirect3D9* d3d = o_Direct3DCreate9(sdk);
 	if (d3d)
 	{
-		void** vt = *(void***)d3d;
-		HookSlot(vt, D3D9_CreateDevice, h_CreateDevice, o_CreateDevice);
+		HookCreateDevice(d3d, false);
 		LogInfo("Direct3DCreate9(%u) hooked (CreateDevice at %s).", sdk, Where((void*)o_CreateDevice).c_str());
 	}
 	return d3d;
+}
+
+// ---- Hook watch --------------------------------------------------------------------------------
+//
+// Runs on its own thread from startup (outside the loader lock, so it may call into d3d9.dll):
+//  1. lists the loaded modules (the ASI loader and the other mods; see LogLoadedModules);
+//  2. unless the game has already been through our import hook, makes an IDirect3D9 of its own and
+//     hooks CreateDevice in its vtable, which d3d9.dll shares between all of them (also ReShade's,
+//     dgVoodoo's and DXVK's wrappers). Then the game's device is caught even if another mod or the
+//     ASI loader hooked the Direct3DCreate9 import over ours and calls d3d9.dll directly;
+//  3. if no device has been created once the game has shown a window for a while, the plugin was
+//     loaded after the game created its device (or the game reaches Direct3D some other way). Only
+//     the shadow distances then work: no soft shadows, effects or menus. That is logged, and the
+//     player is told once in a message box ([Debug] HookWarning=0 turns the box off).
+
+static bool g_loadedLate = false; // the game had a window when we were loaded
+static int g_hookWatchSeconds = 15; // [Debug] HookWatchSeconds (for the tests)
+static bool g_hookWarningBox = true;
+
+struct WindowSearch
+{
+	DWORD pid;
+	bool found;
+};
+static BOOL CALLBACK FindGameWindow(HWND w, LPARAM p)
+{
+	WindowSearch* s = (WindowSearch*)p;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(w, &pid);
+	if (pid != s->pid || !IsWindowVisible(w))
+		return TRUE;
+	char cls[16] = "";
+	GetClassNameA(w, cls, sizeof(cls));
+	if (strcmp(cls, "#32770") == 0) // a message box, e.g. a startup error
+		return TRUE;
+	s->found = true;
+	return FALSE;
+}
+
+// A visible top-level window of the game's process (not a message box).
+static bool GameWindowShown()
+{
+	WindowSearch s = { GetCurrentProcessId(), false };
+	EnumWindows(FindGameWindow, (LPARAM)&s);
+	return s.found;
+}
+
+static void HookD3D9Vtable()
+{
+	PFN_Direct3DCreate9 create = o_Direct3DCreate9;
+	HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+	if (!create && d3d9)
+		create = (PFN_Direct3DCreate9)GetProcAddress(d3d9, "Direct3DCreate9");
+	if (!create)
+	{
+		LogWarn("Direct3D fallback hook: d3d9.dll's Direct3DCreate9 not found.");
+		return;
+	}
+	IDirect3D9* d3d = create(D3D_SDK_VERSION);
+	if (!d3d)
+	{
+		LogWarn("Direct3D fallback hook: Direct3DCreate9 failed.");
+		return;
+	}
+	void** vt = *(void***)d3d;
+	const bool shared = InModuleImage(vt);
+	const bool fresh = HookCreateDevice(d3d, true);
+	d3d->Release();
+	if (!shared)
+		LogInfo("Direct3D fallback hook: not possible here (this d3d9.dll gives each IDirect3D9 a vtable of its own).");
+	else
+		LogInfo("Direct3D fallback hook: CreateDevice %s in the IDirect3D9 vtable (%s).", fresh ? "hooked" : "was already hooked",
+			Where(vt).c_str());
+}
+
+static DWORD WINAPI HookWatch(LPVOID)
+{
+	LogLoadedModules("at startup");
+	if (!g_importCalled && !g_deviceSeen)
+		HookD3D9Vtable();
+	DWORD shownSince = 0;
+	for (;;)
+	{
+		if (g_deviceSeen)
+			return 0;
+		const DWORD now = GetTickCount();
+		if (!GameWindowShown())
+			shownSince = 0;
+		else if (!shownSince)
+			shownSince = now ? now : 1;
+		else if (now - shownSince >= (DWORD)g_hookWatchSeconds * 1000)
+			break;
+		Sleep(250);
+	}
+	LogWarn("No Direct3D device seen %d s after the game showed its window: %s. Soft shadows, ambient occlusion, contact "
+			"shadows, SSGI, volumetrics, TAA, motion blur and the menus are not running; only the shadow distance patches are. "
+			"Install Ultimate ASI Loader as dinput8.dll next to AssassinsCreedIIGame.exe (the Modules list above shows what is "
+			"there now).",
+		g_hookWatchSeconds,
+		g_loadedLate ? "AC2ShadowOverhaul.asi was loaded after the game had started (its window was already open)"
+					 : "the game created it without going through d3d9.dll's Direct3DCreate9 as hooked here");
+	if (g_hookWarningBox)
+		MessageBoxA(NULL,
+			"AC2 Shadow Overhaul couldn't attach to the game's Direct3D device, so soft shadows, ambient occlusion, SSGI, "
+			"volumetric fog, TAA, motion blur and the in-game menus (F9 etc.) are not running. Only the longer shadow "
+			"distances are active, which makes shadows look blocky.\n\n"
+			"This usually means the mod was loaded too late: install Ultimate ASI Loader as dinput8.dll in the game "
+			"folder (next to AssassinsCreedIIGame.exe) and put AC2ShadowOverhaul.asi in its scripts folder.\n\n"
+			"If that doesn't help, set EnableLogging=1 under [Debug] in AC2ShadowOverhaul.ini and include "
+			"AC2ShadowOverhaul.log with your report.",
+			"AC2 Shadow Overhaul", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+	return 0;
 }
 
 static void LogD3D9Module()
@@ -2522,7 +2690,7 @@ static void LogD3D9Module()
 		LogInfo("ReShade32.dll is loaded.");
 }
 
-bool FrameDump_Available() { return g_dumpEnabled && o_Direct3DCreate9; }
+bool FrameDump_Available() { return g_dumpEnabled && (o_Direct3DCreate9 || g_deviceSeen); }
 bool FrameDump_Busy() { return g_dumpRequested || g_capturing; }
 void FrameDump_Request()
 {
@@ -2556,15 +2724,28 @@ void FrameDump_Init(bool deviceHooksNeeded)
 	InitExeRange();
 	LogD3D9Module();
 
+	g_hookWatchSeconds = IniInt("Debug", "HookWatchSeconds", 15);
+	if (g_hookWatchSeconds < 1)
+		g_hookWatchSeconds = 1;
+	g_hookWarningBox = IniInt("Debug", "HookWarning", 1) != 0;
+	g_loadedLate = GameWindowShown();
+	if (g_loadedLate)
+		LogWarn("Loaded after the game opened its window: the game has probably set up Direct3D already, so the effects "
+				"and menus may not be able to attach. Ultimate ASI Loader as dinput8.dll loads plugins early enough.");
+
 	void* prev = PatchImport(NULL, "d3d9.dll", "Direct3DCreate9", (void*)h_Direct3DCreate9);
 	if (!prev)
-	{
-		LogWarn("Could not hook the game's Direct3DCreate9 import (frame dump and soft shadows unavailable).");
-		return;
-	}
-	o_Direct3DCreate9 = (PFN_Direct3DCreate9)prev;
-	if (dump)
-		LogInfo("Frame dump ready: choose \"Frame dump\" in the menu to write AC2ShadowOverhaul_FrameDump_*.txt (%d frame(s)).", g_framesToCapture);
+		LogWarn("Could not hook the game's Direct3DCreate9 import; relying on the fallback hook.");
 	else
-		LogInfo("Direct3D hooks installed (needed by soft shadows).");
+	{
+		o_Direct3DCreate9 = (PFN_Direct3DCreate9)prev;
+		if (dump)
+			LogInfo("Frame dump ready: choose \"Frame dump\" in the menu to write AC2ShadowOverhaul_FrameDump_*.txt (%d frame(s)).",
+				g_framesToCapture);
+		else
+			LogInfo("Direct3D hooks installed (needed by soft shadows).");
+	}
+	HANDLE watch = CreateThread(NULL, 0, HookWatch, NULL, 0, NULL);
+	if (watch)
+		CloseHandle(watch);
 }
