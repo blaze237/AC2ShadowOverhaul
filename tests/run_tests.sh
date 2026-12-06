@@ -11,7 +11,9 @@
 #   - end to end (fdtest/): the .asi in a fake AssassinsCreedIIGame.exe over the mock d3d9.dll; the
 #     shader rewrite, the F9 menu (frame dump, on/off switches, soft shadow width), ini saving
 #   - attaching to Direct3D (hookwatch/): through the game's import, with the import bypassed by
-#     another hook (the fallback vtable hook), and loaded too late (the warning)
+#     another hook (the fallback vtable hook), and loaded too late (the warning); an overlay taking
+#     the device hooks away afterwards (restoring the vtable, swapping it, calling back through it,
+#     and taking them back every frame): the watchdog's repairs and its limit
 #   - the AO shaders on WARP (D3D11's software renderer, part of Windows) over a synthetic scene
 #   - soft shadow and AO output rewrites on the game's real pixel shaders (*)
 #   - the shadow distance hooks on the game's own code (shadow_harness.cpp: the real
@@ -31,7 +33,7 @@
 #   - end to end: TAA alone, then with every effect on
 #  Motion blur (tests/mb/)
 #   - the passes on WARP (a still camera, a sideways move, near and far, the length limit)
-#   - end to end: alone, with TAA, and switched off; a still camera, a cut, a Reset, the F12 key
+#   - end to end: alone, with TAA, and switched off; a still camera, a cut, a Reset, the F5 key
 #   - end to end: its render targets failing for a while (the retry every effect shares), and every
 #     effect on a pure device (none of them runs)
 #  Everything at once (combined_test.cpp, combined/)
@@ -156,7 +158,7 @@ fi
 if build "hook watch end to end" $CXX $FLAGS -o hookwatch_test.exe hookwatch_test.cpp -ld3d9; then
 	e2e_dir hookwatch
 	mv hookwatch_test.exe hookwatch/AssassinsCreedIIGame.exe
-	for mode in normal bypass late; do
+	for mode in normal bypass late restore swap loop war; do
 		run "Direct3D hooks: $mode" hookwatch -- ./AssassinsCreedIIGame.exe $mode
 	done
 fi

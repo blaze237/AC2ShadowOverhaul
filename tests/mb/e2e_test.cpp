@@ -12,7 +12,7 @@
 //   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the F6 menu,
 //     which saves it
 //   - none while the camera stands still (or moves too little to blur a pixel), on a camera cut, on the first frame after a Reset, or
-//     while the all-effects key (F12) has everything off
+//     while the all-effects key (F5) has everything off
 //
 // Usage: AssassinsCreedIIGame.exe [taa | off | retry | pure]
 //   (default) motion blur alone
@@ -386,25 +386,25 @@ int main(int argc, char** argv)
 	eye += 0.05;
 	checkFrame(g.Frame(eye), on, "second frame after Reset");
 
-	printf("== the all-effects key (F12): off, then back\n");
-	g_keys[VK_F12] = true;
+	printf("== the all-effects key (F5): off, then back\n");
+	g_keys[VK_F5] = true;
 	eye += 0.05;
 	g.Frame(eye); // polled at this Present
-	g_keys[VK_F12] = false;
+	g_keys[VK_F5] = false;
 	eye += 0.05;
-	checkFrame(g.Frame(eye), false, "everything off (F12)");
+	checkFrame(g.Frame(eye), false, "everything off (F5)");
 	CHECK(E2E_LogCount("every effect off (vanilla)") == 1, "the all-effects key wasn't logged");
-	g_keys[VK_F12] = true;
+	g_keys[VK_F5] = true;
 	eye += 0.05;
 	g.Frame(eye);
-	g_keys[VK_F12] = false;
+	g_keys[VK_F5] = false;
 	eye += 0.05;
-	checkFrame(g.Frame(eye), on, "back on (F12)");
+	checkFrame(g.Frame(eye), on, "back on (F5)");
 	CHECK(E2E_LogCount("every effect back as it was") == 1, "turning everything back on wasn't logged");
 
-	// Switched on in its menu while F12 has everything off, motion blur stays on when F12 brings the
+	// Switched on in its menu while F5 has everything off, motion blur stays on when F5 brings the
 	// rest back (the key's snapshot from before is older than that and mustn't switch it off again).
-	printf("== switched on in the menu while F12 has everything off\n");
+	printf("== switched on in the menu while F5 has everything off\n");
 	auto press = [&](int vk) { // held for one Present, where the keys are polled
 		g_keys[vk] = true;
 		eye += 0.05;
@@ -413,7 +413,7 @@ int main(int argc, char** argv)
 		eye += 0.05;
 		g.Frame(eye);
 	};
-	press(VK_F12);
+	press(VK_F5);
 	CHECK(E2E_LogCount("every effect off (vanilla)") == 2, "the all-effects key didn't switch everything off again");
 	press(VK_F6);
 	press('1');
@@ -425,10 +425,10 @@ int main(int argc, char** argv)
 	g_taa = false; // TAA is still off with the rest, so there is no TAA output to follow
 	checkFrame(g.Frame(eye), true, "switched on in the menu, everything else still off");
 	g_taa = taaRun;
-	press(VK_F12);
+	press(VK_F5);
 	CHECK(E2E_LogCount("every effect back as it was") == 2, "the all-effects key didn't bring everything back");
 	eye += 0.05;
-	checkFrame(g.Frame(eye), true, "back on (F12) after the menu switched it on");
+	checkFrame(g.Frame(eye), true, "back on (F5) after the menu switched it on");
 
 	// The near fade's two items (6 and 7): the start up a step, the end down one; the prep pass gets
 	// them at once, and they are saved a second after the last change.

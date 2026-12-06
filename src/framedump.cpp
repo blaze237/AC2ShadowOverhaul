@@ -15,6 +15,8 @@
 // the call on, so CreateDevice is also hooked in the IDirect3D9 vtable directly (shared by every
 // IDirect3D9 that d3d9.dll makes). If neither sees a device while the game shows a window (the
 // plugin was loaded after the game set up Direct3D), the player is told; see the hook watch below.
+// Another overlay can take the device hooks away after we set them; a watchdog puts them back (see
+// "Device hooks and their watchdog").
 
 #include "common.h"
 #include "softshadows.h"
@@ -1531,8 +1533,12 @@ static void BeforeDraw(IDirect3DDevice9* dev)
 	}
 }
 
+static volatile LONG g_presentSeen = 0;      // a Present reached h_Present
+static volatile DWORD g_watchFastSince = 0;  // the device was created or reset: the watchdog checks often
+
 static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
+	g_watchFastSince = GetTickCount(); // overlays may hook again around a Reset
 	LogInfo("Device Reset: %s", DescribePresent(pp).c_str());
 	core::Scene_OnLostDevice();
 	core::Geo_OnLostDevice();
@@ -1551,10 +1557,8 @@ static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
 
 static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
-	static bool first = true;
-	if (first)
+	if (!InterlockedExchange(&g_presentSeen, 1))
 	{
-		first = false;
 		LogInfo("First Present seen%s.", g_dumpEnabled ? "; frame dump available from the menu" : "");
 	}
 	NoteAO(AO_BeforePresent(dev));
@@ -2354,43 +2358,165 @@ static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelS
 template <typename T> static void HookSlot(void** vtbl, int index, T hook, T& orig)
 {
 	if (vtbl[index] == (void*)hook)
-		return; // already hooked (device re-created on the same class)
+		return; // already hooked
 	orig = (T)vtbl[index];
 	void* p = (void*)hook;
 	WriteMemory((uintptr_t)&vtbl[index], &p, sizeof(p));
 }
 
-static void HookDevice(IDirect3DDevice9* dev)
+// ---- Device hooks and their watchdog -----------------------------------------------------------
+//
+// The device's methods are hooked in its vtable. Another overlay can take them away after that: on
+// one player's clean setup, with the Steam overlay (which had hooked CreateDevice before us), the
+// game ran for a minute without one call reaching our hooks, so no effect, menu or soft shadow ran.
+// So the hook watch thread keeps checking the game's device (WatchDevice), logs what replaced our
+// hooks, and puts them back ([Debug] HookRepair=0 only logs):
+//  - a slot holding what our hook calls on to anyway (the original put back, or a copy of the
+//    vtable made before we hooked) just gets our hook back;
+//  - a slot holding someone else's hook gets ours in front of it, calling on to theirs, so their
+//    overlay keeps working. That goes through two thunks per slot: Up in the slot, Down as the o_
+//    function. If their hook calls through the vtable rather than the original it saved, our call
+//    down comes back into Up, which sees this thread is in Down on that slot and calls the function
+//    we called before instead (if that comes back too, the call fails rather than recurse forever);
+//  - a vtable that moved (the device's vtable pointer swapped for a copy) is followed only if it is
+//    a copy of the one we hooked (the methods we don't hook are mostly the same), so a device freed
+//    meanwhile or a wrapper object is never written to. Reads go through ReadProcessMemory, which
+//    fails rather than faults, and only code addresses are chained to;
+//  - at most kMaxRepairs times per device: if something keeps taking the hooks, we stop and say so.
+
+enum
 {
-	void** vt = *(void***)dev;
-#define H(name) HookSlot(vt, DEV_##name, h_##name, o_##name)
-	H(Reset);
-	H(Present);
-	H(CreateTexture);
-	H(CreateRenderTarget);
-	H(CreateDepthStencilSurface);
-	H(StretchRect);
-	H(ColorFill);
-	H(SetRenderTarget);
-	H(SetDepthStencilSurface);
-	H(BeginScene);
-	H(EndScene);
-	H(Clear);
-	H(SetViewport);
-	H(SetTexture);
-	H(GetRenderTargetData);
-	H(SetSamplerState);
-	H(SetVertexShaderConstantF);
-	H(DrawPrimitive);
-	H(DrawIndexedPrimitive);
-	H(DrawPrimitiveUP);
-	H(DrawIndexedPrimitiveUP);
-	H(CreateVertexShader);
-	H(SetVertexShader);
-	H(CreatePixelShader);
-	H(SetPixelShader);
-#undef H
-	// The effects draw their passes through these, below the hooks.
+	kDeviceSlots = 119, // IDirect3DDevice9's methods
+	kMaxRepairs = 5,
+};
+
+// The threads inside one slot's call down the chain. Thread ids rather than thread_local (see
+// features.h); claimed with interlocked operations, since the game calls the device from its loading
+// threads too. A thread finding every entry taken goes unguarded.
+struct ThreadSet
+{
+	volatile LONG ids[8];
+	int Add(DWORD id)
+	{
+		for (int i = 0; i < 8; i++)
+			if (InterlockedCompareExchange(&ids[i], (LONG)id, 0) == 0)
+				return i;
+		return -1;
+	}
+	void Remove(int i)
+	{
+		if (i >= 0)
+			InterlockedExchange(&ids[i], 0);
+	}
+	bool Has(DWORD id) const
+	{
+		for (int i = 0; i < 8; i++)
+			if ((DWORD)ids[i] == id)
+				return true;
+		return false;
+	}
+};
+
+struct SlotHook
+{
+	const char* name;
+	void* hook;          // our h_ function
+	void** orig;         // its o_ pointer: what it calls on to
+	void* up;            // chained: the thunk in the slot
+	void* down;          // chained: what o_ points to
+	void* volatile next; // chained: the other hook, which Down calls
+	void* volatile real; // chained: what o_ was before; Up's way out of a loop
+	volatile bool chained;
+	volatile LONG loopLogged;
+	ThreadSet inDown, inFallback;
+};
+static SlotHook g_slots[kDeviceSlots]; // by vtable index; hook is null for slots we don't hook
+static std::vector<int> g_hookedSlots;
+
+static void NoteChainLoop(int slot)
+{
+	SlotHook& s = g_slots[slot];
+	if (!InterlockedExchange(&s.loopLogged, 1))
+		LogWarn("Device hooks: %s came back through the vtable from the hook after ours (%s); those calls go straight to %s.", s.name,
+			Where(s.next).c_str(), Where(s.real).c_str());
+}
+
+template <int Slot, typename F> struct ChainThunk;
+template <int Slot, typename... A> struct ChainThunk<Slot, HRESULT(__stdcall*)(IDirect3DDevice9*, A...)>
+{
+	typedef HRESULT(__stdcall* Fn)(IDirect3DDevice9*, A...);
+	static HRESULT __stdcall Up(IDirect3DDevice9* dev, A... a)
+	{
+		SlotHook& s = g_slots[Slot];
+		const DWORD me = GetCurrentThreadId();
+		if (!s.inDown.Has(me))
+			return ((Fn)s.hook)(dev, a...);
+		NoteChainLoop(Slot);
+		if (s.inFallback.Has(me))
+			return D3DERR_INVALIDCALL;
+		const int k = s.inFallback.Add(me);
+		HRESULT hr = ((Fn)s.real)(dev, a...);
+		s.inFallback.Remove(k);
+		return hr;
+	}
+	static HRESULT __stdcall Down(IDirect3DDevice9* dev, A... a)
+	{
+		SlotHook& s = g_slots[Slot];
+		const int k = s.inDown.Add(GetCurrentThreadId());
+		HRESULT hr = ((Fn)s.next)(dev, a...);
+		s.inDown.Remove(k);
+		return hr;
+	}
+};
+
+template <int Slot, typename F> static void AddSlot(const char* name, F hook, F* orig)
+{
+	SlotHook& s = g_slots[Slot];
+	s.name = name;
+	s.hook = (void*)hook;
+	s.orig = (void**)orig;
+	s.up = (void*)&ChainThunk<Slot, F>::Up;
+	s.down = (void*)&ChainThunk<Slot, F>::Down;
+	g_hookedSlots.push_back(Slot);
+}
+
+static void InitSlots()
+{
+	if (!g_hookedSlots.empty())
+		return;
+#define SLOT(name) AddSlot<DEV_##name>(#name, h_##name, &o_##name)
+	SLOT(Reset);
+	SLOT(Present);
+	SLOT(CreateTexture);
+	SLOT(CreateRenderTarget);
+	SLOT(CreateDepthStencilSurface);
+	SLOT(StretchRect);
+	SLOT(ColorFill);
+	SLOT(SetRenderTarget);
+	SLOT(SetDepthStencilSurface);
+	SLOT(BeginScene);
+	SLOT(EndScene);
+	SLOT(Clear);
+	SLOT(SetViewport);
+	SLOT(SetTexture);
+	SLOT(GetRenderTargetData);
+	SLOT(SetSamplerState);
+	SLOT(SetVertexShaderConstantF);
+	SLOT(DrawPrimitive);
+	SLOT(DrawIndexedPrimitive);
+	SLOT(DrawPrimitiveUP);
+	SLOT(DrawIndexedPrimitiveUP);
+	SLOT(CreateVertexShader);
+	SLOT(SetVertexShader);
+	SLOT(CreatePixelShader);
+	SLOT(SetPixelShader);
+#undef SLOT
+}
+
+// The effects draw their passes through these, below the hooks (after a repair that chained onto
+// another hook, through Down: the other hook, then the original).
+static void PublishDeviceFns()
+{
 	core::DeviceFns fx;
 	fx.Reset = o_Reset;
 	fx.CreateTexture = o_CreateTexture;
@@ -2410,6 +2536,223 @@ static void HookDevice(IDirect3DDevice9* dev)
 	core::SetDeviceFns(fx);
 }
 
+static CRITICAL_SECTION g_hookLock; // HookDevice (the game's thread) and the watchdog
+struct HookLock
+{
+	HookLock() { EnterCriticalSection(&g_hookLock); }
+	~HookLock() { LeaveCriticalSection(&g_hookLock); }
+};
+
+static IDirect3DDevice9* volatile g_watchDev; // the game's device (the last one created)
+static void** g_watchVt;                      // the vtable our hooks are in
+static void* g_vtSnapshot[kDeviceSlots];      // its slots once hooked, to recognise a copy of it
+static int g_repairs;
+static unsigned g_lastReport;                 // what the last "hooks lost" message described
+static bool g_gaveUpLogged;
+static bool g_hookRepair = true;              // [Debug] HookRepair
+
+static bool ReadPtrs(const void* at, void** out, size_t n)
+{
+	SIZE_T got = 0;
+	return ReadProcessMemory(GetCurrentProcess(), at, out, n * sizeof(void*), &got) && got == n * sizeof(void*);
+}
+
+static bool IsCode(const void* p)
+{
+	MEMORY_BASIC_INFORMATION mbi;
+	return p && VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+		   (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+		   !(mbi.Protect & PAGE_GUARD);
+}
+
+static bool WriteSlot(void** vt, int i, void* p)
+{
+	if (WriteMemory((uintptr_t)&vt[i], &p, sizeof(p)))
+		return true;
+	LogWarn("Device hooks: could not write %s in the vtable at %s.", g_slots[i].name, Where(vt).c_str());
+	return false;
+}
+
+static void HookDevice(IDirect3DDevice9* dev)
+{
+	HookLock l;
+	InitSlots();
+	void** vt = *(void***)dev;
+	const std::string present = Where(vt[DEV_Present]), reset = Where(vt[DEV_Reset]);
+	int failed = 0;
+	for (int i : g_hookedSlots)
+	{
+		SlotHook& s = g_slots[i];
+		void* cur = vt[i];
+		if (cur == s.hook || cur == s.up)
+			continue; // already hooked (device re-created on the same class)
+		s.chained = false;
+		*s.orig = cur;
+		MemoryBarrier(); // o_ before the slot: a call through it must find its way on
+		if (!WriteSlot(vt, i, s.hook))
+			failed++;
+	}
+	PublishDeviceFns();
+	if (!ReadPtrs(vt, g_vtSnapshot, kDeviceSlots))
+		memset(g_vtSnapshot, 0, sizeof(g_vtSnapshot));
+	g_watchVt = vt;
+	g_watchDev = dev;
+	g_repairs = 0;
+	g_lastReport = 0;
+	g_gaveUpLogged = false;
+	g_watchFastSince = GetTickCount();
+	LogInfo("Device hooks: %d methods hooked in the vtable at %s%s (Present was at %s, Reset at %s).", (int)g_hookedSlots.size() - failed,
+		Where(vt).c_str(), failed ? ", some could not be written" : "", present.c_str(), reset.c_str());
+}
+
+// Called by the watchdog: finds our hooks gone from the game's device and puts them back.
+static void CheckDeviceHooks()
+{
+	HookLock l;
+	IDirect3DDevice9* dev = g_watchDev;
+	void** vt = nullptr;
+	void* cur[kDeviceSlots];
+	if (!dev || !g_watchVt || !ReadPtrs(dev, (void**)&vt, 1) || !vt || !ReadPtrs(vt, cur, kDeviceSlots))
+		return; // gone, or not readable now
+	const bool moved = vt != g_watchVt;
+	std::vector<int> lost;
+	unsigned sig = 2166136261u; // what is wrong, so each state is reported once
+	for (int i : g_hookedSlots)
+		if (cur[i] != g_slots[i].hook && cur[i] != g_slots[i].up)
+		{
+			lost.push_back(i);
+			sig = (sig ^ (unsigned)(uintptr_t)cur[i]) * 16777619u;
+		}
+	if (!moved && lost.empty())
+		return;
+	sig = (sig ^ (unsigned)(uintptr_t)vt) * 16777619u;
+	const bool report = sig != g_lastReport;
+	g_lastReport = sig;
+	if (moved)
+	{
+		int same = 0, other = 0;
+		for (int i = 0; i < kDeviceSlots; i++)
+			if (!g_slots[i].hook)
+				(cur[i] == g_vtSnapshot[i] ? same : other)++;
+		if (same * 4 < (same + other) * 3)
+		{
+			if (report)
+				LogWarn("Device hooks: the game's device now has another vtable (%s), not a copy of the hooked one (%d of %d other "
+						"methods differ); left alone.",
+					Where(vt).c_str(), other, same + other);
+			return;
+		}
+		if (lost.empty())
+		{
+			LogInfo("Device hooks: the game's device now has a copy of the vtable (%s), with the hooks in it.", Where(vt).c_str());
+			g_watchVt = vt;
+			return;
+		}
+	}
+	if (report)
+	{
+		std::string what;
+		for (size_t n = 0; n < lost.size(); n++)
+		{
+			if (n == 6)
+			{
+				what += ", " + std::to_string(lost.size() - n) + " more";
+				break;
+			}
+			what += std::string(n ? ", " : "") + g_slots[lost[n]].name + " -> " + Where(cur[lost[n]]);
+		}
+		LogWarn("Device hooks lost%s%s: %d of %d methods no longer reach the plugin (%s).", moved ? ", the device's vtable swapped for a copy at " : "",
+			moved ? Where(vt).c_str() : "", (int)lost.size(), (int)g_hookedSlots.size(), what.c_str());
+	}
+	if (!g_hookRepair)
+	{
+		if (report)
+			LogWarn("Device hooks: not repaired ([Debug] HookRepair=0); the effects and menus will not run.");
+		return;
+	}
+	if (g_repairs >= kMaxRepairs)
+	{
+		if (!g_gaveUpLogged && (g_gaveUpLogged = true))
+			LogWarn("Device hooks: taken away again after %d repairs; giving up. Something keeps replacing them (an overlay "
+					"such as Steam's or Ubisoft's?): try the game with that overlay switched off.",
+				kMaxRepairs);
+		return;
+	}
+	g_repairs++;
+	int putBack = 0, inFront = 0, skipped = 0;
+	std::string others;
+	for (int i : lost)
+	{
+		SlotHook& s = g_slots[i];
+		void* c = cur[i];
+		if (s.chained && c == s.real)
+		{
+			// The original back in the slot: unchain.
+			*s.orig = s.real;
+			s.chained = false;
+			MemoryBarrier();
+			putBack += WriteSlot(vt, i, s.hook);
+		}
+		else if (c == (s.chained ? s.next : *s.orig))
+			putBack += WriteSlot(vt, i, s.chained ? s.up : s.hook); // what our hook calls on to anyway
+		else if (!IsCode(c))
+			skipped++;
+		else
+		{
+			// Someone else's hook: ours goes in front, calling on to theirs.
+			if (!s.chained)
+				s.real = *s.orig;
+			s.next = c;
+			MemoryBarrier(); // next and real before Down can be called
+			s.chained = true;
+			*s.orig = s.down;
+			MemoryBarrier(); // o_ before the slot
+			inFront += WriteSlot(vt, i, s.up);
+			const std::string w = Where(c);
+			const size_t plus = w.find('+');
+			const std::string mod = plus == std::string::npos ? w : w.substr(0, plus);
+			if (others.find(mod) == std::string::npos)
+				others += (others.empty() ? "" : ", ") + mod;
+		}
+	}
+	g_watchVt = vt;
+	PublishDeviceFns();
+	LogInfo("Device hooks repaired (%d of %d): %d put back, %d placed in front of another hook%s%s%s%s.", g_repairs, (int)kMaxRepairs, putBack,
+		inFront, others.empty() ? "" : " (", others.c_str(), others.empty() ? "" : ")",
+		skipped ? ", some left alone (not code)" : "");
+}
+
+static void LogNoPresent()
+{
+	HookLock l;
+	IDirect3DDevice9* dev = g_watchDev;
+	void** vt = nullptr;
+	void* present = nullptr;
+	if (!dev || !ReadPtrs(dev, (void**)&vt, 1) || !vt || !ReadPtrs(&vt[DEV_Present], &present, 1))
+		return;
+	const SlotHook& s = g_slots[DEV_Present];
+	LogWarn("No Present has reached the plugin 5 s after the device was created; its Present is at %s (%s), vtable at %s.",
+		Where(present).c_str(), present == s.hook || present == s.up ? "our hook" : "not ours", Where(vt).c_str());
+}
+
+// The watchdog: often just after the device is created or reset (when other overlays set up their
+// hooks), then less often for as long as the game runs. A check reads a few dozen pointers.
+static void WatchDevice()
+{
+	bool noPresentLogged = false;
+	for (;;)
+	{
+		CheckDeviceHooks();
+		const DWORD age = GetTickCount() - g_watchFastSince;
+		if (!g_presentSeen && !noPresentLogged && g_watchDev && age > 5000)
+		{
+			noPresentLogged = true;
+			LogNoPresent();
+		}
+		Sleep(age < 5000 ? 10 : age < 60000 ? 100 : 1000);
+	}
+}
+
 // ---- IDirect3D9 hooks --------------------------------------------------------------------------
 
 typedef HRESULT(__stdcall* PFN_CreateDevice)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
@@ -2418,6 +2761,7 @@ typedef IDirect3D9*(WINAPI* PFN_Direct3DCreate9)(UINT);
 static PFN_Direct3DCreate9 o_Direct3DCreate9;
 static volatile LONG g_importCalled = 0; // the game called Direct3DCreate9 through our import hook
 static volatile LONG g_deviceSeen = 0;   // h_CreateDevice saw a device
+static HANDLE g_deviceEvent;              // set with it: wakes the hook watch at once
 
 static void LogD3D9Module();
 
@@ -2519,6 +2863,8 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 	LogD3D9Module(); // at startup d3d9.dll is usually not loaded yet
 	LogLoadedModules("at device creation");
 	HookDevice(*out);
+	if (g_deviceEvent)
+		SetEvent(g_deviceEvent); // the watchdog starts now, not at its next poll
 	AfterDeviceReady(*out);
 	Fx_OnDeviceCreated(d3d, adapter, *out, flags, pp);
 	return hr;
@@ -2577,7 +2923,9 @@ static IDirect3D9* WINAPI h_Direct3DCreate9(UINT sdk)
 //  3. if no device has been created once the game has shown a window for a while, the plugin was
 //     loaded after the game created its device (or the game reaches Direct3D some other way). Only
 //     the shadow distances then work: no soft shadows, effects or menus. That is logged, and the
-//     player is told once in a message box ([Debug] HookWarning=0 turns the box off).
+//     player is told once in a message box ([Debug] HookWarning=0 turns the box off);
+//  4. once there is a device, becomes the watchdog that keeps the device hooks in place (see
+//     "Device hooks and their watchdog" above).
 
 static bool g_loadedLate = false; // the game had a window when we were loaded
 static int g_hookWatchSeconds = 15; // [Debug] HookWatchSeconds (for the tests)
@@ -2639,6 +2987,12 @@ static void HookD3D9Vtable()
 			Where(vt).c_str());
 }
 
+static void WaitForDevice(DWORD ms)
+{
+	if (!g_deviceEvent || WaitForSingleObject(g_deviceEvent, ms) == WAIT_FAILED)
+		Sleep(ms);
+}
+
 static DWORD WINAPI HookWatch(LPVOID)
 {
 	LogLoadedModules("at startup");
@@ -2648,7 +3002,10 @@ static DWORD WINAPI HookWatch(LPVOID)
 	for (;;)
 	{
 		if (g_deviceSeen)
+		{
+			WatchDevice(); // never returns
 			return 0;
+		}
 		const DWORD now = GetTickCount();
 		if (!GameWindowShown())
 			shownSince = 0;
@@ -2656,7 +3013,7 @@ static DWORD WINAPI HookWatch(LPVOID)
 			shownSince = now ? now : 1;
 		else if (now - shownSince >= (DWORD)g_hookWatchSeconds * 1000)
 			break;
-		Sleep(250);
+		WaitForDevice(250);
 	}
 	LogWarn("No Direct3D device seen %d s after the game showed its window: %s. Soft shadows, ambient occlusion, contact "
 			"shadows, SSGI, volumetrics, TAA, motion blur and the menus are not running; only the shadow distance patches are. "
@@ -2675,6 +3032,10 @@ static DWORD WINAPI HookWatch(LPVOID)
 			"If that doesn't help, set EnableLogging=1 under [Debug] in AC2ShadowOverhaul.ini and include "
 			"AC2ShadowOverhaul.log with your report.",
 			"AC2 Shadow Overhaul", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+	// A device made after all (a very slow start) still gets the watchdog.
+	while (!g_deviceSeen)
+		WaitForDevice(250);
+	WatchDevice();
 	return 0;
 }
 
@@ -2721,6 +3082,7 @@ void FrameDump_Init(bool deviceHooksNeeded)
 		g_framesToCapture = 4;
 	InitializeCriticalSection(&g_lock);
 	InitializeCriticalSection(&g_shaderLock);
+	InitializeCriticalSection(&g_hookLock);
 	InitExeRange();
 	LogD3D9Module();
 
@@ -2728,6 +3090,7 @@ void FrameDump_Init(bool deviceHooksNeeded)
 	if (g_hookWatchSeconds < 1)
 		g_hookWatchSeconds = 1;
 	g_hookWarningBox = IniInt("Debug", "HookWarning", 1) != 0;
+	g_hookRepair = IniInt("Debug", "HookRepair", 1) != 0;
 	g_loadedLate = GameWindowShown();
 	if (g_loadedLate)
 		LogWarn("Loaded after the game opened its window: the game has probably set up Direct3D already, so the effects "
@@ -2745,6 +3108,7 @@ void FrameDump_Init(bool deviceHooksNeeded)
 		else
 			LogInfo("Direct3D hooks installed (needed by soft shadows).");
 	}
+	g_deviceEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
 	HANDLE watch = CreateThread(NULL, 0, HookWatch, NULL, 0, NULL);
 	if (watch)
 		CloseHandle(watch);

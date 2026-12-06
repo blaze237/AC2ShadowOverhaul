@@ -160,7 +160,7 @@ opening one closes the other.
 | F1 | TAA (with a status line saying whether it is working) | `TAAMenuKey` |
 | F6 | Motion blur (with a status line) | `MotionBlurMenuKey` |
 
-**F12** (`[Menu] AllEffectsKey`) switches every effect off and back on at once, for a quick comparison
+**F5** (`[Menu] AllEffectsKey`) switches every effect off and back on at once, for a quick comparison
 with the vanilla game: shadows, AO, contact shadows, SSGI, the volumetrics, TAA and motion blur. Turning them back on
 restores whatever was on before, and it isn't saved. While everything is off a small note says so in
 the top-left corner.
@@ -172,7 +172,7 @@ shown is saved (`[Debug] ShowFrameTimes`, off by default), and the GPU times are
 it is shown. It measures the passes the effects add, not the extra work inside the game's own shaders
 (soft shadow filtering, the bigger shadow maps).
 
-The menu keys, F12 and # are the only keys the mod uses while every menu is hidden.
+The menu keys, F5 and # are the only keys the mod uses while every menu is hidden.
 
 | Key | Action (while a menu is shown) |
 |---|---|
@@ -195,13 +195,19 @@ hotkey for debugging (off by default).
 
 ## Troubleshooting
 
-**The menus don't open, F12 does nothing and shadows are longer but blocky.** The plugin is loaded
+**The menus don't open, F5 does nothing and shadows are longer but blocky.** The plugin is loaded
 but couldn't attach to the game's Direct3D device, so only the shadow distance patches run: soft
 shadows, the effects and the menus all need the device. A message box at startup says so (turn it
 off with `[Debug] HookWarning=0`). Usually the ASI loader loads plugins too late: use Ultimate ASI
 Loader as `dinput8.dll` next to `AssassinsCreedIIGame.exe`. If that doesn't fix it, set
 `[Debug] EnableLogging=1` and include `AC2ShadowOverhaul.log` with your report; it lists every mod
 and loader DLL in the game at startup.
+
+Another overlay can also take the plugin's Direct3D hooks away after it set them (seen with the Steam
+overlay): the plugin notices, logs what replaced them ("Device hooks lost") and puts them back, in
+front of the overlay's own hooks so the overlay keeps working. If something keeps taking them, it gives
+up after a few tries and says so in the log; then try the game with the Steam or Ubisoft overlay
+switched off. `[Debug] HookRepair=0` turns the repair off (the log still says what happened).
 
 ## Building
 

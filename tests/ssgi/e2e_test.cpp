@@ -395,13 +395,15 @@ int main(int argc, char** argv)
 		FrameResult fb = frame(vp1);
 		CHECK(passesOk(fb, ours), "back to the quarter-res trace: %s", describe(fb).c_str());
 		tap('3'); // Intensity
-		// One step up from what the ini holds (0.05 below 1, 0.25 from 1).
+		// One step up from what the ini holds (0.05 below 1, 0.25 from 1), or down from the maximum (2).
 		char v[32] = {};
 		GetPrivateProfileStringA("SSGI", "Intensity", "1.0", v, sizeof(v), E2E_INI);
-		float start = (float)atof(v), want = start < 0.999f ? start + 0.05f : start + 0.25f;
+		const float start = (float)atof(v);
+		const bool down = start > 1.999f;
+		const float want = down ? start - 0.25f : start < 0.999f ? start + 0.05f : start + 0.25f;
 		char expect[64];
 		snprintf(expect, sizeof(expect), "Menu: Intensity = %.2f", want);
-		menuKey(VK_RIGHT, expect);
+		menuKey(down ? VK_LEFT : VK_RIGHT, expect);
 		Sleep(1100);
 		frame(vp1);
 		GetPrivateProfileStringA("SSGI", "Intensity", "", v, sizeof(v), E2E_INI);

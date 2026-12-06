@@ -25,7 +25,7 @@ volatile DWORD g_fxPassthroughThread = 0;
 
 static bool g_gi = false, g_vol = false, g_taa = false, g_mb = false; // configured on (hooks and shader rewrites set up)
 static bool g_volMenu = false;
-static int g_allKey = VK_F12; // [Menu] AllEffectsKey
+static int g_allKey = VK_F5; // [Menu] AllEffectsKey
 static int g_frameTimesKey = VK_OEM_7; // [Menu] FrameTimesKey: the # key on a UK keyboard
 
 bool Fx_Init()
@@ -38,7 +38,7 @@ bool Fx_Init()
 	taa::Menu_Init();
 	g_mb = mb::Mb_Init();
 	mb::Menu_Init();
-	g_allKey = IniInt("Menu", "AllEffectsKey", VK_F12);
+	g_allKey = IniInt("Menu", "AllEffectsKey", VK_F5);
 	g_frameTimesKey = IniInt("Menu", "FrameTimesKey", VK_OEM_7);
 	if (g_allKey > 0 && g_allKey < 256)
 		LogInfo("All-effects key: 0x%02X switches every effect off and back on (not saved).", g_allKey);
@@ -93,7 +93,7 @@ static std::string MsaaBlockedEffects()
 
 // ---- The all-effects key -------------------------------------------------------------------------------
 //
-// [Menu] AllEffectsKey (F12) switches every effect off at once for a comparison with the vanilla
+// [Menu] AllEffectsKey (F5) switches every effect off at once for a comparison with the vanilla
 // game, and back to what was on before (plus anything switched on in a menu meanwhile). Not saved.
 // The shadow and volumetrics groups use their menus' own "All ..." switches (which keep what they
 // had); SSGI, TAA and motion blur are remembered here.
@@ -158,7 +158,7 @@ static void PollAllEffectsKey(IDirect3DDevice9* dev)
 	UINT height = o.Height() / 60;
 	if (!g_noteFont.Ensure(dev, height < 12 ? 12 : height) || !o.Begin())
 		return;
-	const char* text = "AC2 Shadow Overhaul: all effects OFF (F12)";
+	const char* text = "AC2 Shadow Overhaul: all effects OFF (F5)";
 	const int h = (int)g_noteFont.Height();
 	const DWORD fmt = DT_LEFT | DT_TOP | DT_NOCLIP | DT_SINGLELINE;
 	g_noteFont.Draw(text, { h / 2 + 1, h / 2 + 1, (int)o.Width(), 2 * h }, fmt, D3DCOLOR_ARGB(220, 0, 0, 0));
