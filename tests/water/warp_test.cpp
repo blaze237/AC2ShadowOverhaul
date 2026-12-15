@@ -24,9 +24,9 @@
 //   tint      - a blue tint turns what's seen through the water blue, more through deep water
 //   SSR       - PS_WaterSSR with the far wall gone (the sky above): the post shows in the reflection
 //               in front of it, which the planar reflection (one sky colour) lacks; where the
-//               reflection is the sky it takes the scene's sky; with waves, finite;
-//               a low camera and the far wall 300 m away: SSR finds something (the far wall over
-//               a third of the water) almost everywhere, also with the wall drawn without depth
+//               reflection is the sky the planar one is left unchanged; with waves, finite;
+//               a low camera and the far wall 300 m away: SSR finds the far wall over a third of
+//               the water; drawn without depth, it leaves it to the planar reflection
 //   close up  - about 1.4 mm per pixel: the rendered wave normals against the waves summed on the CPU
 //               (the tiles' texel facets, the cause of the dimpled look close up, were 4.6% then)
 // Writes water_warp_<case>.png (top: the scene without water, bottom: with it); the close up also
@@ -36,7 +36,11 @@
 // aid: an open lagoon to the horizon from 3 m up at 1920x1080, written as water_warp_lagoon<k>.png
 // (WATER_FRAMES frames 0.1 s apart, default 4; WATER_B / WATER_SWELL override tile B's and the swell's
 // weights; WATER_POINTMIPS / WATER_BOXMIPS make the tiles' mip levels as point samples / 2x2 boxes of
-// the level above, as StretchRect without / with filtering would).
+// the level above, as StretchRect without / with filtering would); WATER_SSR=<strength> draws
+// PS_WaterSSR; WATER_BED=<depth>,<y where it ends> shapes the bed; WATER_FAR=<m> how far the water goes,
+// default 1900; WATER_UNDER=<r>,<g>,<b>[,<sine>] what the screen shows below the horizon (or that elevation) where there's nothing;
+// WATER_EYE=<m> the eye's height, default 3; WATER_RISE=<y>,<m>: the water beyond y a second plane
+// climbing to m above the sea at the far edge, as Venice's far plane does).
 //
 // The HLSL is compiled for shader model 4 in backwards-compatibility mode with WATER_D3D11 defined.
 #include "water/waves.h"
@@ -526,7 +530,13 @@ static bool g_farNoDepth = false; // the far wall drawn without depth (z/w 1, as
 
 static float g_waveSize = 1.0f, g_windDir = 45.0f; // the tiles (water.cpp: the menu's wave size and wind direction)
 static bool g_lagoon = false; // an open lagoon instead of the canal: water out to kLagoon m over a flat bed 20 m down
-static const float kLagoon = 1900.0f;
+static float kLagoon = 1900.0f;
+static float g_bedDepth = 20.0f, g_bedEnd = 1e30f; // the lagoon's bed: how deep, and where it ends (sky beyond)
+static bool g_underSet = false; // below the horizon with nothing there: this colour instead of the sky (the
+static V3 g_under = {};
+static float g_domeBottom = 0; // ...up to this sine of the elevation (the sky dome may end above eye level)         // game's lagoon shows the sky dome's bottom or the cleared target there)
+static bool g_riseSet = false; // the far water a second plane from y = g_riseY, g_riseZ m up at the far edge
+static float g_riseY = 0, g_riseZ = 0;
 
 static Hit CastScene(V3 o, V3 d)
 {
@@ -535,11 +545,14 @@ static Hit CastScene(V3 o, V3 d)
 	{
 		if (d.z < -1e-6f)
 		{
-			float t = -(o.z + 20.0f) / d.z;
+			float t = -(o.z + g_bedDepth) / d.z;
 			V3 p = o + d * t;
 			bool check = ((int)floorf(p.x * 0.5f) + (int)floorf(p.y * 0.5f)) & 1;
-			Try(h, t, check ? V3{ 0.45f, 0.40f, 0.30f } : V3{ 0.25f, 0.22f, 0.16f });
+			if (p.y < g_bedEnd)
+				Try(h, t, check ? V3{ 0.45f, 0.40f, 0.30f } : V3{ 0.25f, 0.22f, 0.16f });
 		}
+		if (g_underSet && h.t >= 1e29f && d.z / sqrtf(d.x * d.x + d.y * d.y + d.z * d.z) < g_domeBottom)
+			h.colour = g_under;
 		return h;
 	}
 	// Sloping floor: z + 0.375 x + 1.6 = 0.
@@ -784,7 +797,11 @@ static Frame Render(const Settings& s, double time = 1.0)
 
 	// The water plane.
 	const float qx = g_lagoon ? kLagoon : 4.0f, qy = g_lagoon ? kLagoon : 30.0f;
-	const float quad[6][3] = { { -qx, -3, 0 }, { qx, -3, 0 }, { qx, qy, 0 }, { -qx, -3, 0 }, { qx, qy, 0 }, { -qx, qy, 0 } };
+	// With a rise: flat out to y0, then a second plane from y0 tilting up to the rise at the far edge
+	// (Venice's far plane climbs above the sea level towards the horizon).
+	const float y0 = g_riseSet ? g_riseY : qy, zf = g_riseSet ? g_riseZ : 0.0f;
+	const float quad[12][3] = { { -qx, -3, 0 }, { qx, -3, 0 }, { qx, y0, 0 }, { -qx, -3, 0 }, { qx, y0, 0 }, { -qx, y0, 0 },
+		{ -qx, y0, 0 }, { qx, y0, 0 }, { qx, qy, zf }, { -qx, y0, 0 }, { qx, qy, zf }, { -qx, qy, zf } };
 	ID3D11Buffer* vb = nullptr;
 	{
 		D3D11_BUFFER_DESC bd = { sizeof(quad), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
@@ -849,7 +866,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
 	g_ctx->IASetInputLayout(layout);
 	g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	g_ctx->Draw(6, 0);
+	g_ctx->Draw(12, 0);
 	g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 	g_ctx->OMSetDepthStencilState(nullptr, 0);
 	g_ctx->RSSetState(nullptr);
@@ -1120,7 +1137,7 @@ int main(int argc, char** argv)
 		g_lagoon = true;
 		W = 1920;
 		H = 1080;
-		SetCamera({ 0, -6, 3.0f }, argc > 2 ? (float)atof(argv[2]) : -4.0f);
+		SetCamera({ 0, -6, getenv("WATER_EYE") ? (float)atof(getenv("WATER_EYE")) : 3.0f }, argc > 2 ? (float)atof(argv[2]) : -4.0f);
 		const int frames = getenv("WATER_FRAMES") ? atoi(getenv("WATER_FRAMES")) : 4;
 		for (int k = 0; k < frames; k++)
 		{
@@ -1129,6 +1146,15 @@ int main(int argc, char** argv)
 			s.strength = argc > 4 ? (float)atof(argv[4]) : 1.0f;
 			g_waveSize = argc > 5 ? (float)atof(argv[5]) : 1.0f;
 			g_windDir = argc > 6 ? (float)atof(argv[6]) : 45.0f;
+			s.ssr = getenv("WATER_SSR") ? (float)atof(getenv("WATER_SSR")) : 0.0f;
+			if (getenv("WATER_BED"))
+				sscanf(getenv("WATER_BED"), "%f,%f", &g_bedDepth, &g_bedEnd);
+			if (getenv("WATER_RISE"))
+				g_riseSet = sscanf(getenv("WATER_RISE"), "%f,%f", &g_riseY, &g_riseZ) == 2;
+			if (getenv("WATER_FAR"))
+				kLagoon = (float)atof(getenv("WATER_FAR"));
+			if (getenv("WATER_UNDER"))
+				g_underSet = sscanf(getenv("WATER_UNDER"), "%f,%f,%f,%f", &g_under.x, &g_under.y, &g_under.z, &g_domeBottom) >= 3;
 			Frame fr = Render(s, 1.0 + k * 0.1);
 			char name[32];
 			snprintf(name, sizeof(name), "lagoon%d", k);
@@ -1346,8 +1372,7 @@ int main(int argc, char** argv)
 			100.0 * miss / (water ? water : 1));
 		CHECK(water > 1000 && wall > water / 3, "SSR found the far wall in only %d of %d water pixels", wall, water);
 		CHECK(miss < water / 5, "SSR found nothing in %d of %d water pixels", miss, water);
-		// The same wall drawn without depth (the game's distant scenery may not write its z/w): rays
-		// that get to their far end without passing behind anything take what's on screen there.
+		// The same wall drawn without depth (the game's distant scenery may not write its z/w).
 		printf("== SSR: the same wall without depth\n");
 		g_farNoDepth = true;
 		Frame fn = Render(s);
@@ -1364,8 +1389,10 @@ int main(int argc, char** argv)
 				missN++;
 		}
 		printf("  the far wall %d (%.0f%%), nothing found %d (%.0f%%)\n", wallN, 100.0 * wallN / (water ? water : 1), missN, 100.0 * missN / (water ? water : 1));
-		CHECK(wallN > water / 3, "SSR found the far wall without depth in only %d of %d water pixels", wallN, water);
-		CHECK(missN < water / 5, "SSR found nothing in %d of %d water pixels (the wall without depth)", missN, water);
+		// Without depth it isn't found: left to the planar reflection (which has it), not taken from the
+		// screen at the rays' far ends (near the horizon in game that's mostly empty: a lavender band).
+		CHECK(wallN < water / 50, "SSR took the far wall without depth in %d of %d water pixels (should leave it to the planar one)", wallN, water);
+		CHECK(missN > water / 3, "SSR found something in all but %d of %d water pixels (the wall without depth)", missN, water);
 		g_farNoDepth = false;
 		g_farY = 30;
 		SetCamera();
@@ -1482,7 +1509,7 @@ int main(int argc, char** argv)
 
 	// ---- screen-space reflections ----
 	{
-		printf("== screen-space reflections: the post shows in them, the sky is taken from the screen\n");
+		printf("== screen-space reflections: the post shows in them, the sky is left to the planar reflection\n");
 		Settings off, on;
 		off.strength = on.strength = 0;
 		off.glints = on.glints = 0;
@@ -1492,8 +1519,7 @@ int main(int argc, char** argv)
 		CHECK(AllFinite(f1), "non-finite output with SSR");
 		// The post (red above the water, x 0.5-0.9, y 3-3.4) reflected in the water in front of it; and
 		// the water in the middle (away from the walls and the post), whose reflection is the sky: the
-		// rays get there without passing behind anything, so SSR takes the scene's sky, which is bluer
-		// than the planar reflection's (the same red).
+		// rays meet nothing, so SSR leaves the planar reflection there unchanged.
 		int post = 0, skyPx = 0;
 		double skyDiff = 0, skyBlue = 0;
 		for (int y = 0; y < (int)H; y++)
@@ -1516,7 +1542,7 @@ int main(int argc, char** argv)
 		skyBlue /= skyPx ? skyPx : 1;
 		printf("  the post's reflection: %d pixels; reflecting the sky (%d pixels), red changes by %.4f, blue by %.4f on average\n", post, skyPx, skyDiff, skyBlue);
 		CHECK(post > 30, "the post should show in the screen-space reflection");
-		CHECK(skyPx > 100 && skyDiff < 2e-3 && skyBlue > 0.005, "where the reflection is the sky, SSR should take the scene's sky");
+		CHECK(skyPx > 100 && skyDiff < 2e-3 && fabs(skyBlue) < 1e-3, "where the reflection is the sky, SSR should leave the planar one");
 		SavePng("ssr_flat_off", f0);
 		SavePng("ssr_flat", f1);
 		Settings wavy, wavyOff;

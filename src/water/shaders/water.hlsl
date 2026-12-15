@@ -260,18 +260,12 @@ float NightLift()
 // line, uv moves linearly and so does 1 / view depth (perspective), which gives the ray's depth at
 // each step. A hit is the ray passing behind the scene's surface by less than a thickness (the
 // depth the ray covers in the step, plus a little: the depth buffer has no back faces), then halved
-// down to the surface. A ray that gets to its far end on screen without passing behind anything takes
-// what's shown there (the sky, distant scenery without depth). Other misses leave the planar one; hits
+// down to the surface. Misses leave the planar one (the sky, distant scenery without depth); hits
 // fade near the screen's edges and for rays turned back towards the camera (what they'd show is
 // mostly off screen).
 
 #define SSR_STEPS 24
 #define SSR_REFINE 5
-
-float2 ProjectUv(float3 q, float2 P)
-{
-	return float2(q.x * P.x, -q.y * P.y) / -q.z * 0.5 + 0.5;
-}
 
 float SceneViewZ(float2 uv)
 {
@@ -280,50 +274,41 @@ float SceneViewZ(float2 uv)
 }
 
 // rgb: the scene where the reflected ray meets it; a: how sure (0 = a miss).
-float4 TraceSsr(float3 Pv, float3 Rv, float2 P)
+float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph)
 {
 	// The far end: c_Ssr.y metres, or before the near plane for a ray coming back at the camera.
 	float tEnd = c_Ssr.y;
 	if (Rv.z > 1e-4)
 		tEnd = min(tEnd, (-0.2 - Pv.z) / Rv.z);
 	float3 Q = Pv + Rv * tEnd;
-	float2 uv0 = ProjectUv(Pv, P), uv1 = ProjectUv(Q, P);
 	float iz0 = 1.0 / -Pv.z, iz1 = 1.0 / -Q.z;
+	float2 uv0 = Pv.xy * Ph * iz0 + 0.5, uv1 = Q.xy * Ph * iz1 + 0.5; // Ph: see Water()
 	// Clipped where the line leaves the screen.
 	float2 d = uv1 - uv0;
 	float2 dSafe = abs(d) > 1e-6 ? d : 1e-6;
 	float2 sExit = ((d >= 0 ? 1.0 : 0.0) - uv0) / dSafe;
 	float sEnd = saturate(min(sExit.x, sExit.y));
 	float sPrev = 0.0, sHit = -1.0, zPrev = -Pv.z;
-	bool hidden = false;
 	[loop] for (int k = 1; k <= SSR_STEPS; k++)
 	{
 		float sk = sEnd * k * (1.0 / SSR_STEPS);
 		float zr = 1.0 / lerp(iz0, iz1, sk);
 		float zs = SceneViewZ(lerp(uv0, uv1, sk));
 		float thick = c_Ssr.z + c_Ssr.w * zr + (zr - zPrev);
-		if (zr > zs)
+		if (zr > zs && zr - zs < thick)
 		{
-			if (zr - zs < thick)
-			{
-				sHit = sk;
-				break;
-			}
-			hidden = true; // passed behind something nearer
+			sHit = sk;
+			break;
 		}
 		sPrev = sk;
 		zPrev = zr;
 	}
-	float hi = sHit;
+	// Nothing met: no reflection from here, the game's planar one shows (as without these). Not what
+	// the screen shows at the ray's far end: near the horizon that's empty (the cleared target, the sky
+	// dome's bottom, no lagoon bed) more often than the sky, a lavender band across the distant water.
 	if (sHit < 0.0)
-	{
-		// The ray reached its far end on screen without meeting or passing behind anything: what the
-		// screen shows there (the sky, or distant scenery the game draws without depth) is what it sees.
-		if (hidden || sEnd < 0.999)
-			return 0;
-		hi = 1.0;
-	}
-	else
+		return 0;
+	float hi = sHit;
 	{
 		// Halve the last step down to the surface.
 		float lo = sPrev;
@@ -392,10 +377,10 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	// depth target holds something the depth buffer doesn't, or can't tell them apart so far away.
 	// The game's shader takes the size of the difference either way, never no depth; here it's deep.
 	zBottom = zBottom < zWater - 0.5 ? 1e6 : zBottom;
-	float2 P = 1.0 / abs(g_ReverseProjectionParams.xy); // P00, P11
+	float2 Ph = float2(0.5, -0.5) / abs(g_ReverseProjectionParams.xy); // view -> uv: xy * Ph / -z + 0.5
 	// The wave normal's tilt from the mesh, in view space: which way the waves bend things on screen.
 	float3 tilt = ToView(N - Ng);
-	float2 tiltScreen = float2(tilt.x, -tilt.y) * 0.5 * P;
+	float2 tiltScreen = tilt.xy * Ph;
 
 	// Refraction: what lies under the surface is seen shifted by the waves, more through deeper water
 	// (a few metres at most; the bend is about a quarter of the slope). Where the shifted pixel shows
@@ -473,7 +458,7 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 		float3 R = reflect(-V, Ns);
 		// From where the view ray meets the sea level, like the waves: the same on both meshes.
 		float3 Pv = float3(dot(g_WorldToView[0], float4(world, 1.0)), dot(g_WorldToView[1], float4(world, 1.0)), -zWater) * seaScale;
-		hit = TraceSsr(Pv, normalize(ToView(R)), P);
+		hit = TraceSsr(Pv, normalize(ToView(R)), Ph);
 		hit.a *= saturate(dot(R, Ng) / cosV * 4.0); // relative to the unbent reflection: grazing views keep theirs
 		refl = lerp(refl, hit.rgb, hit.a * c_Ssr.x);
 	}
