@@ -202,12 +202,13 @@ int main()
 			printf("%s\n", t.c_str());
 	}
 
-	for (int frame = 0; frame < 6; frame++)
+	for (int frame = 0; frame < 7; frame++)
 	{
-		// The menu (shown at start): Up wraps to its last item, "Frame dump"; Right asks for a dump,
-		// which starts after this frame's Present.
-		g_keys[VK_UP] = frame == 0;
-		g_keys[VK_RIGHT] = frame == 1;
+		// The main menu (shown at start): Enter opens its first entry, the shadow menu. There Up wraps
+		// to its last item, "Frame dump"; Right asks for a dump, which starts after this frame's Present.
+		g_keys[VK_RETURN] = frame == 1; // frame 0: nothing held yet (keys held as it appears wait for release)
+		g_keys[VK_UP] = frame == 3;
+		g_keys[VK_RIGHT] = frame == 4;
 		dev->BeginScene();
 		dev->SetVertexShader(vs);
 		dev->SetRenderTarget(0, sceneSurf);
@@ -421,7 +422,7 @@ int main()
 				: "NO");
 
 		// Only the targets something reads this frame are bound (and read by the composite): with
-		// the shading normals off (menu item 11, below contact shadow length: '0' then Down), the
+		// the shading normals off (menu item 11, below contact shadow length: '9', Down, Down), the
 		// indirect light for AO alone, the sun light for contact shadows alone; with them on, both.
 		auto binds = [&](IDirect3DSurface9*& b2, IDirect3DSurface9*& b3, int& passes) {
 			dev->BeginScene();
@@ -453,7 +454,8 @@ int main()
 		};
 		IDirect3DSurface9 *b2 = nullptr, *b3 = nullptr;
 		int passes = 0;
-		MenuPress(dev, '0');
+		MenuPress(dev, '9'); // 0 is Back: item 10 is 9, Down
+		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_LEFT); // shading normals off
 		MenuPress(dev, '9');
@@ -468,7 +470,8 @@ int main()
 		bool csOnly = !b2 && b3 == rt3 && passes == 5;
 		MenuPress(dev, '6');
 		MenuPress(dev, VK_RIGHT); // AO on
-		MenuPress(dev, '0');
+		MenuPress(dev, '9'); // 0 is Back: item 10 is 9, Down
+		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_RIGHT); // shading normals on
 		binds(b2, b3, passes);
@@ -552,14 +555,15 @@ int main()
 			before == 3 && after == 2 ? "yes" : "NO");
 		WritePrivateProfileStringA("SoftShadows", "FilterWidth", "3", ini); // leave the test ini as it was
 
-		// Contact hardening (off in the ini): the menu item two below "Contact shadow length" (0, then
+		// Contact hardening (off in the ini): the menu item two below "Contact shadow length" (9, Down, then
 		// Down past "Shading normals") switches the game's shader to its contact hardening variant, live.
 		press('5');
 		press(VK_RIGHT); // back to width 3, the variant handed to the game
 		dev->SetPixelShader(gp);
 		dev->GetPixelShader(&cur);
 		bool plainAgain = cur == gp;
-		press('0');
+		press('9'); // 0 is Back: item 10 is 9, Down
+		press(VK_DOWN);
 		press(VK_DOWN);
 		press(VK_DOWN);
 		press(VK_RIGHT);

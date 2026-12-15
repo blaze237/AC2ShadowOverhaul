@@ -502,18 +502,20 @@ static int TestMenus()
 		g.Frame();
 		return !expect || E2E_LogCount(expect) == before + 1;
 	};
+	// Main menu entries: 1 shadows, 2 SSGI, 3 volumetrics, 4 TAA, 5 motion blur, 6 water.
 	struct Menu
 	{
-		int key;
+		char entry;
 		const char *shown, *hidden;
-	} const shadows = { VK_F9, "Shadow menu shown", "Shadow menu hidden" }, ssgi = { VK_F3, "SSGI menu shown", "SSGI menu hidden" },
-			taa = { VK_F1, "TAA menu shown", "TAA menu hidden" }, vol = { VK_F11, "Volumetrics menu shown", "Volumetrics menu hidden" };
-	auto hiddenLines = [&] {
-		return E2E_LogCount(shadows.hidden) + E2E_LogCount(ssgi.hidden) + E2E_LogCount(taa.hidden) + E2E_LogCount(vol.hidden);
-	};
+	} const shadows = { '1', "Shadow menu shown", "Shadow menu hidden" }, ssgi = { '2', "SSGI menu shown", "SSGI menu hidden" },
+			vol = { '3', "Volumetrics menu shown", "Volumetrics menu hidden" }, taa = { '4', "TAA menu shown", "TAA menu hidden" };
+	// From the main menu's list: select the entry, Enter.
+	auto open = [&](const Menu& m) { return press(m.entry, nullptr) && press(VK_RETURN, m.shown); };
 
-	Check(press(shadows.key, shadows.shown), "F9 opens the shadow menu");
-	Check(press(ssgi.key, ssgi.shown), "F3 opens the SSGI menu");
+	Check(press(VK_F1, "Main menu shown"), "F1 shows the main menu");
+	Check(open(shadows), "1, Enter opens the shadow menu");
+	Check(press('0', shadows.hidden), "0 goes back from the shadow menu");
+	Check(open(ssgi), "2, Enter opens the SSGI menu");
 	// The arrows reach the SSGI menu only: one setting changes ("2 Debug view"), nothing else.
 	int changes = E2E_LogCount("Menu: ");
 	press(VK_DOWN, nullptr);
@@ -521,15 +523,10 @@ static int TestMenus()
 	Check(changed && E2E_LogCount("Menu: ") == changes + 1, "Down, Right: only the SSGI menu reacts (%d menu lines, expected 1)",
 		E2E_LogCount("Menu: ") - changes);
 	press(VK_LEFT, "Menu: Debug view = off");
-	// F9 again opens the shadow menu (it was hidden by F3: "shown", not "hidden"), which hides the SSGI
-	// menu in turn; and so on through all four.
-	Check(press(shadows.key, shadows.shown) && hiddenLines() == 0, "F9 again: the shadow menu opens (F3 had hidden it)");
-	Check(press(ssgi.key, ssgi.shown) && hiddenLines() == 0, "F3 again: the SSGI menu opens (F9 had hidden it)");
-	Check(press(taa.key, taa.shown) && hiddenLines() == 0, "F1 opens the TAA menu");
-	Check(press(vol.key, vol.shown) && hiddenLines() == 0, "F11 opens the volumetrics menu");
-	Check(press(taa.key, taa.shown) && hiddenLines() == 0, "F1 again: the TAA menu opens (F11 had hidden it)");
-	Check(press(vol.key, vol.shown) && hiddenLines() == 0, "F11 again: the volumetrics menu opens (F1 had hidden it)");
-	Check(press(vol.key, vol.hidden), "F11 once more closes it");
+	Check(press('0', ssgi.hidden), "0 goes back from the SSGI menu");
+	Check(open(taa) && press('0', taa.hidden), "4, Enter opens the TAA menu; 0 back");
+	Check(open(vol), "3, Enter opens the volumetrics menu");
+	Check(press(VK_F1, vol.hidden) && E2E_LogCount("Main menu hidden") == 1, "F1 closes everything from the volumetrics menu");
 	// With every menu closed the arrows do nothing.
 	changes = E2E_LogCount("Menu: ");
 	press(VK_RIGHT, nullptr);
@@ -745,19 +742,19 @@ static int TestTaa(const char* mode)
 	}
 	CheckAssisted(fr, 3, "TAA on");
 
-	// Switched off in the F1 menu (its first item), then on again.
+	// Switched off in the TAA menu (its first item), then on again.
 	auto press = [&](int vk, const char* expect) {
-		int before = E2E_LogCount(expect);
+		int before = expect ? E2E_LogCount(expect) : 0;
 		g_keys[vk] = true;
 		g.Frame();
-		for (int i = 0; i < 20 && E2E_LogCount(expect) == before; i++)
+		for (int i = 0; i < 20 && expect && E2E_LogCount(expect) == before; i++)
 			g.Frame();
 		g_keys[vk] = false;
 		g.Frame();
-		return E2E_LogCount(expect) == before + 1;
+		return !expect || E2E_LogCount(expect) == before + 1;
 	};
-	bool menu = press(VK_F1, "TAA menu shown") && press(VK_LEFT, "Menu: TAA = OFF");
-	Check(menu, "F1, Left: TAA switched off in the menu");
+	bool menu = press(VK_F1, "Main menu shown") && press('4', nullptr) && press(VK_RETURN, "TAA menu shown") && press(VK_LEFT, "Menu: TAA = OFF");
+	Check(menu, "F1, 4, Enter, Left: TAA switched off in the menu");
 	fr.clear();
 	for (int i = 0; i < 6; i++)
 		fr.push_back(Inspect(g, g.Frame()));

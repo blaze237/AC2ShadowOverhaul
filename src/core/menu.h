@@ -1,13 +1,15 @@
-// The in-game menus: one engine for the five (shadows & AO F9, SSGI F3, TAA F1, volumetrics F11,
-// motion blur F6), each an item table plus callbacks.
+// The in-game menus: one engine for the six (shadows & AO, SSGI, volumetrics, TAA, motion blur,
+// water), each an item table plus callbacks, reached through one main menu.
 //
-// A menu's key ([Menu] ...MenuKey) shows / hides it in the top-right corner of the screen. While
-// shown: Up / Down or the number keys 1-9, 0 select an item (drawn in red), Left / Right change it
-// (holding repeats after 400 ms, then every 120 ms). Changes apply at once, are logged, and are
+// The main menu key ([Menu] MainMenuKey, default F1) shows / hides the main menu in the top-right
+// corner: a list of the feature menus ("Shadows & AO settings", ...). Up / Down or 1-9 select one,
+// Enter (or Right) opens it, 0 closes the main menu. In a feature menu: Up / Down or 1-9 select an
+// item (drawn in red), Left / Right change it (holding repeats after 400 ms, then every 120 ms), 0
+// goes back to the main menu. The main menu key closes everything from anywhere. Changes apply at once, are logged, and are
 // saved to the ini a second after the last change (so holding a key doesn't rewrite the file on
 // every repeat) and at exit. While hidden a menu ignores every key, and keys held when it opens
-// don't count until released. Only one menu is open at a time: one that opens claims ownership,
-// the others see they lost it and hide.
+// don't count until released. Only one menu is open at a time: MenuOwner() says which (MENU_MAIN
+// for the main list). The old per-menu keys (MenuKey, SSGIMenuKey, ...) are no longer read.
 //
 // Text is drawn with ID3DXFont from the d3dx9_42.dll the game already loads, just before Present,
 // on the back buffer through the device's vtable (the hooks pass those calls straight on while
@@ -25,11 +27,13 @@ namespace core
 enum MenuId
 {
 	MENU_NONE = 0,
+	MENU_MAIN, // the main menu's list
 	MENU_SHADOWS,
 	MENU_SSGI,
 	MENU_TAA,
 	MENU_VOLUMETRICS,
 	MENU_MOTIONBLUR,
+	MENU_WATER,
 };
 // A key is held and the game window has focus (the test hooks apply). Used by the all-effects key.
 bool MenuKeyHeld(int vk);
@@ -96,8 +100,7 @@ struct MenuDef
 	int id;                 // MenuId
 	const char* title;      // first line, "AC2 Shadow Overhaul - ..."
 	const char* logName;    // logged as "<logName> shown." / "hidden."
-	const char* keyIniKey;  // [Menu] key holding the virtual key code
-	int defaultKey;
+	const char* hubName;    // its line in the main menu
 	const MenuItem* items;
 	int itemCount;          // at most 32
 	bool logIniOnChange;    // changes logged with their ini key: "Menu: X = v   (ini: [S] K)" / "(not saved)"
@@ -110,11 +113,13 @@ public:
 	explicit Menu(const MenuDef& def) : m_def(def) {}
 	virtual ~Menu() {}
 
-	bool Init(); // reads the menu key; false (logged) if it is 0 (no menu)
+	bool Init(); // adds it to the main menu; false if the main menu key is 0 (no menus)
 	bool Enabled() const { return m_enabled; }
 	bool Visible() const { return m_visible; }
 	int Selected() const { return m_selected; }
-	void Show(); // shown at start ([Menu] StartVisible)
+	void Show(); // shows the main menu's list at start ([Menu] StartVisible)
+	int Id() const { return m_def.id; }
+	const char* HubName() const { return m_def.hubName; }
 	// Polls the keys, then draws if shown. A null device: keys only (tests).
 	void OnPresent(IDirect3DDevice9* dev);
 	void Flush(); // writes unsaved changes now (at exit)
@@ -124,6 +129,7 @@ protected:
 	virtual void Format(int item, char* buf, size_t n) = 0;   // the value as shown
 	virtual void IniValue(int item, char* buf, size_t n) = 0; // the value as saved
 	virtual bool Change(int item, int dir) = 0; // Left -1 / Right +1; false: nothing changed (not logged, not saved)
+	virtual const char* SectionOf(int item) { return m_def.items[item].section; } // where an item is saved (null: not saved)
 	virtual void AfterSave(int item) { (void)item; } // more ini writes that go with an item
 	virtual bool Status(char* buf, size_t n) { (void)buf, (void)n; return false; } // "Status: ..." line, if any
 	virtual void OnVisibleChanged(bool visible) { (void)visible; }
@@ -137,15 +143,19 @@ private:
 	const MenuDef& m_def;
 	bool m_enabled = false;
 	bool m_visible = false;
-	int m_key = 0;
 	int m_selected = 0;
 	unsigned m_dirty = 0; // bit per item
 	DWORD m_lastChange = 0;
 	// Input state between polls.
-	bool m_menuWas = false, m_upWas = false, m_downWas = false, m_numWas[10] = {};
+	bool m_upWas = false, m_downWas = false, m_numWas[10] = {};
 	int m_heldDir = 0;
 	DWORD m_heldSince = 0, m_lastRepeat = 0;
 };
+
+// The main menu: call once per Present before the feature menus' OnPresent (keys, then drawn if
+// its list is shown). A null device: keys only (tests).
+void Menu_MainOnPresent(IDirect3DDevice9* dev);
+int Menu_MainKey(); // [Menu] MainMenuKey (0 = no menus)
 
 // The menus' font (all of them share it) across a device reset.
 void Menu_OnLostDevice();

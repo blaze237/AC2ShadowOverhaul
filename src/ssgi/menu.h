@@ -1,4 +1,4 @@
-// SSGI's in-game menu (F3 by default, top right): live tuning of the SSGI settings.
+// SSGI's in-game menu (from the main menu, top right): live tuning of the SSGI settings.
 #pragma once
 
 #include <d3d9.h>

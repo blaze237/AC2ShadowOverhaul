@@ -1,4 +1,4 @@
-// In-game settings menu ([Menu] TAAMenuKey, default F1), with a status line. Changes apply at once.
+// In-game settings menu (opened from the main menu), with a status line. Changes apply at once.
 // The keys, drawing and saving are the shared menu engine's (core/menu.h).
 #include "menu.h"
 #include "common.h"
@@ -42,7 +42,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Debug view", "TAA", "DebugView", true },
 };
 // Saves aren't logged (each change is).
-const core::MenuDef kDef = { core::MENU_TAA, "AC2 Shadow Overhaul - TAA", "TAA menu", "TAAMenuKey", VK_F1, kItems, ITEM_COUNT, false, false };
+const core::MenuDef kDef = { core::MENU_TAA, "AC2 Shadow Overhaul - TAA", "TAA menu", "TAA settings", kItems, ITEM_COUNT, false, false };
 const float kStep[ITEM_COUNT] = { 0, 0.05f, 0.01f, 0.01f, 0.1f, 0.1f, 0.05f, 0.005f, 0, 0 };
 const char* const kDebugViews[] = { "off", "history source", "motion" };
 

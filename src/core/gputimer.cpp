@@ -60,7 +60,7 @@ GpuTimes g_times;
 DWORD g_lastRun[GT_COUNT] = {};
 LARGE_INTEGER g_lastPresent = {}, g_qpf = {};
 
-const char* const kNames[GT_COUNT] = { "AO + contact shadows", "SSGI", "Volumetrics", "TAA", "Motion blur" };
+const char* const kNames[GT_COUNT] = { "AO + contact shadows", "SSGI", "Volumetrics", "TAA", "Motion blur", "Water" };
 
 float Smooth(float old, float v, bool first) { return first ? v : old + (v - old) * 0.08f; }
 

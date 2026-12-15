@@ -1,4 +1,4 @@
-// In-game settings menu ([Menu] MotionBlurMenuKey, default F6), with a status line. Changes apply
+// In-game settings menu (opened from the main menu), with a status line. Changes apply
 // at once. The keys, drawing and saving are the shared menu engine's (core/menu.h).
 #include "menu.h"
 #include "motionblur.h"
@@ -36,7 +36,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Debug view", "MotionBlur", "DebugView", true },
 };
 // Saves aren't logged (each change is).
-const core::MenuDef kDef = { core::MENU_MOTIONBLUR, "AC2 Shadow Overhaul - Motion blur", "Motion blur menu", "MotionBlurMenuKey", VK_F6, kItems,
+const core::MenuDef kDef = { core::MENU_MOTIONBLUR, "AC2 Shadow Overhaul - Motion blur", "Motion blur menu", "Motion blur settings", kItems,
 	ITEM_COUNT, false, false };
 const char* const kDebugViews[] = { "off", "velocity" };
 

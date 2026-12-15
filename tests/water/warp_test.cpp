@@ -1,0 +1,1590 @@
+// Runs the water shaders (src/water/shaders/water.hlsl) with D3D11's software renderer (WARP).
+//
+// PS_Waves: a tile with a few known waves against the same sum on the CPU (heights and slopes).
+//
+// PS_Water: a synthetic canal, drawn like the game draws its water (the water plane through a vertex
+// shader that gives PS_Water what the game's water vertex shader does, depth-tested against the
+// scene and alpha-blended over it) with the game's constants as the dump had them, the plugin's wave
+// tiles (water/waves.cpp, through PS_Waves, mipmapped) and its constants. World z up, metres:
+//   the water at z = 0 between walls at x = -4 and x = 4; under it a sloping floor, 0.1 m deep at the
+//   left wall to 3.1 m at the right one, in a checker; a post at x 0.5-0.9, y 3-3.4 standing out of
+//   the water (red above it, dark blue below); a wall far away at y = 30; a planar reflection that is
+//   one sky colour. The camera at (0, -6, 2.5) looks along +y, 18 degrees down.
+// Cases and checks:
+//   flat      - no waves, no glints: every water pixel against a CPU reference of the same optics
+//               (straight refraction, absorption along the ray, body colour, Fresnel, soft edge)
+//   waves     - the default waves: deep water bends what's under it more than shallow water; above-
+//               water red (the post) never shows in the water through the refraction; no NaNs
+//   glints    - the sun low ahead: the glint path is bright (HDR) and only there
+//   murky     - clarity 0.5 m: deep water shows hardly anything of the floor
+//   debug     - each debug view draws something finite
+//   night     - at a twentieth of the light, night brightness lifts the water (0 < 1 < 4); in daylight
+//               night brightness and reflections 4 change nothing at all; night reflections 1 about
+//               doubles the reflection at night
+//   tint      - a blue tint turns what's seen through the water blue, more through deep water
+//   SSR       - PS_WaterSSR with the far wall gone (the sky above): the post shows in the reflection
+//               in front of it, which the planar reflection (one sky colour) lacks; where the
+//               reflection is the sky it takes the scene's sky; with waves, finite;
+//               a low camera and the far wall 300 m away: SSR finds something (the far wall over
+//               a third of the water) almost everywhere, also with the wall drawn without depth
+//   close up  - about 1.4 mm per pixel: the rendered wave normals against the waves summed on the CPU
+//               (the tiles' texel facets, the cause of the dimpled look close up, were 4.6% then)
+// Writes water_warp_<case>.png (top: the scene without water, bottom: with it); the close up also
+// water_warp_closeup_normals.png and _exact.png (wave normals, x red, y green, exaggerated).
+//
+// warp_test lagoon [pitch] [debug view] [strength] [wave size] [wind]: not a check, an investigation
+// aid: an open lagoon to the horizon from 3 m up at 1920x1080, written as water_warp_lagoon<k>.png
+// (WATER_FRAMES frames 0.1 s apart, default 4; WATER_B / WATER_SWELL override tile B's and the swell's
+// weights; WATER_POINTMIPS / WATER_BOXMIPS make the tiles' mip levels as point samples / 2x2 boxes of
+// the level above, as StretchRect without / with filtering would).
+//
+// The HLSL is compiled for shader model 4 in backwards-compatibility mode with WATER_D3D11 defined.
+#include "water/waves.h"
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d11shader.h>
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+using namespace water;
+
+static UINT W = 320, H = 180; // (the lagoon investigation renders larger)
+static const float NEAR_ = 0.1f, FAR_ = 2000.0f;
+static const float kA = FAR_ / (FAR_ - NEAR_), kB = -NEAR_ * FAR_ / (FAR_ - NEAR_);
+static float g_p00 = 1.0f, g_p11 = 320.0f / 180.0f; // the projection (SetCamera)
+
+typedef HRESULT(WINAPI* PFN_Compile)(const void*, SIZE_T, const char*, const D3D_SHADER_MACRO*, ID3DInclude*, const char*, const char*, UINT, UINT,
+	ID3DBlob**, ID3DBlob**);
+typedef HRESULT(WINAPI* PFN_Reflect)(const void*, SIZE_T, REFIID, void**);
+static PFN_Compile g_compile;
+static PFN_Reflect g_reflect;
+static std::string g_src;
+static const GUID kIID_Reflection = { 0x8d536ca1, 0x0cca, 0x4956, { 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84 } };
+
+static int g_failures = 0;
+#define CHECK(cond, ...)                    \
+	do                                      \
+	{                                       \
+		if (!(cond))                        \
+		{                                   \
+			printf("  FAIL: " __VA_ARGS__); \
+			printf("\n");                   \
+			g_failures++;                   \
+		}                                   \
+	} while (0)
+
+static ID3D11Device* g_dev;
+static ID3D11DeviceContext* g_ctx;
+
+// ---- Small maths -------------------------------------------------------------------------------
+
+struct V3
+{
+	float x, y, z;
+};
+static V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static V3 operator*(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 Norm(V3 a) { return a * (1.0f / sqrtf(Dot(a, a))); }
+static float Sat(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+// ---- Half floats, targets ----------------------------------------------------------------------
+
+static float HalfToFloat(uint16_t h)
+{
+	uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, f;
+	if (e == 0)
+		f = m ? 0 : s << 31;
+	else if (e == 31)
+		f = (s << 31) | 0x7F800000 | (m << 13);
+	else
+		f = (s << 31) | ((e + 112) << 23) | (m << 13);
+	float r;
+	memcpy(&r, &f, 4);
+	if (e == 0 && m)
+		r = (s ? -1.0f : 1.0f) * m / 16777216.0f;
+	return r;
+}
+
+static uint16_t FloatToHalf(float v)
+{
+	uint32_t f;
+	memcpy(&f, &v, 4);
+	uint32_t s = (f >> 16) & 0x8000;
+	int e = (int)((f >> 23) & 255) - 112;
+	uint32_t m = f & 0x7FFFFF;
+	if (e <= 0)
+		return (uint16_t)s;
+	if (e >= 31)
+		return (uint16_t)(s | 0x7C00);
+	return (uint16_t)(s | (e << 10) | ((m + 0x1000) >> 13));
+}
+
+struct Target
+{
+	ID3D11Texture2D* tex = nullptr;
+	ID3D11RenderTargetView* rtv = nullptr;
+	ID3D11ShaderResourceView* srv = nullptr;
+	UINT w = 0, h = 0;
+};
+
+static Target MakeTarget(UINT w, UINT h, DXGI_FORMAT fmt, const void* data = nullptr, UINT pitch = 0, UINT levels = 1)
+{
+	Target t;
+	t.w = w;
+	t.h = h;
+	D3D11_TEXTURE2D_DESC d = {};
+	d.Width = w;
+	d.Height = h;
+	d.MipLevels = levels;
+	d.ArraySize = 1;
+	d.Format = fmt;
+	d.SampleDesc.Count = 1;
+	d.Usage = D3D11_USAGE_DEFAULT;
+	d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+	d.MiscFlags = levels != 1 ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+	D3D11_SUBRESOURCE_DATA sd = { data, pitch, 0 };
+	if (FAILED(g_dev->CreateTexture2D(&d, data ? &sd : nullptr, &t.tex)))
+		printf("CreateTexture2D failed\n");
+	g_dev->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
+	g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
+	return t;
+}
+
+static void Free(Target& t)
+{
+	if (t.srv) t.srv->Release();
+	if (t.rtv) t.rtv->Release();
+	if (t.tex) t.tex->Release();
+	t = Target();
+}
+
+static std::vector<float> Read(const Target& t, UINT level = 0)
+{
+	D3D11_TEXTURE2D_DESC d;
+	t.tex->GetDesc(&d);
+	const UINT mips = d.MipLevels;
+	d.Width = t.w >> level;
+	d.Height = t.h >> level;
+	d.BindFlags = 0;
+	d.MiscFlags = 0;
+	d.MipLevels = 1;
+	d.Usage = D3D11_USAGE_STAGING;
+	d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	ID3D11Texture2D* st = nullptr;
+	g_dev->CreateTexture2D(&d, nullptr, &st);
+	g_ctx->CopySubresourceRegion(st, 0, 0, 0, 0, t.tex, D3D11CalcSubresource(level, 0, mips), nullptr);
+	D3D11_MAPPED_SUBRESOURCE m;
+	g_ctx->Map(st, 0, D3D11_MAP_READ, 0, &m);
+	std::vector<float> out((size_t)d.Width * d.Height * 4);
+	for (UINT y = 0; y < d.Height; y++)
+	{
+		const uint16_t* row = (const uint16_t*)((const uint8_t*)m.pData + (size_t)y * m.RowPitch);
+		for (UINT x = 0; x < d.Width * 4; x++)
+			out[(size_t)y * d.Width * 4 + x] = HalfToFloat(row[x]);
+	}
+	g_ctx->Unmap(st, 0);
+	st->Release();
+	return out;
+}
+
+// ---- Shaders -----------------------------------------------------------------------------------
+
+// What the game's water vertex shader gives the pixel shader (VS 98842530), in PS_Water's input order.
+static const char* kTestVs = R"(
+cbuffer TestVS : register(b1)
+{
+	float4 t_View[3];  // world -> view rows (view z negative in front)
+	float4 t_Proj;     // P00, P11, A, B
+	float4 t_Eye;
+};
+struct TestOut
+{
+	float4 world  : TEXCOORD2;
+	float4 tanX   : TEXCOORD3;
+	float4 tanY   : TEXCOORD4;
+	float4 normal : TEXCOORD5;
+	float3 toEye  : TEXCOORD6;
+	float3 shadow : TEXCOORD7;
+	float4 pos    : SV_Position;
+};
+TestOut VS_TestWater(float3 p : POSITION)
+{
+	TestOut o;
+	float4 w = float4(p, 1);
+	float3 v = float3(dot(t_View[0], w), dot(t_View[1], w), dot(t_View[2], w));
+	float depth = -v.z;
+	o.pos = float4(t_Proj.x * v.x, t_Proj.y * v.y, t_Proj.z * depth + t_Proj.w, depth);
+	o.world = float4(p, 1);
+	o.tanX = float4(1, 0, 0, 0);
+	o.tanY = float4(0, 1, 0, 0);
+	o.normal = float4(0, 0, 1, 1);
+	o.toEye = t_Eye.xyz - p;
+	o.shadow = float3(p.xy * 0.01, 0); // inside the first cascade; the shadow map is all lit
+	return o;
+}
+float4 VS_Full(float4 p : POSITION) : SV_Position { return p; }
+)";
+
+static ID3DBlob* Compile(const char* entry, const char* profile)
+{
+	const D3D_SHADER_MACRO defs[] = { { "WATER_D3D11", "1" }, { nullptr, nullptr } };
+	ID3DBlob *code = nullptr, *err = nullptr;
+	HRESULT hr = g_compile(g_src.data(), g_src.size(), "water.hlsl", defs, nullptr, entry, profile,
+		D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+	if (FAILED(hr))
+		printf("%s: compile failed: %s\n", entry, err ? (const char*)err->GetBufferPointer() : "?");
+	return code;
+}
+
+struct Pass
+{
+	ID3D11PixelShader* ps = nullptr;
+	std::vector<uint8_t> cb;
+	std::vector<std::pair<std::string, UINT>> vars, textures, samplers;
+};
+
+static bool MakePass(Pass& p, const char* entry)
+{
+	ID3DBlob* code = Compile(entry, "ps_4_0");
+	if (!code)
+		return false;
+	g_dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &p.ps);
+	ID3D11ShaderReflection* r = nullptr;
+	g_reflect(code->GetBufferPointer(), code->GetBufferSize(), kIID_Reflection, (void**)&r);
+	D3D11_SHADER_DESC sd = {};
+	r->GetDesc(&sd);
+	for (UINT i = 0; i < sd.BoundResources; i++)
+	{
+		D3D11_SHADER_INPUT_BIND_DESC b = {};
+		r->GetResourceBindingDesc(i, &b);
+		if (b.Type == D3D_SIT_TEXTURE)
+			p.textures.push_back({ b.Name, b.BindPoint });
+		if (b.Type == D3D_SIT_SAMPLER)
+			p.samplers.push_back({ b.Name, b.BindPoint });
+	}
+	ID3D11ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByName("$Globals");
+	D3D11_SHADER_BUFFER_DESC bd = {};
+	if (cb && SUCCEEDED(cb->GetDesc(&bd)))
+	{
+		p.cb.assign((bd.Size + 15) & ~15u, 0);
+		for (UINT i = 0; i < bd.Variables; i++)
+		{
+			D3D11_SHADER_VARIABLE_DESC vd = {};
+			cb->GetVariableByIndex(i)->GetDesc(&vd);
+			p.vars.push_back({ vd.Name, vd.StartOffset });
+		}
+	}
+	r->Release();
+	code->Release();
+	return true;
+}
+
+// Sets `n` float4 registers of a constant (an array or a matrix's rows) by name; unused ones are
+// compiled out and ignored.
+static void Set(Pass& p, const char* name, const float* v, int n = 1)
+{
+	for (auto& x : p.vars)
+		if (x.first == name)
+			for (int i = 0; i < n && x.second + 16 * (i + 1) <= p.cb.size(); i++)
+				memcpy(&p.cb[x.second + 16 * i], v + 4 * i, 16);
+}
+static void Set4(Pass& p, const char* name, float a, float b, float c, float d)
+{
+	const float v[4] = { a, b, c, d };
+	Set(p, name, v);
+}
+
+static ID3D11Buffer* Upload(const void* data, size_t size)
+{
+	ID3D11Buffer* cb = nullptr;
+	D3D11_BUFFER_DESC cbd = { (UINT)((size + 15) & ~15u), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	std::vector<uint8_t> padded(cbd.ByteWidth, 0);
+	memcpy(padded.data(), data, size);
+	D3D11_SUBRESOURCE_DATA cd = { padded.data(), 0, 0 };
+	g_dev->CreateBuffer(&cbd, &cd, &cb);
+	return cb;
+}
+
+static ID3D11SamplerState *g_point, *g_linearClamp, *g_wrapAniso;
+
+static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D11ShaderResourceView*>>& srvs)
+{
+	ID3D11ShaderResourceView* none[16] = {};
+	g_ctx->PSSetShaderResources(0, 16, none);
+	for (auto& t : p.textures)
+		for (auto& s : srvs)
+			if (t.first == s.first)
+				g_ctx->PSSetShaderResources(t.second, 1, &s.second);
+	for (auto& s : p.samplers)
+	{
+		// As the plugin sets them: wave tiles wrapped and filtered with mipmaps, the scene copy linear,
+		// the game's reflection linear, depths and the shadow map point.
+		ID3D11SamplerState* st = g_point;
+		if (s.first == "s_WaveA" || s.first == "s_WaveB")
+			st = g_wrapAniso;
+		else if (s.first == "s_Scene" || s.first == "s_Reflection" || s.first == "s_Cloud" || s.first == "s_Lightmap")
+			st = g_linearClamp;
+		g_ctx->PSSetSamplers(s.second, 1, &st);
+	}
+}
+
+// ---- PS_Waves ----------------------------------------------------------------------------------
+
+static ID3D11VertexShader* g_vsFull;
+static ID3D11InputLayout* g_layoutFull;
+static ID3D11Buffer* g_vbFull;
+static Pass g_waves, g_water, g_waterSsr;
+
+// As water.cpp's DrawTile: every mip level drawn by PS_Waves from the waves filtered for it.
+static void DrawWaves(const Target& out, const Tile& t, double time)
+{
+	D3D11_TEXTURE2D_DESC td;
+	out.tex->GetDesc(&td);
+	for (UINT l = 0; l < td.MipLevels; l++)
+	{
+		float c0[4], c[kWaves][4];
+		LevelConstants(t, (int)l, time, c0, c);
+		Set(g_waves, "c_WaveParams", c0);
+		Set(g_waves, "c_Waves", c[0], kWaves);
+		ID3D11Buffer* cb = Upload(g_waves.cb.data(), g_waves.cb.size());
+		ID3D11RenderTargetView* rtv = nullptr;
+		D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+		rd.Format = td.Format;
+		rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rd.Texture2D.MipSlice = l;
+		g_dev->CreateRenderTargetView(out.tex, &rd, &rtv);
+		g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+		D3D11_VIEWPORT vp = { 0, 0, (float)(kTileSize >> l), (float)(kTileSize >> l), 0, 1 };
+		g_ctx->RSSetViewports(1, &vp);
+		g_ctx->PSSetShader(g_waves.ps, nullptr, 0);
+		g_ctx->PSSetConstantBuffers(0, 1, &cb);
+		UINT stride = 16, offset = 0;
+		g_ctx->IASetVertexBuffers(0, 1, &g_vbFull, &stride, &offset);
+		g_ctx->IASetInputLayout(g_layoutFull);
+		g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		g_ctx->VSSetShader(g_vsFull, nullptr, 0);
+		g_ctx->Draw(3, 0);
+		g_ctx->OMSetRenderTargets(0, nullptr, nullptr); // else D3D11 unbinds the tile where PS_Water reads it
+		rtv->Release();
+		cb->Release();
+		// Investigation (WATER_POINTMIPS): the levels as point samples of the one above instead, what a
+		// StretchRect that doesn't filter makes.
+		if (l == 0 && getenv("WATER_BOXMIPS")) // ... or a 2x2 box down the levels (a StretchRect that filters)
+		{
+			g_ctx->GenerateMips(out.srv);
+			break;
+		}
+		if (l > 0 && getenv("WATER_POINTMIPS"))
+		{
+			Target t2 = out;
+			t2.w = t2.h = kTileSize;
+			std::vector<float> above = Read(t2, l - 1);
+			const UINT n = kTileSize >> l;
+			std::vector<uint16_t> lv((size_t)n * n * 4);
+			for (UINT y = 0; y < n; y++)
+				for (UINT x = 0; x < n; x++)
+					for (int k = 0; k < 4; k++)
+						lv[((size_t)y * n + x) * 4 + k] = FloatToHalf(above[((size_t)(2 * y) * (2 * n) + 2 * x) * 4 + k]);
+			g_ctx->UpdateSubresource(out.tex, D3D11CalcSubresource(l, 0, td.MipLevels), nullptr, lv.data(), n * 8, 0);
+		}
+	}
+}
+
+static void TestWaves()
+{
+	printf("== PS_Waves: a tile against the CPU sum\n");
+	Tile t;
+	t.size = 8.0f;
+	const int cycles[4][2] = { { 1, 0 }, { 3, -2 }, { -5, 7 }, { 12, 9 } };
+	for (int i = 0; i < 4; i++)
+	{
+		t.waves[i].kx = 6.2831853f * cycles[i][0];
+		t.waves[i].ky = 6.2831853f * cycles[i][1];
+		t.waves[i].amp = 0.05f / (i + 1);
+		t.waves[i].omega = 1.0 + i;
+		t.waves[i].phase0 = 0.7 * i;
+	}
+	Target tile = MakeTarget(kTileSize, kTileSize, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, 0, kTileLevels);
+	const double time = 3.3;
+	DrawWaves(tile, t, time);
+	std::vector<float> img = Read(tile);
+	double worstH = 0, worstS = 0, worstS2 = 0;
+	for (int y = 0; y < (int)kTileSize; y += 7)
+		for (int x = 0; x < (int)kTileSize; x += 5)
+		{
+			double u = (x + 0.5) / kTileSize, v = (y + 0.5) / kTileSize;
+			double h = 0, sx = 0, sy = 0;
+			for (int i = 0; i < 4; i++)
+			{
+				const Wave& w = t.waves[i];
+				double arg = w.kx * u + w.ky * v + WavePhase(w, time);
+				h += w.amp * sin(arg);
+				sx += w.amp * cos(arg) * w.kx / t.size;
+				sy += w.amp * cos(arg) * w.ky / t.size;
+			}
+			const float* p = &img[((size_t)y * kTileSize + x) * 4];
+			worstH = fmax(worstH, fabs(p[2] - h));
+			worstS = fmax(worstS, fmax(fabs(p[0] - sx), fabs(p[1] - sy)));
+			worstS2 = fmax(worstS2, fabs(p[3] - (sx * sx + sy * sy)));
+		}
+	printf("  worst error: height %.5f m, slope %.5f, squared slope %.5f\n", worstH, worstS, worstS2);
+	CHECK(worstH < 2e-3 && worstS < 4e-3 && worstS2 < 4e-3, "the tile doesn't match the sum of its waves");
+
+	// The mip levels: each drawn from the waves filtered for it. Every level's mean squared slope is
+	// the tile's (the filter moves slope into variance, never loses it); the coarsest levels hold no
+	// pattern, and don't change as the waves run (they're used along the far edges of the water).
+	double total = 0;
+	for (int i = 0; i < kWaves; i++)
+	{
+		const Wave& w = t.waves[i];
+		const double s = w.amp * sqrt((double)w.kx * w.kx + (double)w.ky * w.ky) / t.size;
+		total += 0.5 * s * s;
+	}
+	std::vector<float> topA = Read(tile, kTileLevels - 1);
+	DrawWaves(tile, t, time + 0.37);
+	std::vector<float> topB = Read(tile, kTileLevels - 1);
+	double worstMean = 0, worstLevelVar = 0;
+	for (UINT l = 0; l < (UINT)kTileLevels; l++)
+	{
+		std::vector<float> lv = Read(tile, l);
+		const size_t n = lv.size() / 4;
+		double mx = 0, my = 0, s2 = 0;
+		for (size_t k = 0; k < n; k++)
+		{
+			mx += lv[k * 4];
+			my += lv[k * 4 + 1];
+			s2 += lv[k * 4 + 3];
+		}
+		mx /= n;
+		my /= n;
+		s2 /= n;
+		worstMean = fmax(worstMean, fmax(fabs(mx), fabs(my)));
+		worstLevelVar = fmax(worstLevelVar, fabs(s2 / total - 1.0));
+	}
+	const double topSlope = fmax(fmax(fabs(topA[0]), fabs(topA[1])), fmax(fabs(topB[0]), fabs(topB[1])));
+	printf("  mip levels: mean slope at most %.5f; mean squared slope within %.1f%% of the tile's (%.5f); 1x1 level slope %.5f, "
+		   "variance %.5f then %.5f\n",
+		worstMean, worstLevelVar * 100.0, total, topSlope, topA[3], topB[3]);
+	CHECK(worstMean < 2e-3, "a mip level's mean slope is %.5f (should be flat on average)", worstMean);
+	CHECK(worstLevelVar < 0.05, "a mip level's mean squared slope is %.1f%% off the tile's", worstLevelVar * 100.0);
+	CHECK(topSlope < 1e-3 && fabs(topA[3] - topB[3]) < 1e-3 * total, "the coarsest level isn't flat and steady (slope %.5f)", topSlope);
+	Free(tile);
+}
+
+// ---- The canal ---------------------------------------------------------------------------------
+
+static V3 g_eye = { 0, -6, 2.5f };
+static V3 g_right, g_up, g_fwd;
+
+// The camera looking along +y, pitched down; zoom scales the projection (1 = 90 degrees across).
+static void SetCamera(V3 eye = { 0, -6, 2.5f }, float pitchDeg = -18.0f, float zoom = 1.0f)
+{
+	g_eye = eye;
+	const float pitch = pitchDeg * 3.14159265f / 180.0f;
+	g_fwd = { 0, cosf(pitch), sinf(pitch) };
+	g_right = { 1, 0, 0 };
+	g_up = { 0, -sinf(pitch), cosf(pitch) }; // right x forward... up = cross(right, fwd)
+	g_p00 = zoom;
+	g_p11 = zoom * (float)W / H;
+}
+
+static float FloorZ(float x) { return -(1.6f + 0.375f * x); } // 0.1 m deep at x = -4, 3.1 m at x = 4
+
+// The ray through a pixel centre: dir has view depth 1 per unit t.
+static V3 PixelDir(float px, float py)
+{
+	float nx = (px + 0.5f) / W * 2 - 1, ny = 1 - (py + 0.5f) / H * 2;
+	return g_right * (nx / g_p00) + g_up * (ny / g_p11) + g_fwd;
+}
+
+struct Hit
+{
+	float t = 1e30f;
+	V3 colour = { 0.5f, 0.65f, 0.9f }; // sky
+};
+
+static void Try(Hit& h, float t, V3 c)
+{
+	if (t > 1e-4f && t < h.t)
+	{
+		h.t = t;
+		h.colour = c;
+	}
+}
+
+static bool g_farWall = true;
+static float g_farY = 30; // where the far wall stands
+static bool g_farNoDepth = false; // the far wall drawn without depth (z/w 1, as the sky): distant scenery in game
+
+static float g_waveSize = 1.0f, g_windDir = 45.0f; // the tiles (water.cpp: the menu's wave size and wind direction)
+static bool g_lagoon = false; // an open lagoon instead of the canal: water out to kLagoon m over a flat bed 20 m down
+static const float kLagoon = 1900.0f;
+
+static Hit CastScene(V3 o, V3 d)
+{
+	Hit h;
+	if (g_lagoon)
+	{
+		if (d.z < -1e-6f)
+		{
+			float t = -(o.z + 20.0f) / d.z;
+			V3 p = o + d * t;
+			bool check = ((int)floorf(p.x * 0.5f) + (int)floorf(p.y * 0.5f)) & 1;
+			Try(h, t, check ? V3{ 0.45f, 0.40f, 0.30f } : V3{ 0.25f, 0.22f, 0.16f });
+		}
+		return h;
+	}
+	// Sloping floor: z + 0.375 x + 1.6 = 0.
+	{
+		float den = d.z + 0.375f * d.x;
+		if (fabsf(den) > 1e-6f)
+		{
+			float t = -(o.z + 0.375f * o.x + 1.6f) / den;
+			V3 p = o + d * t;
+			if (p.x >= -4 && p.x <= 4 && p.y < 30)
+			{
+				bool check = ((int)floorf(p.x * 2) + (int)floorf(p.y * 2)) & 1;
+				Try(h, t, check ? V3{ 0.45f, 0.40f, 0.30f } : V3{ 0.25f, 0.22f, 0.16f });
+			}
+		}
+	}
+	// Walls x = -4 and x = 4, from the floor up to 1.5 m.
+	for (float wx : { -4.0f, 4.0f })
+		if (fabsf(d.x) > 1e-6f)
+		{
+			float t = (wx - o.x) / d.x;
+			V3 p = o + d * t;
+			if (p.z >= FloorZ(wx) && p.z <= 1.5f && p.y < 30)
+			{
+				bool course = ((int)floorf(p.z * 4)) & 1;
+				Try(h, t, course ? V3{ 0.55f, 0.48f, 0.40f } : V3{ 0.45f, 0.40f, 0.34f });
+			}
+		}
+	// The far wall.
+	if (g_farWall && d.y > 1e-6f)
+		Try(h, (g_farY - o.y) / d.y, g_farY > 30 ? V3{ 0.9f, 0.5f, 0.1f } : V3{ 0.6f, 0.6f, 0.65f } /* orange when far: told apart from the sky */);
+	// The post: a box (slab test); red above the water, dark blue below.
+	{
+		const V3 lo = { 0.5f, 3.0f, -5.0f }, hi = { 0.9f, 3.4f, 1.5f };
+		float t0 = -1e30f, t1 = 1e30f;
+		const float os[3] = { o.x, o.y, o.z }, ds[3] = { d.x, d.y, d.z }, ls[3] = { lo.x, lo.y, lo.z }, hs[3] = { hi.x, hi.y, hi.z };
+		bool miss = false;
+		for (int a = 0; a < 3; a++)
+		{
+			if (fabsf(ds[a]) < 1e-9f)
+			{
+				if (os[a] < ls[a] || os[a] > hs[a])
+					miss = true;
+				continue;
+			}
+			float ta = (ls[a] - os[a]) / ds[a], tb = (hs[a] - os[a]) / ds[a];
+			if (ta > tb)
+				std::swap(ta, tb);
+			t0 = fmaxf(t0, ta);
+			t1 = fminf(t1, tb);
+		}
+		if (!miss && t0 <= t1)
+		{
+			V3 p = o + d * t0;
+			Try(h, t0, p.z >= 0 ? V3{ 0.9f, 0.1f, 0.1f } : V3{ 0.1f, 0.15f, 0.5f });
+		}
+	}
+	return h;
+}
+
+// Where the ray meets the water (z = 0 between the walls), or a huge t.
+static float CastWater(V3 o, V3 d)
+{
+	if (d.z >= -1e-6f)
+		return 1e30f;
+	float t = -o.z / d.z;
+	V3 p = o + d * t;
+	if (g_lagoon)
+		return fabsf(p.x) <= kLagoon && p.y >= -3 && p.y <= kLagoon ? t : 1e30f;
+	return p.x >= -4 && p.x <= 4 && p.y >= -3 && p.y <= 30 ? t : 1e30f;
+}
+
+static float ZwOf(float depth) { return depth >= 1e29f ? 1.0f : kA + kB / depth; }
+
+struct Settings
+{
+	float strength = 1, clarity = 2.5f, refraction = 1, reflDistort = 1, glints = 1, foam = 0.3f;
+	int debug = 0;
+	bool stripes = false; // the planar reflection in stripes instead of one sky colour (shows how the waves bend it)
+	bool farWall = true;  // the wall at y = 30 (without it the sky shows at the top)
+	float light = 1;      // scales the sun, the ambient, the scene and the planar reflection (night)
+	float night = 0;      // night brightness
+	float nightRefl = 0;  // night reflections
+	float tint[3] = { 1, 1, 1 };
+	float ssr = 0;        // > 0: PS_WaterSSR at that strength
+	float fade = 300;     // the distortion fade distance (m)
+	float waveFresnel = 1; // the reference below is physical
+	float reflStrength = 1;
+	V3 sun = Norm({ 0.3f, -0.5f, 0.8f }); // behind the camera, high: no glint in view
+};
+
+struct Frame
+{
+	std::vector<float> scene, out; // RGBA
+	std::vector<float> waterT;     // water hit depth per pixel (1e30: none visible)
+};
+
+static const float kWaterColor[4] = { 0.06666667f, 0.08627451f, 0.07058824f, 0 };
+static const float kDiffuseLighting[4] = { 0.5843138f, 0.8f, 0.8392157f, 0 };
+static const float kAmbient[6][4] = { { 0.3741289f, 0.436631f, 0.4454252f, 1 }, { 0.5254998f, 0.5492257f, 0.5259917f, 1 },
+	{ 0.4063421f, 0.4350551f, 0.4311225f, 1 }, { 0.5349203f, 0.5882492f, 0.6041878f, 1 }, { 0.5583579f, 0.7115781f, 0.7459552f, 1 },
+	{ 0.5092804f, 0.5567335f, 0.5702409f, 1 } };
+static const float kSunColour[3] = { 1.04f, 1.007059f, 0.9882352f };
+static const V3 kSky = { 0.5f, 0.6f, 0.8f }; // the planar reflection
+static const float kAbsorb[3] = { 2.4f, 1.0f, 1.15f }; // water.cpp's c205
+
+static Frame Render(const Settings& s, double time = 1.0)
+{
+	Frame f;
+	g_farWall = s.farWall;
+	f.scene.resize((size_t)W * H * 4);
+	f.waterT.assign((size_t)W * H, 1e30f);
+	std::vector<uint16_t> colour((size_t)W * H * 4), refl((size_t)W / 2 * H / 2 * 4);
+	std::vector<float> zw((size_t)W * H), depth((size_t)W * H);
+	for (UINT y = 0; y < H; y++)
+		for (UINT x = 0; x < W; x++)
+		{
+			V3 d = PixelDir((float)x, (float)y);
+			Hit h = CastScene(g_eye, d);
+			size_t i = (size_t)y * W + x;
+			const float c[4] = { h.colour.x * s.light, h.colour.y * s.light, h.colour.z * s.light, 1 };
+			for (int k = 0; k < 4; k++)
+			{
+				f.scene[i * 4 + k] = c[k];
+				colour[i * 4 + k] = FloatToHalf(c[k]);
+			}
+			zw[i] = g_farNoDepth && h.t < 1e29f && (g_eye + d * h.t).y > g_farY - 0.01f ? 1.0f : ZwOf(h.t);
+			depth[i] = h.t >= 1e29f ? 1.0f : zw[i];
+			float tw = CastWater(g_eye, d);
+			if (tw < h.t)
+				f.waterT[i] = tw;
+		}
+	for (size_t i = 0; i < refl.size(); i += 4)
+	{
+		const float k = (s.stripes && ((i / 4 % (W / 2)) / 3) % 2 ? 0.25f : 1.0f) * s.light; // 3 px wide stripes across x
+		refl[i] = FloatToHalf(kSky.x * k);
+		refl[i + 1] = FloatToHalf(kSky.y * k);
+		refl[i + 2] = FloatToHalf(kSky.z * k);
+		refl[i + 3] = FloatToHalf(1);
+	}
+
+	Target out = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, colour.data(), W * 8);
+	Target copy = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, colour.data(), W * 8);
+	Target zwT = MakeTarget(W, H, DXGI_FORMAT_R32_FLOAT, zw.data(), W * 4);
+	Target reflT = MakeTarget(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, refl.data(), W / 2 * 8);
+	const float one = 1.0f;
+	Target shadowT = MakeTarget(1, 1, DXGI_FORMAT_R32_FLOAT, &one, 4);
+	const uint16_t white[4] = { FloatToHalf(1), FloatToHalf(1), FloatToHalf(1), FloatToHalf(1) };
+	Target cloudT = MakeTarget(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, white, 8);
+	const uint16_t black[4] = {};
+	Target lightmapT = MakeTarget(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, black, 8);
+	Tile ta, tb;
+	BuildTiles(g_waveSize, g_windDir, ta, tb);
+	Target waveA = MakeTarget(kTileSize, kTileSize, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, 0, kTileLevels);
+	Target waveB = MakeTarget(kTileSize, kTileSize, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, 0, kTileLevels);
+	DrawWaves(waveA, ta, time);
+	DrawWaves(waveB, tb, time);
+
+	// The scene's depth buffer, for the water's depth test.
+	ID3D11Texture2D* ds = nullptr;
+	ID3D11DepthStencilView* dsv = nullptr;
+	{
+		D3D11_TEXTURE2D_DESC d = {};
+		d.Width = W;
+		d.Height = H;
+		d.MipLevels = d.ArraySize = 1;
+		d.Format = DXGI_FORMAT_D32_FLOAT;
+		d.SampleDesc.Count = 1;
+		d.Usage = D3D11_USAGE_DEFAULT;
+		d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+		D3D11_SUBRESOURCE_DATA sd = { depth.data(), W * 4, 0 };
+		if (FAILED(g_dev->CreateTexture2D(&d, &sd, &ds)))
+			printf("depth buffer failed\n");
+		g_dev->CreateDepthStencilView(ds, nullptr, &dsv);
+	}
+
+	// The game's constants (the dump's values where they matter), then ours (water.cpp's Swap).
+	Pass& p = s.ssr > 0 ? g_waterSsr : g_water;
+	std::fill(p.cb.begin(), p.cb.end(), 0);
+	Set4(p, "g_ReverseProjectionParams", -1.0f / g_p00, -1.0f / g_p11, -kA, -kB);
+	const float view[3][4] = { { g_right.x, g_right.y, g_right.z, -Dot(g_right, g_eye) }, { g_up.x, g_up.y, g_up.z, -Dot(g_up, g_eye) },
+		{ -g_fwd.x, -g_fwd.y, -g_fwd.z, Dot(g_fwd, g_eye) } };
+	Set(p, "g_WorldToView", view[0], 3);
+	Set4(p, "g_FogColor", 0.4f, 0.39f, 0.36f, 1);
+	Set4(p, "g_FogParams", 1000, 0, 0, 0);
+	float ambient[6][4];
+	for (int f6 = 0; f6 < 6; f6++)
+		for (int k = 0; k < 4; k++)
+			ambient[f6][k] = kAmbient[f6][k] * (k < 3 ? s.light : 1.0f);
+	Set(p, "g_AmbientCube", ambient[0], 6);
+	Set4(p, "g_SunDir", s.sun.x, s.sun.y, s.sun.z, 0);
+	Set4(p, "g_SunColour", kSunColour[0] * s.light, kSunColour[1] * s.light, kSunColour[2] * s.light, 0);
+	Set4(p, "g_ShadowCascadesRangesMin", 0, 0, 0, 0);
+	Set4(p, "g_ShadowCascadesRangesMax", 1e6f, -1, -1, -1);
+	Set4(p, "g_ShadowFadeParams", 0, 0, 0, 0);
+	Set4(p, "g_ShadowNearFar", 0, 0.5f, 0, 0);
+	Set4(p, "g_ShadowOffsetsX", 0.5f, 0, 0, 0);
+	Set4(p, "g_ShadowOffsetsY", 0.5f, 0, 0, 0);
+	Set4(p, "g_ShadowMapSize", 1, 1, 0, 0);
+	Set4(p, "g_WorldLightmapParameters", 3.46f, 0, 1000, 100);
+	Set4(p, "g_WorldLightmapUVParameters", 2.5f, 1, 0.001f, 0.001f);
+	Set4(p, "g_WorldLightmapZOffsetParameters", 0, 320, 0, 0);
+	Set4(p, "g_VPosToUV", 1.0f / W, 1.0f / H, 1, 1);
+	Set4(p, "g_CloudUVScaleOffset", 0, 0, 0, 0);
+	Set(p, "WaterColor", kWaterColor);
+	Set(p, "DiffuseLightingColor", kDiffuseLighting);
+	Set4(p, "SpecularColor", 1, 1, 1, 1);
+	Set4(p, "ReflectionColor", 1, 1, 1, 0);
+	const float a = kSwellAngle * 3.14159265f / 180.0f;
+	const char* wb = getenv("WATER_B"); // investigation: tile B's and the swell's weights
+	const char* ws = getenv("WATER_SWELL");
+	Set4(p, "c_Tiles", 1.0f / ta.size, 1.0f / (ta.size * kSwellScale), 1.0f / tb.size, wb ? (float)atof(wb) : 1.0f);
+	Set4(p, "c_Rot", cosf(a), sinf(a), ws ? (float)atof(ws) : kSwellWeight, s.strength);
+	Set4(p, "c_Optics", 1.0f / s.clarity, s.refraction, s.reflDistort, s.glints);
+	Set4(p, "c_Shore", 0.12f, 0.35f, s.foam, (float)s.debug);
+	Set4(p, "c_Rough", 0.0004f, 0.0003f, 40.0f, 1.0f / s.fade);
+	// As water.cpp's Swap: the absorption divided by the tint's hue (the tint over its mean).
+	const float tintMean = (s.tint[0] + s.tint[1] + s.tint[2]) / 3.0f;
+	float hue[3];
+	for (int k = 0; k < 3; k++)
+		hue[k] = tintMean > 1e-3f ? std::min(std::max(s.tint[k] / tintMean, 0.05f), 3.0f) : 1.0f;
+	Set4(p, "c_Absorb", kAbsorb[0] / hue[0], kAbsorb[1] / hue[1], kAbsorb[2] / hue[2], s.waveFresnel);
+	Set4(p, "c_Tint", s.tint[0], s.tint[1], s.tint[2], 0);
+	{
+		const float amount = s.light < 0.5f ? 1.0f : 0.0f; // how much it's night (water.cpp reads the game's clock)
+		Set4(p, "c_Night", 1.0f + s.night * amount, 1.0f + s.nightRefl * amount, amount, s.reflStrength);
+	}
+	Set4(p, "c_Ssr", s.ssr, 2000.0f, 0.3f, 0.02f);
+	Set4(p, "c_Refl2", 1, 1, 1, 0); // one reflection colour
+	ID3D11Buffer* cbPs = Upload(p.cb.data(), p.cb.size());
+	struct
+	{
+		float view[3][4];
+		float proj[4];
+		float eye[4];
+	} vsc;
+	memcpy(vsc.view, view, sizeof(view));
+	const float proj[4] = { g_p00, g_p11, kA, kB }, eye[4] = { g_eye.x, g_eye.y, g_eye.z, 1 };
+	memcpy(vsc.proj, proj, 16);
+	memcpy(vsc.eye, eye, 16);
+	ID3D11Buffer* cbVs = Upload(&vsc, sizeof(vsc));
+
+	// The water plane.
+	const float qx = g_lagoon ? kLagoon : 4.0f, qy = g_lagoon ? kLagoon : 30.0f;
+	const float quad[6][3] = { { -qx, -3, 0 }, { qx, -3, 0 }, { qx, qy, 0 }, { -qx, -3, 0 }, { qx, qy, 0 }, { -qx, qy, 0 } };
+	ID3D11Buffer* vb = nullptr;
+	{
+		D3D11_BUFFER_DESC bd = { sizeof(quad), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+		D3D11_SUBRESOURCE_DATA sd = { quad, 0, 0 };
+		g_dev->CreateBuffer(&bd, &sd, &vb);
+	}
+	static ID3D11VertexShader* vs = nullptr;
+	static ID3D11InputLayout* layout = nullptr;
+	if (!vs)
+	{
+		ID3DBlob* code = Compile("VS_TestWater", "vs_4_0");
+		g_dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs);
+		D3D11_INPUT_ELEMENT_DESC el = { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+		g_dev->CreateInputLayout(&el, 1, code->GetBufferPointer(), code->GetBufferSize(), &layout);
+		code->Release();
+	}
+	// The game's water state (and water.cpp's): depth test, alpha blending.
+	ID3D11BlendState* blend = nullptr;
+	{
+		D3D11_BLEND_DESC bd = {};
+		bd.RenderTarget[0].BlendEnable = TRUE;
+		bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+		bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+		bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+		bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+		bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+		bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		if (s.debug)
+			bd.RenderTarget[0].BlendEnable = FALSE;
+		g_dev->CreateBlendState(&bd, &blend);
+	}
+	ID3D11DepthStencilState* dss = nullptr;
+	{
+		D3D11_DEPTH_STENCIL_DESC dd = {};
+		dd.DepthEnable = TRUE;
+		dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+		dd.DepthFunc = D3D11_COMPARISON_LESS;
+		g_dev->CreateDepthStencilState(&dd, &dss);
+	}
+	ID3D11RasterizerState* rs = nullptr;
+	{
+		D3D11_RASTERIZER_DESC rd = {};
+		rd.FillMode = D3D11_FILL_SOLID;
+		rd.CullMode = D3D11_CULL_NONE;
+		rd.DepthClipEnable = TRUE;
+		g_dev->CreateRasterizerState(&rd, &rs);
+	}
+	BindResources(p, { { "s_Reflection", reflT.srv }, { "s_Depth", zwT.srv }, { "s_Lightmap", lightmapT.srv }, { "s_Cloud", cloudT.srv },
+						 { "s_Shadow", shadowT.srv }, { "s_Scene", copy.srv }, { "s_WaveA", waveA.srv }, { "s_WaveB", waveB.srv } });
+	g_ctx->OMSetRenderTargets(1, &out.rtv, dsv);
+	g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+	g_ctx->OMSetDepthStencilState(dss, 0);
+	g_ctx->RSSetState(rs);
+	D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
+	g_ctx->RSSetViewports(1, &vp);
+	g_ctx->VSSetShader(vs, nullptr, 0);
+	g_ctx->VSSetConstantBuffers(1, 1, &cbVs);
+	g_ctx->PSSetShader(p.ps, nullptr, 0);
+	g_ctx->PSSetConstantBuffers(0, 1, &cbPs);
+	UINT stride = 12, offset = 0;
+	g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+	g_ctx->IASetInputLayout(layout);
+	g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	g_ctx->Draw(6, 0);
+	g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+	g_ctx->OMSetDepthStencilState(nullptr, 0);
+	g_ctx->RSSetState(nullptr);
+	g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	ID3D11ShaderResourceView* none[16] = {};
+	g_ctx->PSSetShaderResources(0, 16, none);
+	f.out = Read(out);
+
+	blend->Release();
+	dss->Release();
+	rs->Release();
+	vb->Release();
+	cbPs->Release();
+	cbVs->Release();
+	dsv->Release();
+	ds->Release();
+	for (Target* t : { &out, &copy, &zwT, &reflT, &shadowT, &cloudT, &lightmapT, &waveA, &waveB })
+		Free(*t);
+	return f;
+}
+
+// ---- Output ------------------------------------------------------------------------------------
+
+static uint32_t Crc(const uint8_t* p, size_t n)
+{
+	static uint32_t table[256];
+	if (!table[1])
+		for (uint32_t i = 0; i < 256; i++)
+		{
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++)
+				c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+			table[i] = c;
+		}
+	uint32_t c = 0xFFFFFFFFu;
+	for (size_t i = 0; i < n; i++)
+		c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+	return c;
+}
+
+static void WritePng(const char* path, const std::vector<uint8_t>& rgb, UINT w, UINT h)
+{
+	std::vector<uint8_t> raw;
+	for (UINT y = 0; y < h; y++)
+	{
+		raw.push_back(0);
+		raw.insert(raw.end(), &rgb[(size_t)y * w * 3], &rgb[(size_t)y * w * 3] + w * 3);
+	}
+	std::vector<uint8_t> z = { 0x78, 0x01 };
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < raw.size(); i += 65535)
+	{
+		size_t n = raw.size() - i < 65535 ? raw.size() - i : 65535;
+		z.push_back(i + n == raw.size());
+		z.push_back(n & 0xFF);
+		z.push_back(n >> 8);
+		z.push_back(~n & 0xFF);
+		z.push_back((~n >> 8) & 0xFF);
+		z.insert(z.end(), raw.begin() + i, raw.begin() + i + n);
+	}
+	for (uint8_t v : raw)
+	{
+		a = (a + v) % 65521;
+		b = (b + a) % 65521;
+	}
+	uint32_t ad = (b << 16) | a;
+	for (int k = 3; k >= 0; k--)
+		z.push_back((ad >> (8 * k)) & 0xFF);
+	FILE* f = fopen(path, "wb");
+	if (!f)
+		return;
+	auto be = [&](uint32_t v) { uint8_t q[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v }; fwrite(q, 1, 4, f); };
+	auto chunk = [&](const char* type, const std::vector<uint8_t>& d) {
+		be((uint32_t)d.size());
+		std::vector<uint8_t> td(type, type + 4);
+		td.insert(td.end(), d.begin(), d.end());
+		fwrite(td.data(), 1, td.size(), f);
+		be(Crc(td.data(), td.size()) ^ 0xFFFFFFFFu);
+	};
+	const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+	fwrite(sig, 1, 8, f);
+	std::vector<uint8_t> ihdr = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w, (uint8_t)(h >> 24), (uint8_t)(h >> 16),
+		(uint8_t)(h >> 8), (uint8_t)h, 8, 2, 0, 0, 0 };
+	chunk("IHDR", ihdr);
+	chunk("IDAT", z);
+	chunk("IEND", {});
+	fclose(f);
+}
+
+static void SavePng(const char* name, const Frame& f, float exposure = 1.0f)
+{
+	std::vector<uint8_t> rgb((size_t)W * H * 2 * 3);
+	for (UINT y = 0; y < 2 * H; y++)
+		for (UINT x = 0; x < W; x++)
+			for (int k = 0; k < 3; k++)
+			{
+				const std::vector<float>& src = y < H ? f.scene : f.out;
+				float v = src[((size_t)(y % H) * W + x) * 4 + k] * exposure;
+				v = v < 0 ? 0 : v > 1 ? 1 : v;
+				rgb[((size_t)y * W + x) * 3 + k] = (uint8_t)(powf(v, 1.0f / 2.2f) * 255.0f + 0.5f);
+			}
+	char path[64];
+	snprintf(path, sizeof(path), "water_warp_%s.png", name);
+	WritePng(path, rgb, W, 2 * H);
+}
+
+// ---- Checks ------------------------------------------------------------------------------------
+
+static const float* Px(const std::vector<float>& img, int x, int y) { return &img[((size_t)y * W + x) * 4]; }
+static float Lum(const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+
+// The flat case on the CPU: PS_Water's optics with no waves, no glints, no fog.
+static V3 Reference(int x, int y, const Frame& f, const Settings& s, float* alphaOut)
+{
+	V3 d = PixelDir((float)x, (float)y);
+	float tw = f.waterT[(size_t)y * W + x];
+	V3 p = g_eye + d * tw;
+	V3 toEye = g_eye - p;
+	float dist = sqrtf(Dot(toEye, toEye));
+	V3 V = toEye * (1.0f / dist);
+	float NdotV = Sat(V.z);
+	Hit h = CastScene(g_eye, d);
+	float zw = ZwOf(h.t), zBottom = -(-kB) / (zw - kA); // ViewZ
+	float zWater = tw;
+	// The water's depth under the pixel, and light's path from the bottom: depth / cos(refracted angle).
+	float depthV = fmaxf(zBottom - zWater, 0) * dist / zWater * NdotV;
+	float path = depthV / sqrtf(1 - (1 - NdotV * NdotV) / 1.777f);
+	V3 refr = { f.scene[((size_t)y * W + x) * 4], f.scene[((size_t)y * W + x) * 4 + 1], f.scene[((size_t)y * W + x) * 4 + 2] };
+	// Body: the ambient cube for an up normal (+z face) x the water colour, plus the sun's diffuse.
+	float ndl = Sat(s.sun.z);
+	V3 body;
+	const float amb[3] = { kAmbient[4][0], kAmbient[4][1], kAmbient[4][2] };
+	float* bp = &body.x;
+	float T[3];
+	for (int k = 0; k < 3; k++)
+	{
+		bp[k] = amb[k] * kWaterColor[k] + kWaterColor[k] * kDiffuseLighting[k] * kSunColour[k] * ndl;
+		T[k] = expf(-kAbsorb[k] / s.clarity * path);
+	}
+	float F = 0.02f + 0.98f * powf(1 - NdotV, 5);
+	float band = Sat(1 - depthV / 0.35f);
+	float foam = Sat(band * band * 0.6f * s.foam); // flat: wave height 0
+	const float sun[3] = { kSunColour[0], kSunColour[1], kSunColour[2] };
+	V3 out;
+	float* op = &out.x;
+	const float* rp = &refr.x;
+	const float sky[3] = { kSky.x, kSky.y, kSky.z };
+	for (int k = 0; k < 3; k++)
+	{
+		float tw2 = (1 - F) * (1 - foam);
+		float foamC = (amb[k] + sun[k] * ndl) * 0.6f;
+		op[k] = rp[k] * T[k] * tw2 + bp[k] * (1 - T[k]) * tw2 + sky[k] * F * (1 - foam) + foamC * foam;
+	}
+	float alpha = Sat(depthV / 0.12f);
+	*alphaOut = alpha;
+	// Blended over the scene.
+	for (int k = 0; k < 3; k++)
+		op[k] = op[k] * alpha + rp[k] * (1 - alpha);
+	return out;
+}
+
+// The wave slope at a world point on the CPU, summed from the waves themselves (what PS_Water's
+// three tile samples approximate): tile A, tile A as the swell (rotated, bigger) and tile B.
+static void ExactSlope(const Tile& ta, const Tile& tb, float x, float y, double time, float strength, float& sx, float& sy)
+{
+	const float a = kSwellAngle * 3.14159265f / 180.0f, c = cosf(a), s = sinf(a);
+	auto add = [&](const Tile& t, float u, float v, float w, bool rotated) {
+		double dx = 0, dy = 0;
+		for (int i = 0; i < kWaves; i++)
+		{
+			const Wave& wv = t.waves[i];
+			double k = wv.amp * cos(wv.kx * u + wv.ky * v + WavePhase(wv, time));
+			dx += k * wv.kx / t.size;
+			dy += k * wv.ky / t.size;
+		}
+		if (rotated) // slopes in the rotated frame: R^T back (scaling a wave up keeps its slope)
+		{
+			double rx = c * dx + s * dy, ry = -s * dx + c * dy;
+			dx = rx;
+			dy = ry;
+		}
+		sx += (float)(dx * w);
+		sy += (float)(dy * w);
+	};
+	sx = sy = 0;
+	add(ta, x / ta.size, y / ta.size, 1.0f, false);
+	const float rs = ta.size * kSwellScale;
+	add(ta, (c * x - s * y) / rs, (s * x + c * y) / rs, kSwellWeight, true);
+	add(tb, x / tb.size, y / tb.size, 1.0f, false);
+	sx *= strength;
+	sy *= strength;
+}
+
+// Wave normals (x, y; z up) as an image: 0.5 + gain * n.xy in red and green.
+static void SaveNormalsPng(const char* name, const std::vector<float>& nxy, float gain)
+{
+	std::vector<uint8_t> rgb((size_t)W * H * 3);
+	for (size_t i = 0; i < (size_t)W * H; i++)
+		for (int k = 0; k < 3; k++)
+		{
+			float v = k < 2 ? Sat(0.5f + gain * nxy[i * 2 + k]) : 0.5f;
+			rgb[i * 3 + k] = (uint8_t)(v * 255.0f + 0.5f);
+		}
+	char path[64];
+	snprintf(path, sizeof(path), "water_warp_%s.png", name);
+	WritePng(path, rgb, W, H);
+}
+
+static bool AllFinite(const Frame& f)
+{
+	for (float v : f.out)
+		if (!(v == v) || fabsf(v) > 1e6f)
+			return false;
+	return true;
+}
+
+int main(int argc, char** argv)
+{
+	HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
+	g_compile = dc ? (PFN_Compile)GetProcAddress(dc, "D3DCompile") : nullptr;
+	g_reflect = dc ? (PFN_Reflect)GetProcAddress(dc, "D3DReflect") : nullptr;
+	if (!g_compile || !g_reflect)
+		return printf("no d3dcompiler_47.dll\n"), 1;
+	FILE* f = fopen("../../src/water/shaders/water.hlsl", "rb");
+	if (!f)
+		return printf("cannot read water.hlsl\n"), 1;
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		g_src.append(buf, n);
+	fclose(f);
+	g_src += kTestVs;
+	if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &g_dev, nullptr, &g_ctx)))
+		return printf("no WARP device\n"), 1;
+	{
+		ID3DBlob* vs = Compile("VS_Full", "vs_4_0");
+		if (!vs)
+			return 1;
+		g_dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_vsFull);
+		D3D11_INPUT_ELEMENT_DESC el = { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+		g_dev->CreateInputLayout(&el, 1, vs->GetBufferPointer(), vs->GetBufferSize(), &g_layoutFull);
+		vs->Release();
+		const float tri[3][4] = { { -1, -1, 0, 1 }, { -1, 3, 0, 1 }, { 3, -1, 0, 1 } };
+		D3D11_BUFFER_DESC bd = { sizeof(tri), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+		D3D11_SUBRESOURCE_DATA sd = { tri, 0, 0 };
+		g_dev->CreateBuffer(&bd, &sd, &g_vbFull);
+	}
+	{
+		D3D11_SAMPLER_DESC sd = {};
+		sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		sd.MaxLOD = D3D11_FLOAT32_MAX;
+		g_dev->CreateSamplerState(&sd, &g_point);
+		sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+		g_dev->CreateSamplerState(&sd, &g_linearClamp);
+		sd.Filter = D3D11_FILTER_ANISOTROPIC;
+		sd.MaxAnisotropy = 8;
+		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+		g_dev->CreateSamplerState(&sd, &g_wrapAniso);
+	}
+	if (!MakePass(g_waves, "PS_Waves") || !MakePass(g_water, "PS_Water") || !MakePass(g_waterSsr, "PS_WaterSSR"))
+		return 1;
+	SetCamera();
+
+	if (argc > 1 && !strcmp(argv[1], "lagoon"))
+	{
+		// Investigation: the open lagoon from a low camera, wave normals, a few frames apart.
+		g_lagoon = true;
+		W = 1920;
+		H = 1080;
+		SetCamera({ 0, -6, 3.0f }, argc > 2 ? (float)atof(argv[2]) : -4.0f);
+		const int frames = getenv("WATER_FRAMES") ? atoi(getenv("WATER_FRAMES")) : 4;
+		for (int k = 0; k < frames; k++)
+		{
+			Settings s;
+			s.debug = argc > 3 ? atoi(argv[3]) : 1;
+			s.strength = argc > 4 ? (float)atof(argv[4]) : 1.0f;
+			g_waveSize = argc > 5 ? (float)atof(argv[5]) : 1.0f;
+			g_windDir = argc > 6 ? (float)atof(argv[6]) : 45.0f;
+			Frame fr = Render(s, 1.0 + k * 0.1);
+			char name[32];
+			snprintf(name, sizeof(name), "lagoon%d", k);
+			SavePng(name, fr);
+		}
+		return 0;
+	}
+
+	TestWaves();
+
+	// ---- tiles: no wave on the tile's axes, no two waves in one direction ----
+	{
+		printf("== tiles: no wave on the tile's axes, no two in one direction (every wave size, wind every 5 degrees)\n");
+		// Every tile is the same, so waves sharing a direction make straight lines across the whole
+		// lagoon that a far pixel's long footprint doesn't average out (a grid in perspective).
+		int problems = 0, cases = 0;
+		for (float size = 0.25f; size <= 4.001f; size += 0.05f)
+			for (int wind = 0; wind < 360; wind += 5)
+			{
+				Tile ta, tb;
+				BuildTiles(size, (float)wind, ta, tb);
+				cases++;
+				for (const Tile* t : { &ta, &tb })
+				{
+					int dir[kWaves][2];
+					for (int i = 0; i < kWaves; i++)
+					{
+						int m = (int)lroundf(t->waves[i].kx / 6.2831853f), n = (int)lroundf(t->waves[i].ky / 6.2831853f);
+						if (m == 0 || n == 0)
+						{
+							problems++;
+							continue;
+						}
+						int a = abs(m), b = abs(n);
+						while (b)
+						{
+							int r = a % b;
+							a = b;
+							b = r;
+						}
+						dir[i][0] = m / a;
+						dir[i][1] = n / a;
+						if (dir[i][0] < 0)
+							dir[i][0] = -dir[i][0], dir[i][1] = -dir[i][1];
+						for (int j = 0; j < i; j++)
+							problems += dir[j][0] == dir[i][0] && dir[j][1] == dir[i][1];
+					}
+				}
+			}
+		printf("  %d tile pairs, %d problems\n", cases, problems);
+		CHECK(problems == 0, "%d waves on an axis or sharing a direction", problems);
+	}
+
+	// ---- flat ----
+	{
+		printf("== flat water against the CPU reference\n");
+		Settings s;
+		s.strength = 0;
+		s.glints = 0;
+		Frame fr = Render(s);
+		SavePng("flat", fr);
+		CHECK(AllFinite(fr), "non-finite output");
+		int count = 0;
+		double worst = 0;
+		int wx = 0, wy = 0;
+		for (int y = 0; y < (int)H; y++)
+			for (int x = 0; x < (int)W; x++)
+			{
+				if (fr.waterT[(size_t)y * W + x] >= 1e29f)
+					continue;
+				float alpha;
+				V3 r = Reference(x, y, fr, s, &alpha);
+				const float* o = Px(fr.out, x, y);
+				double e = fmax(fabs(o[0] - r.x), fmax(fabs(o[1] - r.y), fabs(o[2] - r.z)));
+				if (e > worst)
+					worst = e, wx = x, wy = y;
+				count++;
+			}
+		printf("  %d water pixels, worst difference %.4f at (%d, %d)\n", count, worst, wx, wy);
+		CHECK(count > W * H / 4, "too little water in view (%d pixels)", count);
+		CHECK(worst < 0.01, "flat water differs from the reference by %.4f", worst);
+	}
+
+	// ---- waves ----
+	{
+		printf("== waves: refraction grows with depth, never pulls in what's above the water\n");
+		Settings flat, s, strong;
+		flat.strength = 0;
+		flat.clarity = s.clarity = 20; // clear: the bend alone, not absorption's darkening of the deep side
+		flat.debug = s.debug = strong.debug = 3; // under the surface only
+		strong.refraction = 3;
+		Frame f0 = Render(flat), f1 = Render(s), f3 = Render(strong);
+		Settings shown;
+		Frame fs = Render(shown);
+		SavePng("waves", fs);
+		SavePng("waves_under", f1);
+		CHECK(AllFinite(f1) && AllFinite(fs) && AllFinite(f3), "non-finite output");
+		// Mean change against flat water, in the shallow third (x < -1.5 m) and the deep third (> 1.5 m).
+		double diff[2] = {}, cnt[2] = {};
+		int red = 0;
+		for (int y = 0; y < (int)H; y++)
+			for (int x = 0; x < (int)W; x++)
+			{
+				float tw = f1.waterT[(size_t)y * W + x];
+				if (tw >= 1e29f)
+					continue;
+				V3 p = g_eye + PixelDir((float)x, (float)y) * tw;
+				int side = p.x < -1.5f ? 0 : p.x > 1.5f ? 1 : -1;
+				const float *a = Px(f0.out, x, y), *b = Px(f1.out, x, y);
+				if (side >= 0 && p.y < 12)
+				{
+					diff[side] += fabs(a[0] - b[0]) + fabs(a[1] - b[1]) + fabs(a[2] - b[2]);
+					cnt[side]++;
+				}
+				const float* c = Px(f3.out, x, y);
+				if (c[0] > 0.3f && c[0] > 3 * c[1])
+					red++;
+			}
+		double shallow = diff[0] / (cnt[0] ? cnt[0] : 1), deep = diff[1] / (cnt[1] ? cnt[1] : 1);
+		printf("  mean change from flat: shallow %.4f, deep %.4f; red pixels with refraction 3: %d\n", shallow, deep, red);
+		// (The mean change saturates once the shift passes a checker square, so it can't show the full
+		// ratio of the shifts, 2-3 x here.)
+		CHECK(deep > 1.5 * shallow && deep > 0.002, "deep water should bend the view more than shallow water");
+		CHECK(red == 0, "%d water pixels show the post's above-water red", red);
+	}
+
+	// ---- glints ----
+	{
+		printf("== glints: the sun low ahead\n");
+		Settings s;
+		s.sun = Norm({ 0.05f, 1.0f, 0.18f });
+		Frame f = Render(s);
+		SavePng("glints", f);
+		CHECK(AllFinite(f), "non-finite output");
+		// The mirror point of the sun is near the screen's middle column; count bright pixels there and
+		// off to the sides.
+		int middle = 0, sides = 0;
+		float peak = 0;
+		for (int y = 0; y < (int)H; y++)
+			for (int x = 0; x < (int)W; x++)
+			{
+				if (f.waterT[(size_t)y * W + x] >= 1e29f)
+					continue;
+				float l = Lum(Px(f.out, x, y));
+				peak = fmaxf(peak, l);
+				if (l > 1.5f)
+					(abs(x - (int)W / 2) < W / 6 ? middle : sides)++;
+			}
+		printf("  peak %.2f; pixels over 1.5: %d in the middle, %d at the sides\n", peak, middle, sides);
+		CHECK(peak > 2.0f, "no HDR glint");
+		CHECK(middle > 20 && middle > 4 * sides, "glints should gather on the sun's path");
+	}
+
+	// ---- murky ----
+	{
+		printf("== clarity: murky water hides the floor\n");
+		Settings clear, murky;
+		clear.strength = murky.strength = 0;
+		clear.debug = murky.debug = 3; // under the surface only: no reflection varying with the angle
+		clear.clarity = 10;
+		murky.clarity = 0.5f;
+		Frame fc = Render(clear), fm = Render(murky);
+		SavePng("murky_under", fm);
+		SavePng("clear_under", fc);
+		// The checker's contrast in the deep half (x > 1 m, y 2-8 m): water pixels' luminance spread.
+		// Water whose view rays reach the floor (further right they meet the wall at x = 4, some of it
+		// just under the surface, which murky water rightly still shows); the 5th to 95th percentile.
+		auto spread = [&](const Frame& f) {
+			std::vector<float> l;
+			for (int y = 0; y < (int)H; y++)
+				for (int x = 0; x < (int)W; x++)
+				{
+					float tw = f.waterT[(size_t)y * W + x];
+					if (tw >= 1e29f)
+						continue;
+					V3 p = g_eye + PixelDir((float)x, (float)y) * tw;
+					if (p.x > 1.1f && p.x < 2.2f && p.y > -2 && p.y < 6)
+						l.push_back(Lum(Px(f.out, x, y)));
+				}
+			std::sort(l.begin(), l.end());
+			return l.empty() ? 0.0f : l[l.size() * 95 / 100] - l[l.size() * 5 / 100];
+		};
+		float c = spread(fc), m = spread(fm);
+		printf("  floor contrast through deep water: clear %.4f, murky %.4f\n", c, m);
+		CHECK(c > 5 * m, "murky water should hide the floor");
+	}
+
+	// ---- SSR, far away ----
+	{
+		// A low camera looking along the canal at a shallow angle, the far wall (orange) 300 m away: the
+		// reflected rays run hundreds of metres before they meet it (in game: a far wall, hills, trees).
+		// SSR must find it over most of the water (the debug view shows what SSR finds).
+		printf("== SSR: a wall 300 m away, seen at a shallow angle\n");
+		SetCamera({ 0.0f, -6.0f, 1.2f }, -3.0f, 1.0f);
+		g_farY = 300;
+		Settings s;
+		s.debug = 5;
+		s.ssr = 1;
+		s.strength = 0.3f;
+		Frame f = Render(s);
+		SavePng("ssr_far", f);
+		int water = 0, wall = 0, miss = 0;
+		for (size_t i = 0; i < f.waterT.size(); i++)
+		{
+			if (f.waterT[i] >= 1e29f)
+				continue;
+			water++;
+			const float* c = &f.out[i * 4];
+			if (c[0] > 0.7f && c[1] > 0.35f && c[1] < 0.65f && c[2] < 0.3f)
+				wall++;
+			if (c[0] > 0.4f && c[1] < 0.1f && c[2] > 0.4f) // the debug view's magenta: nothing found
+				miss++;
+		}
+		printf("  water pixels %d: the far wall %d (%.0f%%), nothing found %d (%.0f%%)\n", water, wall, 100.0 * wall / (water ? water : 1), miss,
+			100.0 * miss / (water ? water : 1));
+		CHECK(water > 1000 && wall > water / 3, "SSR found the far wall in only %d of %d water pixels", wall, water);
+		CHECK(miss < water / 5, "SSR found nothing in %d of %d water pixels", miss, water);
+		// The same wall drawn without depth (the game's distant scenery may not write its z/w): rays
+		// that get to their far end without passing behind anything take what's on screen there.
+		printf("== SSR: the same wall without depth\n");
+		g_farNoDepth = true;
+		Frame fn = Render(s);
+		SavePng("ssr_far_nodepth", fn);
+		int wallN = 0, missN = 0;
+		for (size_t i = 0; i < fn.waterT.size(); i++)
+		{
+			if (fn.waterT[i] >= 1e29f)
+				continue;
+			const float* c = &fn.out[i * 4];
+			if (c[0] > 0.7f && c[1] > 0.35f && c[1] < 0.65f && c[2] < 0.3f)
+				wallN++;
+			if (c[0] > 0.4f && c[1] < 0.1f && c[2] > 0.4f)
+				missN++;
+		}
+		printf("  the far wall %d (%.0f%%), nothing found %d (%.0f%%)\n", wallN, 100.0 * wallN / (water ? water : 1), missN, 100.0 * missN / (water ? water : 1));
+		CHECK(wallN > water / 3, "SSR found the far wall without depth in only %d of %d water pixels", wallN, water);
+		CHECK(missN < water / 5, "SSR found nothing in %d of %d water pixels (the wall without depth)", missN, water);
+		g_farNoDepth = false;
+		g_farY = 30;
+		SetCamera();
+	}
+
+	// ---- debug views ----
+	{
+		printf("== debug views\n");
+		for (int v = 1; v < 6; v++)
+		{
+			Settings s;
+			s.debug = v;
+			s.ssr = v == 5 ? 1.0f : 0.0f; // 5: what the screen-space reflections find
+			Frame f = Render(s);
+			char name[32];
+			snprintf(name, sizeof(name), "debug%d", v);
+			SavePng(name, f);
+			CHECK(AllFinite(f), "debug view %d: non-finite output", v);
+		}
+	}
+
+	// ---- night ----
+	{
+		printf("== night brightness: lifts the water in the dark, never in the day\n");
+		Settings day0, day4;
+		day4.night = 4;
+		day4.nightRefl = 4;
+		Frame d0 = Render(day0), d4 = Render(day4);
+		double dayDiff = 0;
+		for (size_t i = 0; i < d0.out.size(); i++)
+			dayDiff = fmax(dayDiff, fabs(d0.out[i] - d4.out[i]));
+		Settings n[3];
+		const float levels[3] = { 0, 1, 4 };
+		double lum[3] = {};
+		Frame fn[3];
+		for (int k = 0; k < 3; k++)
+		{
+			n[k].light = 0.05f;
+			n[k].night = levels[k];
+			fn[k] = Render(n[k]);
+			CHECK(AllFinite(fn[k]), "night %g: non-finite output", levels[k]);
+			int cnt = 0;
+			for (int y = 0; y < (int)H; y++)
+				for (int x = 0; x < (int)W; x++)
+					if (fn[k].waterT[(size_t)y * W + x] < 1e29f)
+					{
+						lum[k] += Lum(Px(fn[k].out, x, y));
+						cnt++;
+					}
+			lum[k] /= cnt ? cnt : 1;
+		}
+		SavePng("night0", fn[0], 1.0f / 0.05f);
+		SavePng("night1", fn[1], 1.0f / 0.05f);
+		SavePng("night4", fn[2], 1.0f / 0.05f);
+		printf("  day: night brightness 4 changes the output by %.2g; night water luminance %.5f (0), %.5f (1), %.5f (4)\n", dayDiff, lum[0],
+			lum[1], lum[2]);
+		CHECK(dayDiff == 0, "night brightness changes the water in daylight (by %g)", dayDiff);
+		CHECK(lum[1] > 1.1 * lum[0] && lum[2] > 1.3 * lum[1], "night brightness should lift the water in the dark");
+		// Night reflections: the reflection alone (debug view 4) doubled at 1, at night only.
+		Settings r0, r1;
+		r0.light = r1.light = 0.05f;
+		r0.debug = r1.debug = 4;
+		r1.nightRefl = 1;
+		Frame fr0 = Render(r0), fr1 = Render(r1);
+		double a = 0, b = 0;
+		for (size_t i = 0; i < fr0.waterT.size(); i++)
+			if (fr0.waterT[i] < 1e29f)
+			{
+				a += Lum(&fr0.out[i * 4]);
+				b += Lum(&fr1.out[i * 4]);
+			}
+		printf("  night reflections 1: the reflection x %.3f\n", a > 0 ? b / a : 0.0);
+		CHECK(a > 0 && b > 1.6 * a, "night reflections should lift the reflection at night");
+	}
+
+	// ---- tint ----
+	{
+		printf("== tint: the water body and what's seen through it take the hue\n");
+		Settings plain, same, blue;
+		plain.strength = same.strength = blue.strength = 0;
+		plain.debug = same.debug = blue.debug = 3; // under the surface
+		same.tint[0] = same.tint[1] = same.tint[2] = 1;
+		blue.tint[0] = 0.6f;
+		blue.tint[2] = 1.6f;
+		Frame fp = Render(plain), fb = Render(blue);
+		Settings blueShown;
+		blueShown.tint[0] = 0.6f;
+		blueShown.tint[2] = 1.6f;
+		SavePng("tint_blue", Render(blueShown));
+		// The blue share of the colour seen through deep water (x > 1 m), and through shallow (x < -2 m).
+		auto blueShare = [&](const Frame& f, bool deep) {
+			double b = 0, all = 0;
+			for (int y = 0; y < (int)H; y++)
+				for (int x = 0; x < (int)W; x++)
+				{
+					float tw = f.waterT[(size_t)y * W + x];
+					if (tw >= 1e29f)
+						continue;
+					V3 p = g_eye + PixelDir((float)x, (float)y) * tw;
+					if (deep ? p.x > 1.0f : p.x < -2.0f)
+					{
+						const float* c = Px(f.out, x, y);
+						b += c[2];
+						all += c[0] + c[1] + c[2];
+					}
+				}
+			return all > 0 ? b / all : 0.0;
+		};
+		double pd = blueShare(fp, true), bd = blueShare(fb, true), ps = blueShare(fp, false), bs = blueShare(fb, false);
+		printf("  blue share through deep water %.3f -> %.3f, shallow %.3f -> %.3f\n", pd, bd, ps, bs);
+		CHECK(bd > pd + 0.05, "a blue tint should turn deep water blue");
+		CHECK(bs > ps && bs - ps < bd - pd, "the tint should show more through deep water than shallow");
+	}
+
+	// ---- screen-space reflections ----
+	{
+		printf("== screen-space reflections: the post shows in them, the sky is taken from the screen\n");
+		Settings off, on;
+		off.strength = on.strength = 0;
+		off.glints = on.glints = 0;
+		off.farWall = on.farWall = false; // the sky at the top
+		on.ssr = 1;
+		Frame f0 = Render(off), f1 = Render(on);
+		CHECK(AllFinite(f1), "non-finite output with SSR");
+		// The post (red above the water, x 0.5-0.9, y 3-3.4) reflected in the water in front of it; and
+		// the water in the middle (away from the walls and the post), whose reflection is the sky: the
+		// rays get there without passing behind anything, so SSR takes the scene's sky, which is bluer
+		// than the planar reflection's (the same red).
+		int post = 0, skyPx = 0;
+		double skyDiff = 0, skyBlue = 0;
+		for (int y = 0; y < (int)H; y++)
+			for (int x = 0; x < (int)W; x++)
+			{
+				float tw = f0.waterT[(size_t)y * W + x];
+				if (tw >= 1e29f)
+					continue;
+				V3 p = g_eye + PixelDir((float)x, (float)y) * tw;
+				const float *a = Px(f0.out, x, y), *b = Px(f1.out, x, y);
+				if (p.x > 0.3f && p.x < 1.1f && p.y < 3.0f && b[0] - a[0] > 0.03f && b[1] - a[1] < -0.03f)
+					post++;
+				if (p.x > -1.5f && p.x < 0.2f && p.y > 10.0f)
+				{
+					skyDiff = fmax(skyDiff, fabs(b[0] - a[0]));
+					skyBlue += b[2] - a[2];
+					skyPx++;
+				}
+			}
+		skyBlue /= skyPx ? skyPx : 1;
+		printf("  the post's reflection: %d pixels; reflecting the sky (%d pixels), red changes by %.4f, blue by %.4f on average\n", post, skyPx, skyDiff, skyBlue);
+		CHECK(post > 30, "the post should show in the screen-space reflection");
+		CHECK(skyPx > 100 && skyDiff < 2e-3 && skyBlue > 0.005, "where the reflection is the sky, SSR should take the scene's sky");
+		SavePng("ssr_flat_off", f0);
+		SavePng("ssr_flat", f1);
+		Settings wavy, wavyOff;
+		wavy.ssr = 1;
+		Frame fw = Render(wavy);
+		CHECK(AllFinite(fw), "non-finite output with SSR and waves");
+		SavePng("ssr", fw);
+		SavePng("ssr_off", Render(wavyOff));
+		Settings reflOnly = wavy;
+		reflOnly.debug = 4; // reflection + glints
+		Frame fr = Render(reflOnly);
+		CHECK(AllFinite(fr), "non-finite reflection view with SSR");
+		SavePng("ssr_reflection", fr);
+	}
+
+	// ---- close up ----
+	{
+		// About 1.4 mm per pixel on the water, as close to the water as 4K gets (a tile B texel spans
+		// several pixels): the normals PS_Water renders against the waves summed on the CPU. Filtering
+		// the tiles' texels shows as an error that repeats on the texel grid (facets, dimples).
+		printf("== close up: rendered wave normals against the exact sum of the waves\n");
+		SetCamera({ 0.3f, 1.0f, 0.9f }, -55.0f, 5.0f);
+		Settings s;
+		s.debug = 1;
+		const double time = 1.0;
+		Frame f = Render(s, time);
+		Tile ta, tb;
+		BuildTiles(1.0f, 45.0f, ta, tb);
+		std::vector<float> got((size_t)W * H * 2, 0), exact((size_t)W * H * 2, 0);
+		double err2 = 0, slope2 = 0;
+		int n = 0;
+		for (int y = 0; y < (int)H; y++)
+			for (int x = 0; x < (int)W; x++)
+			{
+				size_t i = (size_t)y * W + x;
+				float tw = f.waterT[i];
+				if (tw >= 1e29f)
+					continue;
+				V3 p = g_eye + PixelDir((float)x, (float)y) * tw;
+				float sx, sy;
+				ExactSlope(ta, tb, p.x, p.y, time, s.strength, sx, sy);
+				V3 ne = Norm({ -sx, -sy, 1 });
+				const float* o = Px(f.out, x, y);
+				float gx = o[0] * 2 - 1, gy = o[1] * 2 - 1;
+				got[i * 2] = gx;
+				got[i * 2 + 1] = gy;
+				exact[i * 2] = ne.x;
+				exact[i * 2 + 1] = ne.y;
+				err2 += (gx - ne.x) * (gx - ne.x) + (gy - ne.y) * (gy - ne.y);
+				slope2 += ne.x * ne.x + ne.y * ne.y;
+				n++;
+			}
+		const double rmsErr = sqrt(err2 / (n ? n : 1)), rmsN = sqrt(slope2 / (n ? n : 1));
+		printf("  %d pixels: normal tilt RMS %.4f, error against the exact waves RMS %.4f (%.1f%%)\n", n, rmsN, rmsErr,
+			100.0 * rmsErr / (rmsN > 0 ? rmsN : 1));
+		SaveNormalsPng("closeup_normals", got, 2.5f);
+		SaveNormalsPng("closeup_exact", exact, 2.5f);
+		CHECK(n > (int)(W * H / 2), "too little water in the close up (%d pixels)", n);
+		CHECK(rmsErr < 0.1 * rmsN, "the close-up normals are %.1f%% off the waves they sample (texel facets)", 100.0 * rmsErr / rmsN);
+		Settings look;
+		look.stripes = true;
+		look.sun = Norm({ 0.05f, 1.0f, 0.5f });
+		Frame fl = Render(look, time);
+		SavePng("closeup", fl);
+		CHECK(AllFinite(fl), "non-finite output close up");
+		SetCamera();
+	}
+
+	printf(g_failures ? "%d FAILURE(S)\n" : "all water WARP checks passed\n", g_failures);
+	return g_failures ? 1 : 0;
+}

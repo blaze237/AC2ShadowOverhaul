@@ -23,6 +23,7 @@
 #include "vol/shaders_gen.h"
 #include "taa/shaders_gen.h"
 #include "mb/shaders_gen.h"
+#include "water/shaders_gen.h"
 
 // ---- The ini -------------------------------------------------------------------------------------
 
@@ -37,10 +38,11 @@ struct E2EEffects
 	bool vol = false;  // [VolumetricFog] and [SunShafts]
 	bool taa = false;  // [TAA]
 	bool mb = false;   // [MotionBlur]
+	bool water = false; // [Water]
 	static E2EEffects All()
 	{
 		E2EEffects e;
-		e.ao = e.ssgi = e.vol = e.taa = e.mb = true;
+		e.ao = e.ssgi = e.vol = e.taa = e.mb = e.water = true;
 		return e;
 	}
 };
@@ -73,6 +75,7 @@ static bool E2E_WriteIni(const E2EEffects& on)
 	set("SunShafts", "Enabled", onOff(on.vol));
 	set("TAA", "Enabled", onOff(on.taa));
 	set("MotionBlur", "Enabled", onOff(on.mb));
+	set("Water", "Enabled", onOff(on.water));
 	// The cameras move in the tests, and the other effects' frame checks don't expect blur passes;
 	// tests/mb switches it back on.
 	set("MotionBlur", "StartEnabled", "0");
@@ -190,9 +193,10 @@ enum E2EEffect
 	FX_VOL,
 	FX_TAA,
 	FX_MB,
+	FX_WATER, // the water's wave tiles (its own water draws are the game's draws, with its shader swapped in)
 	FX_COUNT
 };
-static const char* const kE2EEffectNames[FX_COUNT] = { "game", "shared", "AO", "SSGI", "volumetrics", "TAA", "motion blur" };
+static const char* const kE2EEffectNames[FX_COUNT] = { "game", "shared", "AO", "SSGI", "volumetrics", "TAA", "motion blur", "water" };
 
 struct E2EShader
 {
@@ -227,6 +231,7 @@ static const E2EShader kE2EShaders[] = {
 	{ mb::kMbTileMaxPs, sizeof(mb::kMbTileMaxPs), FX_MB, "mb-tilemax" },
 	{ mb::kMbNeighborMaxPs, sizeof(mb::kMbNeighborMaxPs), FX_MB, "mb-neighbormax" },
 	{ mb::kMbReconstructPs, sizeof(mb::kMbReconstructPs), FX_MB, "mb-reconstruct" },
+	{ water::kWaterWavesPs, sizeof(water::kWaterWavesPs), FX_WATER, "water-waves" },
 };
 
 static const E2EShader* E2E_Shader(const MockDraw& d)
@@ -253,7 +258,7 @@ static const char* E2E_PassName(const MockDraw& d)
 struct E2EPassCount
 {
 	int n[FX_COUNT] = {};
-	int Effects() const { return n[FX_SHARED] + n[FX_AO] + n[FX_SSGI] + n[FX_VOL] + n[FX_TAA] + n[FX_MB]; }
+	int Effects() const { return n[FX_SHARED] + n[FX_AO] + n[FX_SSGI] + n[FX_VOL] + n[FX_TAA] + n[FX_MB] + n[FX_WATER]; }
 };
 static E2EPassCount E2E_CountPasses(const MockLog* log, size_t from, size_t to)
 {

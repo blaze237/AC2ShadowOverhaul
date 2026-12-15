@@ -50,7 +50,7 @@ bool Shadows_TweaksOn();
 void Shadows_SetTweaksOn(bool on);
 float Shadows_GetSetting(int which);
 void Shadows_SetSetting(int which, float value);
-// In-game shadow menu (tuning.cpp; [Menu] MenuKey, default F9; see core/menu.h for the keys).
+// In-game shadow menu (tuning.cpp; opened from the main menu, [Menu] MainMenuKey; see core/menu.h for the keys).
 bool Tuning_Init();
 void Tuning_Flush(); // writes unsaved menu changes to the ini
 bool Tuning_Enabled();

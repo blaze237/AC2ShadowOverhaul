@@ -1,6 +1,6 @@
 // In-game menu: live tuning of the shadow settings, ambient occlusion and contact shadows.
 //
-// The menu key ([Menu] MenuKey, default F9) shows / hides it; [Menu] StartVisible shows it at
+// Opened from the main menu ([Menu] MainMenuKey, default F1); [Menu] StartVisible opens it at
 // start. Left / Right change the selected setting: scales by 0.5, whole-number settings by 1,
 // on/off settings switch. The keys, drawing and saving are the shared menu engine's (core/menu.h).
 
@@ -55,7 +55,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "All shadow effects", nullptr, nullptr, true },
 	{ "Frame dump", nullptr, nullptr, false },
 };
-const core::MenuDef kDef = { core::MENU_SHADOWS, "AC2 Shadow Overhaul - Shadows & AO", "Shadow menu", "MenuKey", VK_F9, kItems, ITEM_COUNT,
+const core::MenuDef kDef = { core::MENU_SHADOWS, "AC2 Shadow Overhaul - Shadows & AO", "Shadow menu", "Shadows & AO settings", kItems, ITEM_COUNT,
 	true, true };
 
 // Soft shadow width as the menu shows it: 0 = off (the game's own filter), else 1..4.

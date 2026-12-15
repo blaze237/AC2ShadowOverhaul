@@ -6,8 +6,9 @@
        src/vol/shaders/volumetrics.hlsl    -> src/vol/shaders_gen.h   (namespace vol)
        src/taa/shaders/taa.hlsl            -> src/taa/shaders_gen.h   (namespace taa)
        src/mb/shaders/motionblur.hlsl      -> src/mb/shaders_gen.h    (namespace mb)
-   Run from the repo root after editing an HLSL file; name effects (core, ao, ssgi, vol, taa, mb) to do only those:
-       x86_64-w64-mingw32-clang -O1 -o tools/gen_shaders.exe tools/gen_shaders.c && tools/gen_shaders.exe [core ao ssgi vol taa mb]
+       src/water/shaders/water.hlsl        -> src/water/shaders_gen.h (namespace water)
+   Run from the repo root after editing an HLSL file; name effects (core, ao, ssgi, vol, taa, mb, water) to do only those:
+       x86_64-w64-mingw32-clang -O1 -o tools/gen_shaders.exe tools/gen_shaders.c && tools/gen_shaders.exe [core ao ssgi vol taa mb water]
    A header whose HLSL doesn't compile is deleted (restore it with git). The same compiler gives the
    same bytecode, so an unchanged HLSL file regenerates the same arrays. */
 #include <windows.h>
@@ -90,6 +91,19 @@ static const Shader kMb[] = {
 	{ "PS_NeighborMax", "ps_3_0", "kMbNeighborMaxPs" },
 	{ "PS_Reconstruct", "ps_3_0", "kMbReconstructPs" },
 };
+static const Shader kWater[] = {
+	{ "VS_Fullscreen", "vs_3_0", "kWaterFullscreenVs" },
+	{ "PS_Waves", "ps_3_0", "kWaterWavesPs" },
+	{ "PS_Water", "ps_3_0", "kWaterPs" }, /* drawn with the game's water vertex shader */
+	{ "PS_WaterSSR", "ps_3_0", "kWaterSsrPs" }, /* the same with screen-space reflections */
+	{ "PS_WaterNS", "ps_3_0", "kWaterNsPs" }, /* the game's layouts without the sun shadow */
+	{ "PS_WaterNSSSR", "ps_3_0", "kWaterNsSsrPs" },
+	{ "PS_WaterT1", "ps_3_0", "kWaterT1Ps" }, /* one texcoord lower */
+	{ "PS_WaterT1SSR", "ps_3_0", "kWaterT1SsrPs" },
+	{ "PS_WaterT1NS", "ps_3_0", "kWaterT1NsPs" },
+	{ "PS_WaterT1NSSSR", "ps_3_0", "kWaterT1NsSsrPs" },
+	{ "PS_WaterDraw", "ps_3_0", "kWaterDrawPs" }, /* the "which water draw" debug view */
+};
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 static const Effect kEffects[] = {
 	{ "core", "src/core/shaders/geoprep.hlsl", "src/core/shaders_gen.h", "core", kCore, N(kCore) },
@@ -98,6 +112,7 @@ static const Effect kEffects[] = {
 	{ "vol", "src/vol/shaders/volumetrics.hlsl", "src/vol/shaders_gen.h", "vol", kVol, N(kVol) },
 	{ "taa", "src/taa/shaders/taa.hlsl", "src/taa/shaders_gen.h", "taa", kTaa, N(kTaa) },
 	{ "mb", "src/mb/shaders/motionblur.hlsl", "src/mb/shaders_gen.h", "mb", kMb, N(kMb) },
+	{ "water", "src/water/shaders/water.hlsl", "src/water/shaders_gen.h", "water", kWater, N(kWater) },
 };
 
 static PFN_Compile g_compile;

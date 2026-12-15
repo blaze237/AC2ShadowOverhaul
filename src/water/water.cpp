@@ -1,0 +1,1011 @@
+// See water.h for the overview, shaders/water.hlsl for the shading.
+#include "water.h"
+#include "common.h"
+#include "shaders_gen.h"
+#include "core/scene.h"
+#include "core/fxpass.h"
+#include "core/shaderinfo.h"
+#include "core/gputimer.h"
+#include "core/location.h"
+#include "core/timeofday.h"
+#include "waves.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace water
+{
+
+// ---- Settings ----------------------------------------------------------------------------------
+
+static bool g_enabled = false;
+static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 300.0f, 1.0f, 0.3f, 0 };
+// The settings in use now (the current location's, with the shared on/off and debug view), and each
+// location's.
+static WaterSettings g_set = kDefaults;
+static WaterSettings g_loc[core::LOC_COUNT];
+static int g_curLoc = core::LOC_OTHER, g_override = -1, g_detected = core::LOC_OTHER;
+
+static float Clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static int ClampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+bool Water_Enabled() { return g_enabled; }
+bool Water_Active() { return g_enabled && g_set.on; }
+WaterSettings Water_GetSettings() { return g_set; }
+int Water_Location() { return g_curLoc; }
+int Water_LocationOverride() { return g_override; }
+int Water_DetectedLocation() { return g_detected; }
+
+WaterSettings Water_GetSettingsFor(int loc)
+{
+	WaterSettings s = g_loc[ClampI(loc, 0, core::LOC_COUNT - 1)];
+	s.on = g_set.on;
+	s.debugView = g_set.debugView;
+	return s;
+}
+
+static volatile LONG g_wavesVersion = 1; // the wave tables are made again when it changes
+
+static void Use(int loc)
+{
+	if (loc == g_curLoc)
+		return;
+	const WaterSettings before = g_set;
+	g_curLoc = loc;
+	g_set = Water_GetSettingsFor(loc);
+	if (g_set.waveSize != before.waveSize || g_set.windDirection != before.windDirection)
+		InterlockedIncrement(&g_wavesVersion);
+	LogInfo("Water: using the %s settings%s.", core::LocationName(loc), g_override >= 0 ? " (chosen in the menu)" : "");
+}
+
+void Water_SetLocationOverride(int loc)
+{
+	g_override = loc < 0 ? -1 : ClampI(loc, 0, core::LOC_COUNT - 1);
+	Use(g_override >= 0 ? g_override : g_detected);
+}
+
+static void UpdateLocation()
+{
+	g_detected = core::Location_Current();
+	Use(g_override >= 0 ? g_override : g_detected);
+}
+
+static void Store(WaterSettings& out, const WaterSettings& s)
+{
+	out.on = s.on;
+	out.waveSize = Clamp(s.waveSize, 0.25f, 4.0f);
+	out.waveStrength = Clamp(s.waveStrength, 0.0f, 3.0f);
+	out.waveSpeed = Clamp(s.waveSpeed, 0.0f, 3.0f);
+	float dir = fmodf(s.windDirection, 360.0f);
+	out.windDirection = dir < 0.0f ? dir + 360.0f : dir;
+	out.clarity = Clamp(s.clarity, 0.25f, 20.0f);
+	out.refraction = Clamp(s.refraction, 0.0f, 3.0f);
+	out.reflectionDistortion = Clamp(s.reflectionDistortion, 0.0f, 3.0f);
+	out.sunGlints = Clamp(s.sunGlints, 0.0f, 3.0f);
+	out.shoreFoam = Clamp(s.shoreFoam, 0.0f, 1.0f);
+	out.nightBrightness = Clamp(s.nightBrightness, 0.0f, 4.0f);
+	out.nightReflections = Clamp(s.nightReflections, 0.0f, 4.0f);
+	for (int c = 0; c < 3; c++)
+		out.tint[c] = Clamp(s.tint[c], 0.0f, 2.0f);
+	out.saturation = Clamp(s.saturation, 0.0f, 4.0f);
+	out.brightness = Clamp(s.brightness, 0.01f, 4.0f);
+	out.ssr = Clamp(s.ssr, 0.0f, 1.0f);
+	out.distortionFade = Clamp(s.distortionFade, 25.0f, 3000.0f);
+	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 2.0f);
+	out.waveFresnel = Clamp(s.waveFresnel, 0.0f, 1.0f);
+	out.debugView = ClampI(s.debugView, 0, kDebugViews - 1);
+}
+
+void Water_SetSettings(const WaterSettings& s)
+{
+	const WaterSettings before = g_set;
+	Store(g_set, s);
+	g_loc[g_curLoc] = g_set;
+	if (g_set.waveSize != before.waveSize || g_set.windDirection != before.windDirection)
+		InterlockedIncrement(&g_wavesVersion);
+}
+
+const char* Water_DebugViewName(int view)
+{
+	static const char* const kNames[kDebugViews] = { "off", "wave normals", "depths (r view ray, g water, b foam)", "under the surface",
+		"reflection + glints", "screen-space reflections (magenta: none)", "which water draw (a colour each)" };
+	return kNames[ClampI(view, 0, kDebugViews - 1)];
+}
+
+// A location's keys (missing ones keep what `s` has). Each item's ini key is the menu's (menu.cpp).
+static void ReadSettings(const char* S, WaterSettings& s)
+{
+	s.waveSize = IniFloat(S, "WaveSize", s.waveSize);
+	s.waveStrength = IniFloat(S, "WaveStrength", s.waveStrength);
+	s.waveSpeed = IniFloat(S, "WaveSpeed", s.waveSpeed);
+	s.windDirection = IniFloat(S, "WindDirection", s.windDirection);
+	s.clarity = IniFloat(S, "Clarity", s.clarity);
+	s.refraction = IniFloat(S, "Refraction", s.refraction);
+	s.reflectionDistortion = IniFloat(S, "ReflectionDistortion", s.reflectionDistortion);
+	s.sunGlints = IniFloat(S, "SunGlints", s.sunGlints);
+	s.shoreFoam = IniFloat(S, "ShoreFoam", s.shoreFoam);
+	s.nightBrightness = IniFloat(S, "NightBrightness", s.nightBrightness);
+	s.nightReflections = IniFloat(S, "NightReflections", s.nightReflections);
+	s.tint[0] = IniFloat(S, "TintRed", s.tint[0]);
+	s.tint[1] = IniFloat(S, "TintGreen", s.tint[1]);
+	s.tint[2] = IniFloat(S, "TintBlue", s.tint[2]);
+	s.saturation = IniFloat(S, "Saturation", s.saturation);
+	s.brightness = IniFloat(S, "Brightness", s.brightness);
+	s.ssr = IniFloat(S, "ScreenSpaceReflections", s.ssr);
+	s.distortionFade = IniFloat(S, "DistortionFadeDistance", s.distortionFade);
+	s.reflectionStrength = IniFloat(S, "ReflectionStrength", s.reflectionStrength);
+	s.waveFresnel = IniFloat(S, "WaveFresnel", s.waveFresnel);
+}
+
+bool Water_Init()
+{
+	const char* S = "Water";
+	g_enabled = IniInt(S, "Enabled", 1) != 0;
+	if (!g_enabled)
+	{
+		LogInfo("Water: off ([Water] Enabled=0).");
+		return false;
+	}
+	// The shared [Water] keys are every location's base; [Water.<location>] overrides them.
+	WaterSettings base = kDefaults;
+	ReadSettings(S, base);
+	base.on = IniInt(S, "StartEnabled", 1) != 0;
+	base.debugView = IniInt(S, "DebugView", 0);
+	Store(base, base);
+	for (int l = 0; l < core::LOC_COUNT; l++)
+	{
+		WaterSettings s = base;
+		ReadSettings(LocationSection(l), s);
+		Store(g_loc[l], s);
+		const WaterSettings& v = g_loc[l];
+		LogInfo("Water, %s: waves size %.2f, strength %.2f, speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
+				"distortion %.2f, glints %.2f, shore foam %.2f, night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, distortion fades by %.0f m, reflection strength %.2f, wave Fresnel %.2f.",
+			core::LocationName(l), (double)v.waveSize, (double)v.waveStrength, (double)v.waveSpeed, (double)v.windDirection, (double)v.clarity,
+			(double)v.refraction, (double)v.reflectionDistortion, (double)v.sunGlints, (double)v.shoreFoam, (double)v.nightBrightness, (double)v.nightReflections,
+			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr, (double)v.distortionFade,
+			(double)v.reflectionStrength, (double)v.waveFresnel);
+	}
+	g_set = g_loc[core::LOC_OTHER];
+	g_curLoc = core::LOC_OTHER;
+	LogInfo("Water: %s%s; %s.", base.on ? "on" : "starting off", base.debugView ? ", debug view on" : "",
+		core::Location_Available() ? "settings follow the location" : "the location can't be detected in this build: the Other settings apply "
+																	   "(another location's can be chosen in the menu)");
+	return true;
+}
+
+const char* LocationSection(int loc)
+{
+	static char names[core::LOC_COUNT][32];
+	char* s = names[ClampI(loc, 0, core::LOC_COUNT - 1)];
+	if (!s[0])
+		snprintf(s, sizeof(names[0]), "Water.%s", core::LocationName(loc));
+	return s;
+}
+
+// ---- The game's water shader ---------------------------------------------------------------------
+//
+// PS_Water reads the game's constants at the registers of the dumped water shader (93A7C4A2). A
+// variant that keeps one elsewhere has it copied there at each draw (and put back after).
+//
+// The game has 726 water pixel shaders (all its forge archives, unpacked 2026-12-14): three water
+// materials (one normal map; one with a second texture; two normal maps and a sediment noise), each
+// in many permutations (projector lights, with or without the sun shadow). They share the engine
+// constants; the material's own are named and placed differently (WaterColor_88 at c149 ...), and
+// those a material lacks (DiffuseLightingColor_, SpecularColor_) are set to white. Without the sun
+// shadow, the shadow and cloud constants are missing and the sun is g_DirectLights[0] (c40-41): that's
+// PS_WaterNS. The sediment material's vertex shader writes everything one texcoord lower: PS_WaterT1.
+// The layout is read from the game shader's own input declarations (it reads what the vertex shader
+// writes). Its samplers must be where PS_Water reads them. Anything else is left to the game and
+// logged once.
+
+enum ConstNeed
+{
+	NEED_ALL,     // every variant
+	NEED_SHADOW,  // the variants with the sun shadow
+	NEED_DEFAULT, // white where the material lacks it
+	NEED_ZERO,    // 0 where the shader lacks it
+};
+
+struct ConstSpec
+{
+	const char* name;
+	bool prefix; // material constants carry a number: WaterColor_17
+	int reg;     // where PS_Water reads it
+	int count;
+	int need;
+};
+static const ConstSpec kConsts[] = {
+	{ "g_ReverseProjectionParams", false, 0, 1, NEED_ALL },
+	{ "g_WorldToView", false, 6, 3, NEED_ALL },
+	{ "g_FogColor", false, 16, 1, NEED_ALL },
+	{ "g_FogParams", false, 17, 1, NEED_ALL },
+	{ "g_AmbientCube", false, 24, 6, NEED_ALL },
+	{ "g_ShadowedDirect", false, 52, 2, NEED_SHADOW }, // else g_DirectLights (kSunUnshadowed)
+	{ "g_ShadowCascadesRangesMin", false, 64, 1, NEED_SHADOW },
+	{ "g_ShadowCascadesRangesMax", false, 65, 1, NEED_SHADOW },
+	{ "g_NormalShadowBiasPerCascade", false, 71, 1, NEED_ZERO }, // half the shadowed permutations lack the biases
+	{ "g_LightDirShadowBiasPerCascade", false, 72, 1, NEED_ZERO },
+	{ "g_ShadowFadeParams", false, 74, 1, NEED_SHADOW },
+	{ "g_ShadowNearFar", false, 75, 1, NEED_SHADOW },
+	{ "g_ShadowScalesX", false, 82, 1, NEED_SHADOW },
+	{ "g_ShadowScalesY", false, 83, 1, NEED_SHADOW },
+	{ "g_ShadowOffsetsX", false, 84, 1, NEED_SHADOW },
+	{ "g_ShadowOffsetsY", false, 85, 1, NEED_SHADOW },
+	{ "g_ShadowMapSize", false, 86, 1, NEED_SHADOW },
+	{ "g_WorldLightmapParameters", false, 87, 1, NEED_ALL },
+	{ "g_WorldLightmapUVParameters", false, 88, 1, NEED_ALL },
+	{ "g_WorldLightmapZOffsetParameters", false, 89, 1, NEED_ALL },
+	{ "g_VPosToUV", false, 100, 1, NEED_ALL },
+	{ "g_CloudUVScaleOffset", false, 115, 1, NEED_SHADOW },
+	{ "WaterColor_", true, 138, 1, NEED_ALL },
+	{ "DiffuseLightingColor_", true, 144, 1, NEED_DEFAULT },
+	{ "SpecularColor_", true, 145, 1, NEED_DEFAULT },
+	{ "ReflectionColor_", true, 148, 1, NEED_ALL },
+};
+// Without the sun shadow: the sun (direction, colour) is the first of the game's g_DirectLights.
+static const ConstSpec kSunUnshadowed = { "g_DirectLights", false, 52, 2, NEED_ZERO }; // none: unlit by the sun (the sediment material)
+static const int kConstCount = (int)(sizeof(kConsts) / sizeof(kConsts[0]));
+
+struct SamplerSpec
+{
+	const char* name;
+	int reg;
+};
+static const SamplerSpec kSamplers[] = {
+	{ "g_ReflectionSampler", 7 },
+	{ "g_DepthSampler", 8 },
+	{ "g_WorldLightMapSampler", 12 },
+	{ "g_CloudShadowSampler", 14 }, // these two only with the sun shadow
+	{ "g_ShadowSampler", 15 },
+};
+static const int kShadowSamplers = 2; // the last two
+
+// Our constants (PS_Water's c200-c210) and samplers.
+enum
+{
+	kOurConstReg = 200,
+	kOurConstCount = 10,
+	kSamplerScene = 1,
+	kSamplerWaveA = 2,
+	kSamplerWaveB = 3,
+};
+
+struct Remap
+{
+	int from, to, count; // from -1: set to white, -2: to 0
+};
+
+enum
+{
+	LAYOUT_NS = 1, // no sun shadow (PS_WaterNS)
+	LAYOUT_T1 = 2, // one texcoord lower (PS_WaterT1)
+	kLayouts = 4,
+};
+
+struct WaterPs
+{
+	uint32_t hash = 0;
+	int layout = 0;
+	int refl2Reg = -1, reflDistReg = -1; // the lagoon material's far reflection colour and its distance
+	int remapCount = 0;
+	Remap remap[kConstCount + 1];
+};
+
+static CRITICAL_SECTION g_mapLock;
+static std::unordered_map<IDirect3DPixelShader9*, WaterPs> g_waterPs;
+static WaterPs g_cur;          // the water shader bound now (copied at SetPixelShader)
+static bool g_curIsWater = false;
+static LONG g_recognised = 0, g_rejected = 0;
+
+static uint32_t HashCode(const DWORD* code)
+{
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < (1u << 20); i++)
+	{
+		for (int b = 0; b < 4; b++)
+		{
+			h ^= (code[i] >> (8 * b)) & 0xFF;
+			h *= 16777619u;
+		}
+		if (code[i] == 0x0000FFFF)
+			break;
+	}
+	return h;
+}
+
+// The texcoord usage indices a ps_3_0 shader declares as inputs (bit per index).
+static unsigned InputTexcoords(const DWORD* code)
+{
+	unsigned mask = 0;
+	if (!code || (code[0] & 0xFFFF0000) != 0xFFFF0000)
+		return 0;
+	for (size_t i = 1; i < (1u << 18);)
+	{
+		DWORD tok = code[i];
+		if (tok == 0x0000FFFF)
+			break;
+		DWORD op = tok & 0xFFFF;
+		if (op == 0xFFFE) // comment: its length in DWORDs in bits 16-30
+		{
+			i += 1 + ((tok >> 16) & 0x7FFF);
+			continue;
+		}
+		DWORD len = (tok >> 24) & 0x0F; // ps_3_0: instruction length in tokens
+		if (op == 0x1F && len == 2) // dcl usage, register
+		{
+			DWORD usage = code[i + 1], reg = code[i + 2];
+			DWORD regType = ((reg >> 28) & 7) | ((reg >> 8) & 0x18);
+			if (regType == 1 /* input */ && (usage & 0x1F) == 5 /* texcoord */)
+				mask |= 1u << ((usage >> 16) & 0xF);
+		}
+		i += 1 + len;
+	}
+	return mask;
+}
+
+static const core::ShaderConstant* FindConst(const core::ConstantTable& t, const ConstSpec& c)
+{
+	for (const core::ShaderConstant& k : t.constants)
+	{
+		if (k.set != core::RS_FLOAT4)
+			continue;
+		if (c.prefix ? k.name.compare(0, strlen(c.name), c.name) == 0 : k.name == c.name)
+			return &k;
+	}
+	return nullptr;
+}
+
+void Water_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* code)
+{
+	if (!g_enabled || !ps || !code)
+		return;
+	core::ConstantTable t;
+	bool water = core::ReadConstantTable(code, t) && t.Register("g_ReflectionSampler", core::RS_SAMPLER) >= 0 &&
+		t.Register("g_DepthSampler", core::RS_SAMPLER) >= 0;
+	if (water)
+	{
+		ConstSpec wc = { "WaterColor_", true, 0, 1 };
+		water = FindConst(t, wc) != nullptr;
+	}
+	if (!water)
+	{
+		EnterCriticalSection(&g_mapLock);
+		g_waterPs.erase(ps); // an address reused by another shader
+		LeaveCriticalSection(&g_mapLock);
+		return;
+	}
+	WaterPs info;
+	info.hash = HashCode(code);
+	std::string why;
+	const bool shadowed = t.Register("g_ShadowSampler", core::RS_SAMPLER) >= 0;
+	const unsigned tc = InputTexcoords(code);
+	const int lo = (tc & 1u) ? 1 : 2; // the world position's texcoord
+	const unsigned need = (shadowed ? 0x3Fu : 0x1Fu) << lo;
+	info.layout = (shadowed ? 0 : LAYOUT_NS) | (lo == 1 ? LAYOUT_T1 : 0);
+	for (int i = 0; i < (int)(sizeof(kSamplers) / sizeof(kSamplers[0])); i++)
+	{
+		const SamplerSpec& s = kSamplers[i];
+		if (!shadowed && i >= (int)(sizeof(kSamplers) / sizeof(kSamplers[0])) - kShadowSamplers)
+			continue;
+		if (t.Register(s.name, core::RS_SAMPLER) != s.reg)
+		{
+			why = std::string(s.name) + " is not at s" + std::to_string(s.reg);
+			break;
+		}
+	}
+	for (int i = 0; why.empty() && i <= kConstCount; i++)
+	{
+		const ConstSpec& c = i < kConstCount ? kConsts[i] : kSunUnshadowed;
+		if (i == kConstCount ? shadowed : (c.need == NEED_SHADOW && !shadowed))
+			continue;
+		const core::ShaderConstant* k = FindConst(t, c);
+		if (!k && (c.need == NEED_DEFAULT || c.need == NEED_ZERO))
+			info.remap[info.remapCount++] = { c.need == NEED_ZERO ? -2 : -1, c.reg, c.count };
+		else if (!k || k->count < c.count)
+			why = std::string(c.name) + (k ? " is shorter than expected" : " is missing");
+		else if (k->reg != c.reg)
+			info.remap[info.remapCount++] = { k->reg, c.reg, c.count };
+	}
+	{
+		const ConstSpec r2 = { "ReflectionColor2_", true, 0, 1, NEED_ALL }, rd = { "ReflectionColorDistance_", true, 0, 1, NEED_ALL };
+		const core::ShaderConstant *k2 = FindConst(t, r2), *kd = FindConst(t, rd);
+		if (k2 && kd)
+		{
+			info.refl2Reg = k2->reg;
+			info.reflDistReg = kd->reg;
+		}
+	}
+	if (why.empty() && (tc & need) != need)
+		why = "its inputs are not the texcoords of any water vertex shader layout known";
+	EnterCriticalSection(&g_mapLock);
+	if (why.empty())
+		g_waterPs[ps] = info;
+	else
+		g_waterPs.erase(ps);
+	LeaveCriticalSection(&g_mapLock);
+	if (why.empty())
+	{
+		LONG n = InterlockedIncrement(&g_recognised);
+		if (n % 50 == 0)
+			LogInfo("Water: %ld of the game's water shaders recognised so far.", n);
+		if (n <= 10)
+			LogInfo("Water: the game's water shader %08X recognised (%s%s)%s.", info.hash, shadowed ? "sun shadow" : "no sun shadow",
+				lo == 1 ? ", texcoords from 1" : "", info.remapCount ? " (some constants elsewhere or missing: set at its draws)" : "");
+	}
+	else
+	{
+		LONG n = InterlockedIncrement(&g_rejected);
+		if (n <= 10)
+			LogWarn("Water: water shader %08X left as the game's: %s.", info.hash, why.c_str());
+	}
+}
+
+void Water_AfterSetPixelShader(IDirect3DPixelShader9* ps)
+{
+	g_curIsWater = false;
+	if (!g_enabled || !ps)
+		return;
+	EnterCriticalSection(&g_mapLock);
+	auto it = g_waterPs.find(ps);
+	if (it != g_waterPs.end())
+	{
+		g_cur = it->second;
+		g_curIsWater = true;
+	}
+	LeaveCriticalSection(&g_mapLock);
+}
+
+// ---- Wave tiles --------------------------------------------------------------------------------
+
+static Tile g_tileA, g_tileB;
+static LONG g_builtVersion = 0;
+
+static void BuildTiles()
+{
+	LONG v = g_wavesVersion;
+	if (v == g_builtVersion)
+		return;
+	g_builtVersion = v;
+	BuildTiles(g_set.waveSize, g_set.windDirection, g_tileA, g_tileB);
+}
+
+// ---- Device state ------------------------------------------------------------------------------
+
+static const core::DeviceFns& D = core::Orig();
+
+static bool g_canRead = true;
+static bool g_failed = false;
+static bool g_aniso = false; // anisotropic filtering for the wave tiles
+static DWORD g_maxAniso = 1;
+static core::CreateRetry g_retry("Water");
+static core::RenderTarget g_waveA, g_waveB, g_copy;
+static UINT g_w = 0, g_h = 0;
+static D3DFORMAT g_copyFmt = D3DFMT_UNKNOWN;
+static core::PassState g_passState;
+static IDirect3DStateBlock9* g_drawState; // records what the swap changes; captured before, applied after
+static IDirect3DVertexShader9* g_vsFull;
+static IDirect3DPixelShader9* g_psWaves;
+static IDirect3DPixelShader9* g_psDraw; // the "which water draw" debug view
+static IDirect3DPixelShader9* g_psWater[kLayouts][2]; // by layout (LAYOUT_*), without / with SSR
+static IDirect3DVertexDeclaration9* g_decl;
+
+// Per frame.
+static unsigned g_wavesFrame = ~0u; // the frame the tiles were made for
+static bool g_copyValid = false;    // the scene copy is current (no draw into the scene since)
+static bool g_swapped = false;      // this draw is ours: put the state back after it
+static int g_drawsThisFrame = 0, g_drawsLastFrame = 0;
+static bool g_logDraws = true; // the "which water draw" view logs the next frame's draws
+static int g_skipReason = 0;        // why the last water draw was left to the game (status)
+static bool g_firstLogged = false;
+
+static LARGE_INTEGER g_qpf, g_qpc0;
+
+static void InitClock()
+{
+	QueryPerformanceFrequency(&g_qpf);
+	QueryPerformanceCounter(&g_qpc0);
+}
+
+static double Seconds()
+{
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	return (double)(now.QuadPart - g_qpc0.QuadPart) / (double)(g_qpf.QuadPart ? g_qpf.QuadPart : 1);
+}
+
+static void ReleaseTargets()
+{
+	g_waveA.Release();
+	g_waveB.Release();
+	g_copy.Release();
+	g_passState.Release();
+	if (g_drawState)
+		g_drawState->Release();
+	g_drawState = nullptr;
+	g_w = g_h = 0;
+}
+
+static void Fail(const char* what, HRESULT hr)
+{
+	LogWarn("Water disabled: %s (0x%08lX); the game's water is drawn as before.", what, hr);
+	g_failed = true;
+	ReleaseTargets();
+}
+
+void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
+{
+	g_canRead = !(flags & D3DCREATE_PUREDEVICE);
+	if (!g_enabled)
+		return;
+	D3DCAPS9 caps = {};
+	dev->GetDeviceCaps(&caps);
+	if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0))
+	{
+		Fail("the GPU lacks shader model 3", 0);
+		return;
+	}
+	if (caps.MaxPixelShader30InstructionSlots && caps.MaxPixelShader30InstructionSlots < 512)
+	{
+		Fail("the GPU runs too short pixel shaders", 0);
+		return;
+	}
+	g_aniso = (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) != 0 && caps.MaxAnisotropy > 1;
+	g_maxAniso = caps.MaxAnisotropy < 8 ? caps.MaxAnisotropy : 8;
+	// The wave tiles are filtered FP16 render targets with mipmaps.
+	IDirect3D9* d3d = nullptr;
+	D3DDEVICE_CREATION_PARAMETERS cp = {};
+	D3DDISPLAYMODE mode = {};
+	if (SUCCEEDED(dev->GetDirect3D(&d3d)) && d3d)
+	{
+		if (SUCCEEDED(dev->GetCreationParameters(&cp)) && SUCCEEDED(d3d->GetAdapterDisplayMode(cp.AdapterOrdinal, &mode)) &&
+			FAILED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format, D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER,
+				D3DRTYPE_TEXTURE, D3DFMT_A16B16G16R16F)))
+			Fail("the GPU can't filter FP16 render targets", 0);
+		d3d->Release();
+	}
+}
+
+// The state block of everything the swap for a water draw changes: recorded once (the values don't
+// matter), then captured before each swapped draw and applied after it.
+static HRESULT RecordDrawState(IDirect3DDevice9* dev)
+{
+	HRESULT hr = dev->BeginStateBlock();
+	if (FAILED(hr))
+		return hr;
+	D.SetPixelShader(dev, nullptr);
+	static const float zero[4 * 16] = {}; // the longest: kOurConstCount
+	for (const ConstSpec& c : kConsts)
+		dev->SetPixelShaderConstantF(c.reg, zero, c.count);
+	static_assert(kOurConstCount <= 16, "zero is too short");
+	dev->SetPixelShaderConstantF(kOurConstReg, zero, kOurConstCount);
+	for (DWORD s = kSamplerScene; s <= kSamplerWaveB; s++)
+	{
+		D.SetTexture(dev, s, nullptr);
+		static const D3DSAMPLERSTATETYPE kStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER,
+			D3DSAMP_MIPFILTER, D3DSAMP_MAXANISOTROPY, D3DSAMP_MIPMAPLODBIAS, D3DSAMP_MAXMIPLEVEL, D3DSAMP_SRGBTEXTURE };
+		for (D3DSAMPLERSTATETYPE t : kStates)
+			D.SetSamplerState(dev, s, t, 0);
+	}
+	static const D3DRENDERSTATETYPE kRs[] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
+		D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZWRITEENABLE };
+	for (D3DRENDERSTATETYPE r : kRs)
+		dev->SetRenderState(r, 0);
+	return dev->EndStateBlock(&g_drawState);
+}
+
+static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT sceneFmt)
+{
+	if (g_failed)
+		return false;
+	HRESULT hr = S_OK;
+	if (!g_vsFull)
+	{
+		static const DWORD* const kCode[kLayouts][2] = {
+			{ kWaterPs, kWaterSsrPs },
+			{ kWaterNsPs, kWaterNsSsrPs },
+			{ kWaterT1Ps, kWaterT1SsrPs },
+			{ kWaterT1NsPs, kWaterT1NsSsrPs },
+		};
+		bool ok = SUCCEEDED(hr = D.CreateVertexShader(dev, kWaterFullscreenVs, &g_vsFull)) && SUCCEEDED(hr = D.CreatePixelShader(dev, kWaterWavesPs, &g_psWaves)) &&
+			SUCCEEDED(hr = D.CreatePixelShader(dev, kWaterDrawPs, &g_psDraw));
+		for (int l = 0; ok && l < kLayouts; l++)
+			for (int v = 0; ok && v < 2; v++)
+				ok = SUCCEEDED(hr = D.CreatePixelShader(dev, kCode[l][v], &g_psWater[l][v]));
+		if (!ok || !(g_decl = core::FullscreenDecl(dev)))
+		{
+			Fail("could not create its shaders", hr);
+			return false;
+		}
+	}
+	if (g_copy.tex && g_w == w && g_h == h && g_copyFmt == sceneFmt)
+		return true;
+	if (!g_retry.Due())
+		return false;
+	ReleaseTargets();
+	const char* what = nullptr;
+	if (FAILED(hr = g_waveA.Create(dev, kTileSize, kTileSize, D3DFMT_A16B16G16R16F, kTileLevels)) ||
+		FAILED(hr = g_waveB.Create(dev, kTileSize, kTileSize, D3DFMT_A16B16G16R16F, kTileLevels)) || FAILED(hr = g_copy.Create(dev, w, h, sceneFmt)))
+		what = "could not create its render targets";
+	else if (FAILED(hr = g_passState.Create(dev)))
+		what = "could not create a state block";
+	else if (FAILED(hr = RecordDrawState(dev)) || !g_drawState)
+		what = "could not record its draw state";
+	if (what)
+	{
+		ReleaseTargets();
+		g_retry.Failed(what, FAILED(hr) ? hr : E_FAIL);
+		return false;
+	}
+	g_retry.Succeeded();
+	g_w = w;
+	g_h = h;
+	g_copyFmt = sceneFmt;
+	g_wavesFrame = ~0u;
+	LogInfo("Water: targets created for %ux%u (wave tiles %u px with mipmaps, %s filtered).", w, h, (unsigned)kTileSize,
+		g_aniso ? "anisotropically" : "trilinear");
+	return true;
+}
+
+// ---- The passes: wave tiles and the scene copy ---------------------------------------------------
+
+static void DrawTile(IDirect3DDevice9* dev, core::RenderTarget& rt, const Tile& t, double time)
+{
+	// Every mip level drawn from the waves, filtered for it (waves.h LevelConstants), not shrunk from
+	// the level above: StretchRect's filtering is the driver's, and a level made from point samples
+	// of the waves above it holds a pattern that pulses as they run (it showed along the far edges of
+	// the water, where the coarsest levels are used).
+	for (UINT l = 0; l < kTileLevels; l++)
+	{
+		float c0[4], c[kWaves][4];
+		LevelConstants(t, (int)l, time, c0, c);
+		dev->SetPixelShaderConstantF(0, c0, 1);
+		dev->SetPixelShaderConstantF(8, c[0], kWaves);
+		IDirect3DSurface9* level = nullptr;
+		if (FAILED(rt.tex->GetSurfaceLevel(l, &level)))
+			break;
+		core::SetTarget(dev, level, kTileSize >> l, kTileSize >> l);
+		core::DrawFullscreen(dev);
+		level->Release();
+	}
+}
+
+static void MakeTiles(IDirect3DDevice9* dev)
+{
+	BuildTiles();
+	const double time = Seconds() * g_set.waveSpeed;
+	g_passState.Save(dev);
+	g_passState.BeginPasses(dev, g_decl, g_vsFull);
+	dev->SetPixelShader(g_psWaves);
+	DrawTile(dev, g_waveA, g_tileA, time);
+	DrawTile(dev, g_waveB, g_tileB, time);
+	g_passState.Restore(dev);
+}
+
+// ---- The swap ----------------------------------------------------------------------------------
+
+static void SetWaveSampler(IDirect3DDevice9* dev, DWORD s)
+{
+	D.SetSamplerState(dev, s, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+	D.SetSamplerState(dev, s, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+	D.SetSamplerState(dev, s, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+	D.SetSamplerState(dev, s, D3DSAMP_MINFILTER, g_aniso ? D3DTEXF_ANISOTROPIC : D3DTEXF_LINEAR);
+	D.SetSamplerState(dev, s, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+	D.SetSamplerState(dev, s, D3DSAMP_MAXANISOTROPY, g_aniso ? g_maxAniso : 1);
+	D.SetSamplerState(dev, s, D3DSAMP_MIPMAPLODBIAS, 0);
+	D.SetSamplerState(dev, s, D3DSAMP_MAXMIPLEVEL, 0);
+	D.SetSamplerState(dev, s, D3DSAMP_SRGBTEXTURE, FALSE);
+}
+
+// How much it's night, 0-1: from the game's clock (full from 21:00 to 5:00, none from 7:00 to 19:00,
+// smoothly in between). Where the clock can't be read, from the light falling on a level surface
+// (the ambient cube's top face and the sun's colour times its height, at c28 and c52-53, where the
+// swap has put them): full below 0.05, none above 0.4.
+static float Night(IDirect3DDevice9* dev)
+{
+	const float h = core::TimeOfDay_Hour();
+	float n;
+	if (h >= 0.0f)
+	{
+		const float x = h < 12.0f ? (7.0f - h) / 2.0f : (h - 19.0f) / 2.0f;
+		n = Clamp(x, 0.0f, 1.0f);
+	}
+	else
+	{
+		float amb[4] = {}, sun[2][4] = {};
+		dev->GetPixelShaderConstantF(28, amb, 1);
+		dev->GetPixelShaderConstantF(52, sun[0], 2);
+		const float lum[3] = { 0.2126f, 0.7152f, 0.0722f };
+		float level = 0.0f;
+		for (int k = 0; k < 3; k++)
+			level += lum[k] * (amb[k] * amb[3] + sun[1][k] * Clamp(sun[0][2], 0.0f, 1.0f));
+		n = Clamp((0.4f - level) / 0.35f, 0.0f, 1.0f);
+	}
+	return n * n * (3.0f - 2.0f * n);
+}
+
+// The plain water material's water colour's luminance (0.07 0.09 0.07): the lagoon material's is brought down to it.
+static const float kPlainWaterLum = 0.08f;
+
+static void Swap(IDirect3DDevice9* dev)
+{
+	g_drawState->Capture();
+	// A variant's constants where PS_Water reads them: read them all before writing any.
+	float moved[kConstCount + 1][6][4];
+	for (int i = 0; i < g_cur.remapCount; i++)
+	{
+		if (g_cur.remap[i].from >= 0)
+			dev->GetPixelShaderConstantF(g_cur.remap[i].from, moved[i][0], g_cur.remap[i].count);
+		else
+			for (int r = 0; r < g_cur.remap[i].count; r++)
+				for (int k = 0; k < 4; k++)
+					moved[i][r][k] = g_cur.remap[i].from == -1 ? 1.0f : 0.0f;
+	}
+	for (int i = 0; i < g_cur.remapCount; i++)
+		dev->SetPixelShaderConstantF(g_cur.remap[i].to, moved[i][0], g_cur.remap[i].count);
+
+	const float kPi = 3.14159265f;
+	const float a = kSwellAngle * kPi / 180.0f;
+	const float s = g_set.waveSize;
+	// Extinction per metre relative to clarity: red goes first, green last (canal and lagoon water
+	// is green-blue); 1 / clarity scales it, so at the clarity distance green is down to 1 / e.
+	// The tint's hue (not its brightness: the tint over its mean) divides it, so a channel tinted up
+	// is absorbed less and what's seen through deep water takes the same hue as the water body (the
+	// game's colour times the tint). At tint 1, 1, 1 it divides by exactly 1.
+	// The colour multipliers: the tint, then saturation and brightness of the tinted colour, made
+	// here from the game's colour (c138, where the copy above put it) as multipliers of it. At tint,
+	// saturation and brightness 1 they are exactly the tint.
+	float tint[3];
+	{
+		float wc[4] = {};
+		dev->GetPixelShaderConstantF(138, wc, 1);
+		float col[3], lum = 0.0f;
+		for (int k = 0; k < 3; k++)
+		{
+			col[k] = wc[k] * g_set.tint[k];
+			lum += col[k] * (k == 0 ? 0.2126f : k == 1 ? 0.7152f : 0.0722f);
+		}
+		for (int k = 0; k < 3; k++)
+		{
+			const float out = (lum + (col[k] - lum) * g_set.saturation) * g_set.brightness;
+			// A channel the game's colour lacks can't be multiplied up: it keeps the tint (times the brightness).
+			tint[k] = wc[k] > 1e-4f ? (out > 0.0f ? out : 0.0f) / wc[k] : g_set.tint[k] * g_set.brightness;
+		}
+		// The lagoon material (Venice and others: the one with a far reflection colour) has a water
+		// colour ~3.5x brighter (0.16 0.25 0.20) than the plain one's (0.07 0.09 0.07): its shader draws
+		// the water near opaque and uses the colour differently. As the water body's colour it glows, so
+		// it's brought down to the plain material's brightness (luminance ~0.08), its hue kept.
+		if (g_cur.refl2Reg >= 0)
+		{
+			const float wl = wc[0] * 0.2126f + wc[1] * 0.7152f + wc[2] * 0.0722f;
+			const float scale = wl > kPlainWaterLum ? kPlainWaterLum / wl : 1.0f;
+			for (int k = 0; k < 3; k++)
+				tint[k] *= scale;
+		}
+	}
+	const float tintMean = (tint[0] + tint[1] + tint[2]) / 3.0f;
+	float hue[3];
+	for (int k = 0; k < 3; k++)
+		hue[k] = tintMean > 1e-3f ? Clamp(tint[k] / tintMean, 0.05f, 3.0f) : 1.0f;
+	// The far reflection colour: the lagoon material's (c152 / c154, which the copies above don't
+	// touch), else the one reflection colour (c148, where the copies above put it).
+	float refl2[4] = {}, reflDist[4] = {};
+	if (g_cur.refl2Reg >= 0)
+	{
+		dev->GetPixelShaderConstantF(g_cur.refl2Reg, refl2, 1);
+		dev->GetPixelShaderConstantF(g_cur.reflDistReg, reflDist, 1);
+		refl2[3] = reflDist[0] > 1.0f ? 1.0f / reflDist[0] : 0.0f;
+	}
+	else
+	{
+		dev->GetPixelShaderConstantF(148, refl2, 1);
+		refl2[3] = 0.0f;
+	}
+	// Night (0-1, Night()): the water's own light and its reflection lifted by the settings.
+	const float night = Night(dev);
+	// Screen-space reflections: traced up to 2 km (or off the screen); a hit is up to 0.3 m (and 2% of the depth, and the step) behind
+	// what the depth buffer shows.
+	const float c[kOurConstCount][4] = {
+		{ 1.0f / g_tileA.size, 1.0f / (g_tileA.size * kSwellScale), 1.0f / g_tileB.size, 1.0f },
+		{ cosf(a), sinf(a), kSwellWeight, g_set.waveStrength },
+		{ 1.0f / g_set.clarity, g_set.refraction, g_set.reflectionDistortion, g_set.sunGlints },
+		{ 0.12f * s, 0.35f * s, g_set.shoreFoam, (float)g_set.debugView },
+		{ 0.0004f, 0.0003f, 40.0f, 1.0f / g_set.distortionFade },
+		{ 2.4f / hue[0], 1.0f / hue[1], 1.15f / hue[2], g_set.waveFresnel },
+		{ tint[0], tint[1], tint[2], core::Location_WaterLevel() },
+		{ 1.0f + g_set.nightBrightness * night, 1.0f + g_set.nightReflections * night, night, g_set.reflectionStrength },
+		{ g_set.ssr, 2000.0f, 0.3f, 0.02f },
+		{ refl2[0], refl2[1], refl2[2], refl2[3] },
+	};
+	dev->SetPixelShaderConstantF(kOurConstReg, c[0], kOurConstCount);
+
+	D.SetTexture(dev, kSamplerScene, g_copy.tex);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_MIPMAPLODBIAS, 0);
+	D.SetSamplerState(dev, kSamplerScene, D3DSAMP_SRGBTEXTURE, FALSE);
+	D.SetTexture(dev, kSamplerWaveA, g_waveA.tex);
+	SetWaveSampler(dev, kSamplerWaveA);
+	D.SetTexture(dev, kSamplerWaveB, g_waveB.tex);
+	SetWaveSampler(dev, kSamplerWaveB);
+
+	// Blended over the straight view of what's under it only at the soft edge (alpha); everywhere
+	// else PS_Water's colour already holds what shows through.
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+	dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	// No depth writes. The game's water writes depth, so where two water meshes overlap (a lagoon's
+	// far plane under its detailed near pieces, crossing them at a slight angle, each bobbed by its
+	// vertex shader out of step with the other) the one in front wins pixel by pixel, and the winner
+	// changes as they bob: one surface poking up and down through the other. The game's water shades
+	// both alike so that never shows; PS_Water's don't quite match. Without depth, each water draw
+	// covers the ones before (the near pieces come after the far plane). Nothing after the water
+	// reads its depth: what's drawn later is tested against the opaque scene only, and the depth
+	// that effects read is the z/w target (no water).
+	dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+	// Debug views 1-4 are in the shaders without SSR only (the SSR ones are at the instruction limit).
+	const bool ssr = g_set.ssr > 0.0f && (g_set.debugView == 0 || g_set.debugView == 5);
+	D.SetPixelShader(dev, g_psWater[g_cur.layout][ssr ? 1 : 0]);
+	g_swapped = true;
+	if (g_set.debugView == kDebugViewDraws)
+	{
+		static const float kDrawColours[8][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 1, 1, 0, 1 }, { 1, 0, 1, 1 }, { 0, 1, 1, 1 },
+			{ 1, 0.5f, 0, 1 }, { 1, 1, 1, 1 } };
+		dev->SetPixelShaderConstantF(kOurConstReg + 6, kDrawColours[g_drawsThisFrame % 8], 1);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		D.SetPixelShader(dev, g_psDraw);
+	}
+	// The "which water draw" debug view: the first frame drawn with it logs each water draw, so two
+	// water surfaces meeting can be told apart (their shader and material colours).
+	if (g_set.debugView == kDebugViewDraws && g_logDraws)
+	{
+		float wc[4] = {}, rc[4] = {};
+		dev->GetPixelShaderConstantF(138, wc, 1);
+		dev->GetPixelShaderConstantF(148, rc, 1);
+		static const char* const kColours[] = { "red", "green", "blue", "yellow", "magenta", "cyan", "orange", "white" };
+		LogInfo("Water draw %d (%s): shader %08X, layout %d, %s; water colour %.3f %.3f %.3f, reflection colour %.3f %.3f %.3f, far "
+				"reflection colour %.3f %.3f %.3f at %.0f m.",
+			g_drawsThisFrame, kColours[g_drawsThisFrame % 8], g_cur.hash, g_cur.layout, (g_cur.layout & LAYOUT_NS) ? "no sun shadow" : "sun shadow",
+			(double)wc[0], (double)wc[1], (double)wc[2], (double)rc[0], (double)rc[1], (double)rc[2], (double)refl2[0], (double)refl2[1],
+			(double)refl2[2], refl2[3] > 0.0f ? (double)(1.0f / refl2[3]) : 0.0);
+	}
+}
+
+void Water_BeforeDraw(IDirect3DDevice9* dev)
+{
+	if (!g_enabled)
+		return;
+	const core::SceneState& S = core::Scene();
+	if (!g_curIsWater)
+	{
+		// Something else drawn into the scene: the copy no longer shows what's under the next water.
+		if (g_copyValid && S.rt0 == S.sceneColour)
+			g_copyValid = false;
+		return;
+	}
+	g_skipReason = 0;
+	if (!g_set.on)
+		return;
+	if (!g_canRead || S.pureDevice)
+		g_skipReason = 1;
+	else if (g_failed)
+		g_skipReason = 2;
+	else if (!S.passSeen || !S.sceneColour || S.rt0 != S.sceneColour || !S.sceneColourTexture)
+		g_skipReason = 3; // not into this frame's scene (another pass, the reflection, a menu preview)
+	else if (core::Scene_MsaaRecently())
+		g_skipReason = 4;
+	if (g_skipReason)
+		return;
+	D3DSURFACE_DESC sd = {};
+	if (FAILED(S.sceneColour->GetDesc(&sd)) || sd.MultiSampleType != D3DMULTISAMPLE_NONE)
+	{
+		g_skipReason = 4;
+		return;
+	}
+	if (!EnsureResources(dev, sd.Width, sd.Height, sd.Format))
+	{
+		g_skipReason = g_failed ? 2 : 5;
+		return;
+	}
+	const bool tiles = g_wavesFrame != S.frame, copy = !g_copyValid;
+	if (tiles || copy)
+		core::GpuTimer_Begin(dev, core::GT_WATER);
+	if (tiles)
+	{
+		MakeTiles(dev);
+		g_wavesFrame = S.frame;
+	}
+	if (copy)
+	{
+		D.StretchRect(dev, S.sceneColour, nullptr, g_copy.surf, nullptr, D3DTEXF_POINT);
+		g_copyValid = true;
+	}
+	if (tiles || copy)
+		core::GpuTimer_End(core::GT_WATER);
+	Swap(dev);
+	g_drawsThisFrame++;
+	if (!g_firstLogged)
+	{
+		g_firstLogged = true;
+		LogInfo("Water: first water drawn (shader %08X).", g_cur.hash);
+	}
+}
+
+void Water_AfterDraw(IDirect3DDevice9* dev)
+{
+	(void)dev;
+	if (!g_swapped)
+		return;
+	g_swapped = false;
+	g_drawState->Apply();
+}
+
+void Water_OnPresent(IDirect3DDevice9*)
+{
+	if (!g_enabled)
+		return;
+	g_drawsLastFrame = g_drawsThisFrame;
+	if (g_set.debugView != kDebugViewDraws)
+		g_logDraws = true; // log again the next time the view is chosen
+	else if (g_drawsThisFrame > 0 && g_logDraws)
+	{
+		g_logDraws = false;
+		LogInfo("Water: %d water draws this frame (the \"which water draw\" debug view).", g_drawsThisFrame);
+	}
+	g_drawsThisFrame = 0;
+	g_copyValid = false;
+	UpdateLocation();
+}
+
+void Water_OnLostDevice()
+{
+	ReleaseTargets();
+	g_retry.Reset();
+	g_copyValid = false;
+	g_swapped = false;
+	g_wavesFrame = ~0u;
+}
+
+const char* Water_Status()
+{
+	static char buf[96];
+	if (!g_enabled)
+		return "disabled in the ini";
+	if (!g_canRead)
+		return "unavailable: pure device";
+	if (g_failed)
+		return "unavailable (see AC2ShadowOverhaul.log)";
+	if (!g_set.on)
+		return "off (the game's water)";
+	if (g_retry.Waiting())
+		return "waiting: could not create its textures, trying again";
+	if (g_recognised == 0)
+		return g_rejected ? "the game's water shader has an unknown layout (see the log)" : "waiting for the game's water shader";
+	if (g_drawsLastFrame > 0)
+	{
+		snprintf(buf, sizeof(buf), "working (%d water draw%s)", g_drawsLastFrame, g_drawsLastFrame == 1 ? "" : "s");
+		return buf;
+	}
+	if (g_skipReason == 4)
+		return "not working: the game's anti-aliasing (MSAA) is on";
+	return "no water in view";
+}
+
+static struct Startup
+{
+	Startup()
+	{
+		InitializeCriticalSection(&g_mapLock);
+		InitClock();
+	}
+} g_startup;
+
+} // namespace water

@@ -1,4 +1,4 @@
-// In-game menu: live tuning of the SSGI settings ([Menu] SSGIMenuKey, default F3). A status line
+// In-game menu: live tuning of the SSGI settings (opened from the main menu). A status line
 // shows whether the passes are running (their GPU cost is in the frame times list, # key). The
 // keys, drawing and saving are the shared menu engine's (core/menu.h).
 
@@ -31,7 +31,7 @@ const core::MenuItem kItems[GS_COUNT] = {
 	{ "History clamp", "SSGI", "HistoryClamp", true },
 	{ "Trace resolution", "SSGI", "QuarterResTrace", true },
 };
-const core::MenuDef kDef = { core::MENU_SSGI, "AC2 Shadow Overhaul - SSGI", "SSGI menu", "SSGIMenuKey", VK_F3, kItems, GS_COUNT, false, true };
+const core::MenuDef kDef = { core::MENU_SSGI, "AC2 Shadow Overhaul - SSGI", "SSGI menu", "SSGI settings", kItems, GS_COUNT, false, true };
 
 // How each value is shown and saved.
 const struct

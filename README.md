@@ -2,8 +2,8 @@
 
 A graphics overhaul for **Assassin's Creed II** (the UPlay / Ubisoft Connect `AssassinsCreedIIGame.exe`):
 longer and softer sun shadows, ambient occlusion and contact shadows, bounce light (SSGI),
-volumetric fog with god rays and sun shafts, temporal anti-aliasing and camera motion blur. All of
-it is one plugin, `AC2ShadowOverhaul.asi`, and every effect works inside the game's own renderer
+volumetric fog with god rays and sun shafts, realistic water, temporal anti-aliasing and camera
+motion blur. All of it is one plugin, `AC2ShadowOverhaul.asi`, and every effect works inside the game's own renderer
 rather than as a post-process filter on top of it.
 
 Assassin's Creed II cuts its shadows off a short distance from the camera. Parts of buildings only
@@ -42,7 +42,7 @@ lighting effects the 2009 renderer never had.
 - **Surface normals.** Ambient occlusion, contact shadows and SSGI read each surface's own normal
   as the game lights it, normal map detail included, which the game's shaders now pass along with
   their lighting; where a shader doesn't, or the normal doesn't fit the surface the depth shows, the
-  normal worked out from the depth is used, as before. `ShadingNormals` in the F9 menu switches it
+  normal worked out from the depth is used, as before. `ShadingNormals` in the Shadows & AO menu switches it
   for comparison.
 - **Bounce light (SSGI).** Light bounces off lit surfaces onto nearby ones: a sunlit wall brightens
   the street in front of it, red cloth tints the floor next to it, and courtyards fill with reflected
@@ -65,6 +65,37 @@ lighting effects the 2009 renderer never had.
   into wisps.
 - **Sun shafts.** Light streaks from the bright sky around the sun when it is partly hidden behind
   buildings, trees or clouds.
+
+### Water
+
+- **Realistic water.** The canals, rivers and lagoon get a new water shader in place of the game's
+  flat tinted plane:
+  - **Refraction.** What's under the surface (canal walls, steps, the bottom, the legs of a jetty) is
+    seen through the water and bent by the waves, more through deep water than shallow. Nothing
+    above the water is ever pulled into it.
+  - **Depth and colour.** Light is absorbed along its path through the water, red first, so shallow
+    water near the walls stays clear and deep water fades to murky green-blue. `Clarity` sets how
+    many metres you can see into it, and the water's own colour comes from the game's material for
+    each place.
+  - **Waves.** Animated waves, from ripples of a few centimetres to waves several metres long, each
+    moving at the real speed for its size. They run mostly with the wind, and some bounce back off
+    the canal walls. Their size, strength, speed and direction are settings.
+  - **Reflections and glints.** The game's own mirror reflection of the buildings is bent by the
+    waves and blended in by viewing angle (Fresnel). Sun glints sparkle up close and spread into a
+    soft glare on distant water instead of flickering. Both use the game's sun, shadows and cloud
+    shadows.
+  - **The finishing touches.** A thin line of foam where the water meets walls and steps, the edges
+    blended softly into what's under them, and the game's fog over it all.
+  - **Screen-space reflections.** On top of the game's mirror reflection, which leaves out a lot of
+    detail, what is on screen (posts, boats, people, the fronts of buildings) is reflected too.
+    Where the screen has nothing to reflect, the game's reflection shows.
+  - **Night brightness and tint.** At night (by the game's clock) the water's own light and its
+    reflections can be lifted separately (realistic water is nearly black at night) without changing
+    it by day, and red, green and blue controls shift its hue.
+- **Settings per location.** Florence, Tuscany, Monteriggioni, Romagna, Venice, the Apennines and
+  Rome each have their own water settings (`[Water.Venice]` and so on in the ini; anything they
+  leave out comes from `[Water]`). The Water menu shows and changes the settings of the location you
+  are in, and can switch to another location's to tune it from anywhere.
 
 ### Anti-aliasing
 
@@ -89,7 +120,7 @@ lighting effects the 2009 renderer never had.
 
 ### Everything
 
-- **Live tuning.** Five in-game menus (see below) change every setting on the fly; changes are
+- **Live tuning.** Six in-game menus (see below) change every setting on the fly; changes are
   saved to the ini.
 - **MSAA warning.** The screen-space effects can't work while the game's own anti-aliasing (MSAA) is
   on. If it is, a red warning on screen names the effects that are switched off because of it.
@@ -149,49 +180,61 @@ are being skipped; lower `ShadowCasterDistanceScale` / `DetailDrawDistanceScale`
 
 ## In-game menus
 
-Each group of effects has its own menu, drawn in the top-right corner. Only one is open at a time:
-opening one closes the other.
+**F1** (`[Menu] MainMenuKey`, rebindable; 0 = no menus) opens the main menu in the top-right corner,
+a list of the feature menus. Select one and press Enter to open it; 0 (Back) goes back to the list,
+and on the list itself closes it. `[Menu] StartVisible=1` shows the list at start. F1 closes everything from anywhere.
 
-| Key | Menu | Ini key (`[Menu]`) |
-|---|---|---|
-| F9 | Shadows & AO: shadow distances, soft shadows, ambient occlusion, contact shadows | `MenuKey` |
-| F3 | SSGI (with a status line saying whether it is working) | `SSGIMenuKey` |
-| F11 | Volumetrics: fog and sun shafts | `VolumetricsMenuKey` |
-| F1 | TAA (with a status line saying whether it is working) | `TAAMenuKey` |
-| F6 | Motion blur (with a status line) | `MotionBlurMenuKey` |
+| Main menu entry | Settings |
+|---|---|
+| Shadows & AO settings | shadow distances, soft shadows, ambient occlusion, contact shadows |
+| SSGI settings | SSGI (with a status line saying whether it is working) |
+| Volumetrics settings | fog and sun shafts |
+| TAA settings | TAA (with a status line saying whether it is working) |
+| Motion blur settings | motion blur (with a status line) |
+| Water settings | water (with a status line) |
+
+The old per-menu keys (`MenuKey`, `SSGIMenuKey`, ...) are no longer used; every setting the menus
+change stays in the same ini section and key as before, so existing setups carry over.
 
 **F5** (`[Menu] AllEffectsKey`) switches every effect off and back on at once, for a quick comparison
-with the vanilla game: shadows, AO, contact shadows, SSGI, the volumetrics, TAA and motion blur. Turning them back on
+with the vanilla game: shadows, AO, contact shadows, SSGI, the volumetrics, TAA, motion blur and the water. Turning them back on
 restores whatever was on before, and it isn't saved. While everything is off a small note says so in
 the top-left corner.
 
 **#** (`[Menu] FrameTimesKey`, 0xDE: the `#` key on a UK keyboard, `'` on a US one) shows or hides a
 list in the top-left corner of the GPU time each running effect takes (AO + contact shadows, SSGI,
-volumetrics, TAA, motion blur), their total, and the whole frame's time for scale. Whether it is
+volumetrics, TAA, motion blur, the water's wave textures and scene copy), their total, and the whole frame's time for scale. Whether it is
 shown is saved (`[Debug] ShowFrameTimes`, off by default), and the GPU times are measured only while
 it is shown. It measures the passes the effects add, not the extra work inside the game's own shaders
-(soft shadow filtering, the bigger shadow maps).
+(soft shadow filtering, the bigger shadow maps, the water shader itself).
 
-The menu keys, F5 and # are the only keys the mod uses while every menu is hidden.
+F1, F5 and # are the only keys the mod uses while every menu is hidden.
 
 | Key | Action (while a menu is shown) |
 |---|---|
-| Up / Down | select a setting |
-| 1-9, 0 | jump to the first ten settings |
-| Left / Right | change the selected setting (hold to repeat) |
-| the menu's key | hide the menu |
+| Up / Down | select a feature or setting |
+| 1-9 | jump to the first nine |
+| Enter (or Right) | main menu: open the selected feature's menu |
+| Left / Right | feature menu: change the selected setting (hold to repeat) |
+| 0 | back to the main menu / close the main menu |
+| F1 | close |
 
-While a menu is open the arrow keys go to the menu only; the game doesn't see them.
+While a menu is open the arrow keys and Enter go to the menu only; the game doesn't see them.
 
 Every change applies at once and is saved to the ini a second later. The exceptions are the two
-comparison switches, which aren't saved: "All shadow effects" in the F9 menu switches the shadow
+comparison switches, which aren't saved: "All shadow effects" in the Shadows & AO menu switches the shadow
 tweaks, soft shadows, ambient occlusion and contact shadows off and back on for a quick comparison
-with vanilla, and "All volumetric effects" in the F11 menu does the same for the fog and shafts.
+with vanilla, and "All volumetric effects" in the Volumetrics menu does the same for the fog and shafts.
 Soft shadow width 0 is the game's own filter; contact hardening only applies while soft shadows are
 on, and a change to its penumbra or widths rebuilds the shadow shaders a moment after the last key
-press (a short hitch). With `[Debug] FrameDump=1` the last entry of the F9
+press (a short hitch). With `[Debug] FrameDump=1` the last entry of the Shadows & AO
 menu, "Frame dump", writes a frame dump (diagnostic); `[Debug] FrameDumpKey` can also give it a
 hotkey for debugging (off by default).
+
+`[Debug] TimeOfDay=1` turns on a time of day control for debugging (off by default): F8 switches
+between a forced day (12:00) and a forced night (00:00), and holding `[` or `]` moves the hour back or
+forward (2 hours a second), with the hour shown in the bottom-left corner. The forced hour is kept
+until the game is restarted. With it off the keys do nothing and nothing is shown.
 
 ## Troubleshooting
 
@@ -225,8 +268,9 @@ This writes `dist/scripts/AC2ShadowOverhaul.asi` (+ ini).
 `tests/run_tests.sh [path-to-llvm-mingw/bin]` builds the mod once and runs all the offline tests,
 which need neither the game nor a GPU, and exits non-zero if any check fails: end-to-end tests that
 load the built .asi into a fake `AssassinsCreedIIGame.exe` over a mock `d3d9.dll` (`tests/mockd3d`)
-for the shadows and AO, SSGI (`tests/ssgi`), the volumetrics (`tests/vol`), TAA (`tests/taa`) and
-motion blur (`tests/mb`),
+for the shadows and AO, SSGI (`tests/ssgi`), the volumetrics (`tests/vol`), TAA (`tests/taa`),
+motion blur (`tests/mb`) and the water (`tests/water`, with the game's water shader from a frame dump
+in `re/shaders/water`),
 each alone and with every effect on, plus a combined test (`tests/combined_test.cpp`: the frame order
 of all effects, one menu at a time, MSAA, refusal next to an old plugin); the effects' shaders run on
 Windows' software renderer (WARP) over synthetic scenes; unit tests of the shared core (`tests/core`:
@@ -234,7 +278,7 @@ camera maths, shader constant tables, the menu engine) and of the vertex shader 
 have exported shaders (`re/shaders/dump`, `re/shaders/vs`), tests that run the soft shadow, AO, SSGI,
 and TAA rewriters over real game shaders. After editing an effect's HLSL (`src/shaders/ao.hlsl`,
 `src/ssgi/shaders/ssgi.hlsl`, `src/vol/shaders/volumetrics.hlsl`, `src/taa/shaders/taa.hlsl`,
-`src/mb/shaders/motionblur.hlsl`),
+`src/mb/shaders/motionblur.hlsl`, `src/water/shaders/water.hlsl`),
 regenerate its `shaders_gen.h` with `tools/gen_shaders.c` (instructions at its top). See the comments
 at the top of each file in `tests/` for the others.
 
@@ -262,10 +306,10 @@ generate yourself from your own copy of the game; none of the game's code or dat
 - `src/framedump.cpp` hooks D3D9 (through `Direct3DCreate9`, so it works under ReShade) to rewrite
   shaders as they are created and to produce the frame dump. It feeds every device call to the
   effects through `src/features.cpp` (SSGI in `src/ssgi`, volumetrics in `src/vol`, TAA in `src/taa`,
-  motion blur in `src/mb`).
+  motion blur in `src/mb`, water in `src/water`).
 - `src/core` is what the effects share: shader constant tables (`shaderinfo`), the camera and its
   reprojection maths (`camera`), the main-pass and per-frame camera tracker (`scene`), the menu
-  engine behind all five menus (`menu`), the fullscreen-pass plumbing (`fxpass`), and the half-res
+  engine behind all six menus (`menu`), the fullscreen-pass plumbing (`fxpass`), and the half-res
   normals and depth that AO and SSGI both read, made once per frame (`geoprep`).
 - Volumetrics (`src/vol`) read the camera, the sun shadow atlas's light-space matrix and cascade
   layout, the sun and the fog colour from the opaque draws' shader constants. After the sky they ray
@@ -280,6 +324,15 @@ generate yourself from your own copy of the game; none of the game's code or dat
   pixel's motion is reprojected from the z/w target with last frame's camera (and faded out over
   the first metres of depth, where the followed figure is), then a tile-max / neighbour-max
   reconstruction filter (with jittered tile lookups and split sampling) blurs the scene colour.
+- Water (`src/water`) recognises the game's water pixel shader by its constant table when it is
+  created. At each of its draws it swaps in `PS_Water` (`src/water/shaders/water.hlsl`), which takes
+  the same vertex shader outputs and reads the game's own constants and textures: the planar
+  reflection, the z/w target, the shadow atlas, cloud shadows and the world lightmap. Before the first
+  water draw of a frame it copies the scene colour (for the refraction) and draws two 256 x 256
+  wave tiles. Each tile is a sum of 28 directional waves whose wave vectors are whole numbers of
+  cycles across it, so it tiles, with their phases of the frame, and it is mipmapped so the slope
+  variance widens the sun's highlight in the distance. Everything the swap changes is put back after
+  the draw through a recorded state block.
 - `src/crashlog.cpp` logs the faulting address, stack and address-space use when the game crashes.
 
 ## Disclaimer

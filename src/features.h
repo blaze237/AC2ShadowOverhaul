@@ -7,6 +7,8 @@
 //   end of the opaque pass:  the half-res normals + depth AO and SSGI share (core/geoprep.h, once),
 //                            ambient occlusion + contact shadows, then SSGI (traces the AO'd image)
 //   after the sky:           volumetric fog + sun shafts
+//   at each water draw:      the water's wave tiles and scene copy, then its shader swapped in (and
+//                            the swapped state put back after the draw)
 //   first read of the scene: TAA resolve (so everything above is anti-aliased), then the camera
 //                            motion blur on the anti-aliased image
 //
@@ -72,6 +74,7 @@ void Fx_AfterSetTexture(DWORD stage, IDirect3DBaseTexture9* tex);
 DWORD Fx_SamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value); // value to pass on
 void Fx_AfterVertexConstants(IDirect3DDevice9* dev, UINT start, UINT count);
 void Fx_BeforeDraw(IDirect3DDevice9* dev);
+void Fx_AfterDraw(IDirect3DDevice9* dev); // after the game's draw (the water puts back what it swapped)
 void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps);
 

@@ -340,7 +340,9 @@ int main(int argc, char** argv)
 		frame(vp1);
 		g_keys[VK_RIGHT] = false;
 		CHECK(E2E_LogCount("Menu: ") == changes, "menu: hidden, but it reacted to the Right arrow");
-		menuKey(VK_F3, "SSGI menu shown");
+		menuKey(VK_F1, "Main menu shown");
+		tap('2'); // SSGI, the second entry
+		menuKey(VK_RETURN, "SSGI menu shown");
 
 		// "1 SSGI" off: black, no passes of ours. On again: black for a frame (no stale light), then GI.
 		tap('1');
@@ -409,7 +411,8 @@ int main(int argc, char** argv)
 		GetPrivateProfileStringA("SSGI", "Intensity", "", v, sizeof(v), E2E_INI);
 		printf("menu: intensity %.2f -> saved as \"%s\"\n", start, v);
 		CHECK(fabsf((float)atof(v) - want) < 1e-3f, "menu: intensity saved as \"%s\", expected %.2f", v, want);
-		menuKey(VK_F3, "SSGI menu hidden");
+		menuKey('0', "SSGI menu hidden");
+		menuKey('0', "Main menu hidden");
 	}
 
 	// Camera cut: last frame's GI isn't used.

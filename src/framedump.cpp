@@ -28,6 +28,7 @@
 #include "core/scene.h"
 #include "core/fxpass.h"
 #include "core/geoprep.h"
+#include "core/menu.h"
 #include <d3d9.h>
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -1579,6 +1580,7 @@ static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const R
 	if (!g_capturing)
 	{
 		FxPassthroughScope scope;
+		core::Menu_MainOnPresent(dev); // before the feature menus: it opens and closes them
 		if (Tuning_Enabled())
 			Tuning_OnPresent(dev);
 		Fx_DrawOverlays(dev);
@@ -1859,7 +1861,9 @@ static HRESULT __stdcall h_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE
 	FX_PASSTHROUGH(DrawPrimitive, t, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
-	return o_DrawPrimitive(dev, t, start, count);
+	HRESULT hr = o_DrawPrimitive(dev, t, start, count);
+	Fx_AfterDraw(dev);
+	return hr;
 }
 
 static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, INT base, UINT minIdx, UINT numV, UINT start, UINT count)
@@ -1867,7 +1871,9 @@ static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMIT
 	FX_PASSTHROUGH(DrawIndexedPrimitive, t, base, minIdx, numV, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
-	return o_DrawIndexedPrimitive(dev, t, base, minIdx, numV, start, count);
+	HRESULT hr = o_DrawIndexedPrimitive(dev, t, base, minIdx, numV, start, count);
+	Fx_AfterDraw(dev);
+	return hr;
 }
 
 static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT count, const void* data, UINT stride)
@@ -1875,7 +1881,9 @@ static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETY
 	FX_PASSTHROUGH(DrawPrimitiveUP, t, count, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
-	return o_DrawPrimitiveUP(dev, t, count, data, stride);
+	HRESULT hr = o_DrawPrimitiveUP(dev, t, count, data, stride);
+	Fx_AfterDraw(dev);
+	return hr;
 }
 
 static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT minIdx, UINT numV, UINT count,
@@ -1884,7 +1892,9 @@ static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIM
 	FX_PASSTHROUGH(DrawIndexedPrimitiveUP, t, minIdx, numV, count, idx, idxFmt, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
-	return o_DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, idxFmt, data, stride);
+	HRESULT hr = o_DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, idxFmt, data, stride);
+	Fx_AfterDraw(dev);
+	return hr;
 }
 
 // Creates a pixel shader with what the effects need added to it when it is part of the main opaque

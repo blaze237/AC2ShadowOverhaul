@@ -415,11 +415,13 @@ int main(int argc, char** argv)
 	};
 	press(VK_F5);
 	CHECK(E2E_LogCount("every effect off (vanilla)") == 2, "the all-effects key didn't switch everything off again");
-	press(VK_F6);
+	press(VK_F1); // main menu; motion blur is the fifth entry
+	press('5');
+	press(VK_RETURN);
 	press('1');
 	press(VK_RIGHT);
 	CHECK(E2E_LogCount("Menu: Motion blur = ON") == 1, "the menu didn't switch motion blur on");
-	press(VK_F6);
+	press(VK_F1);
 	eye += 0.05;
 	const bool taaRun = g_taa;
 	g_taa = false; // TAA is still off with the rest, so there is no TAA output to follow
@@ -433,12 +435,14 @@ int main(int argc, char** argv)
 	// The near fade's two items (6 and 7): the start up a step, the end down one; the prep pass gets
 	// them at once, and they are saved a second after the last change.
 	printf("== the near fade from the menu\n");
-	press(VK_F6);
+	press(VK_F1);
+	press('5');
+	press(VK_RETURN);
 	press('6');
 	press(VK_RIGHT);
 	press('7');
 	press(VK_LEFT);
-	press(VK_F6);
+	press(VK_F1);
 	CHECK(E2E_LogCount("Menu: Near fade: no blur within = 3.5 m") == 1, "the menu didn't raise the near fade's start");
 	CHECK(E2E_LogCount("Menu: Near fade: full blur beyond = 6.5 m") == 1, "the menu didn't lower the near fade's end");
 	wantNear[0] = 3.5f;

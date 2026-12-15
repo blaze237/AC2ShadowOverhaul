@@ -1,0 +1,393 @@
+// End-to-end test of the water through the real hooks of AC2ShadowOverhaul.asi, on the mock
+// d3d9.dll (tests/mockd3d), with the game's own water pixel shader (93A7C4A2, from the 2026-12-10
+// frame dump).
+//
+// Built as AssassinsCreedIIGame.exe; loads scripts\AC2ShadowOverhaul.asi like Ultimate ASI Loader and
+// plays AC2's frame around its water: the main pass with the z/w target as render target 1, the
+// render target unbound, a decal, then the water (the game binds its textures, blend state and
+// constants and draws), then another transparent that relies on the game's cached state, then the
+// post-processing and HUD. Checks:
+//   - the plugin recognises the game's water shader (log) and reports its first water draw
+//   - before the first water draw of each frame, the two wave tiles are drawn (and only then)
+//   - the water draw runs PS_Water, with the scene copy and wave tiles on samplers 1-3, alpha
+//     blending over the scene, the game's own textures on its samplers and its constants unmoved
+//   - the next game draw has the game's state back: its pixel shader (the soft shadow variant the
+//     plugin itself swaps in), its textures on 1-3, its blend state
+//   - a second water draw in the same frame makes no new tiles or copy
+//
+// Usage: AssassinsCreedIIGame.exe <dir with ps_93A7C4A2.cso> [off | menu | all]
+//   (default) the water alone
+//   off       [Water] StartEnabled=0: the game's water shader draws as it was
+//   menu      starts on, F7 opens the water menu, Left switches it off (saved to the ini), Right on
+//             again; then Florence's settings chosen in the menu, a change saved in [Water.Florence]
+//             only, and back to auto (Other: the mock has no game world)
+//   all       every effect on
+#include "e2e_common.h"
+#include "water/waves.h"
+#include <windows.h>
+#include <d3d9.h>
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <stdlib.h>
+
+static int g_failures = 0;
+#define CHECK(cond, ...)                    \
+	do                                      \
+	{                                       \
+		if (!(cond))                        \
+		{                                   \
+			printf("  FAIL: " __VA_ARGS__); \
+			printf("\n");                   \
+			g_failures++;                   \
+		}                                   \
+	} while (0)
+
+typedef HRESULT(WINAPI* PFN_Compile)(const void*, SIZE_T, const char*, const D3D_SHADER_MACRO*, ID3DInclude*, const char*, const char*, UINT, UINT,
+	ID3DBlob**, ID3DBlob**);
+
+static std::vector<DWORD> Compile(const char* src, const char* entry, const char* profile)
+{
+	static PFN_Compile compile = (PFN_Compile)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile");
+	ID3DBlob *code = nullptr, *err = nullptr;
+	if (!compile || FAILED(compile(src, strlen(src), "e2e", nullptr, nullptr, entry, profile, 0, 0, &code, &err)))
+	{
+		printf("compile %s failed: %s\n", entry, err ? (const char*)err->GetBufferPointer() : "no d3dcompiler_47");
+		exit(2);
+	}
+	std::vector<DWORD> v((const DWORD*)code->GetBufferPointer(), (const DWORD*)code->GetBufferPointer() + code->GetBufferSize() / 4);
+	code->Release();
+	return v;
+}
+
+static std::vector<DWORD> ReadFileDwords(const std::string& path)
+{
+	std::vector<DWORD> v;
+	FILE* f = fopen(path.c_str(), "rb");
+	if (!f)
+		return v;
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	v.resize((size_t)n / 4);
+	if (fread(v.data(), 4, v.size(), f) != v.size())
+		v.clear();
+	fclose(f);
+	return v;
+}
+
+static const char* kShaders = R"(
+float4x4 g_WorldViewProj : register(c0);
+float4x4 g_World : register(c8);
+struct SceneOut { float4 pos : POSITION; float4 world : TEXCOORD0; };
+SceneOut Scene(float4 p : POSITION) { SceneOut o; o.pos = mul(p, g_WorldViewProj); o.world = mul(p, g_World); return o; }
+float4 Ps() : COLOR0 { return 1; }
+sampler2D s1 : register(s1);
+float4 Transparent(float2 uv : TEXCOORD0) : COLOR0 { return tex2D(s1, uv); }
+)";
+
+struct Game
+{
+	IDirect3DDevice9* dev;
+	IDirect3DTexture9 *t2, *t6, *t67, *t4, *gameTex1, *gameTex2, *gameTex3;
+	IDirect3DSurface9 *s2, *s6, *s4, *bb;
+	IDirect3DVertexShader9* sceneVs;
+	IDirect3DPixelShader9 *ps, *waterPs, *transparentPs;
+	MockLog* log;
+	UINT W = 1920, H = 1080;
+
+	void Create()
+	{
+		auto tex = [&](UINT w, UINT h, D3DFORMAT f, IDirect3DTexture9** t, IDirect3DSurface9** s) {
+			dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, f, D3DPOOL_DEFAULT, t, nullptr);
+			if (s)
+				(*t)->GetSurfaceLevel(0, s);
+		};
+		tex(W, H, D3DFMT_A16B16G16R16F, &t2, &s2);
+		tex(W, H, D3DFMT_R32F, &t6, &s6);
+		tex(4096, 1024, D3DFMT_R32F, &t4, &s4);
+		tex(W / 2, H / 2, D3DFMT_A16B16G16R16F, &t67, nullptr);
+		dev->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &gameTex1, nullptr);
+		dev->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &gameTex2, nullptr);
+		dev->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &gameTex3, nullptr);
+		dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+	}
+
+	// The water's constants as the game sets them (the dump's registers): marked values to check
+	// they reach PS_Water unmoved.
+	void WaterConstants()
+	{
+		float c[32][4];
+		for (int i = 0; i < 32; i++)
+			for (int k = 0; k < 4; k++)
+				c[i][k] = 100.0f * i + k;
+		dev->SetPixelShaderConstantF(0, c[0], 32);
+	}
+
+	struct Tags
+	{
+		size_t opaque, water, water2, after, post;
+	};
+	Tags Frame(bool twoWaterDraws)
+	{
+		Tags t = {};
+		auto draw = [&]() {
+			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+			return log->draws.size() - 1;
+		};
+		dev->BeginScene();
+		dev->SetRenderTarget(0, s4); // the shadow atlas
+		dev->SetVertexShader(sceneVs);
+		dev->SetPixelShader(ps);
+		draw();
+		dev->SetRenderTarget(0, s2);
+		dev->SetRenderTarget(1, s6);
+		t.opaque = draw();
+		draw();
+		dev->SetRenderTarget(1, nullptr);
+		draw(); // a decal
+		// The water: the game binds its textures (1-3 hold what an earlier transparent left there,
+		// which the game's state cache keeps), its blend state and constants.
+		dev->SetTexture(1, gameTex1);
+		dev->SetTexture(2, gameTex2);
+		dev->SetTexture(3, gameTex3);
+		dev->SetTexture(7, t67);
+		dev->SetTexture(8, t6);
+		dev->SetTexture(15, t4);
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCALPHA);
+		dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE); // the game's water writes depth
+		dev->SetPixelShader(waterPs);
+		WaterConstants();
+		t.water = draw();
+		if (twoWaterDraws)
+			t.water2 = draw();
+		// A transparent that relies on the cached state (stage 1, the blend state).
+		dev->SetPixelShader(transparentPs);
+		t.after = draw();
+		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		dev->SetRenderTarget(0, bb);
+		dev->SetTexture(0, t2);
+		t.post = draw();
+		dev->SetTexture(0, nullptr);
+		dev->EndScene();
+		dev->Present(nullptr, nullptr, nullptr, nullptr);
+		return t;
+	}
+};
+
+// PS_Water, or PS_WaterSSR while screen-space reflections are on (the default).
+static bool IsWaterPs(const MockDraw& d)
+{
+	return d.psCode &&
+		(!memcmp(d.psCode, water::kWaterPs, sizeof(water::kWaterPs)) || !memcmp(d.psCode, water::kWaterSsrPs, sizeof(water::kWaterSsrPs)));
+}
+
+int main(int argc, char** argv)
+{
+	setvbuf(stdout, nullptr, _IONBF, 0);
+	if (argc < 2)
+		return printf("usage: AssassinsCreedIIGame.exe <dir with ps_93A7C4A2.cso> [off | menu | all]\n"), 1;
+	const std::string mode = argc > 2 ? argv[2] : "";
+	const bool off = mode == "off", menu = mode == "menu", all = mode == "all";
+	printf("Water end to end, %s\n", off ? "switched off" : menu ? "through the menu" : all ? "every effect on" : "alone");
+	std::vector<DWORD> waterCode = ReadFileDwords(std::string(argv[1]) + "\\ps_93A7C4A2.cso");
+	if (waterCode.empty())
+		return printf("  skipped: no %s\\ps_93A7C4A2.cso (the game's water shader from a frame dump)\n", argv[1]), 0;
+
+	E2EEffects fx = all ? E2EEffects::All() : E2EEffects();
+	fx.water = true;
+	if (!E2E_WriteIni(fx))
+		return 1;
+	E2E_SetIni("Water", "StartEnabled", off ? "0" : "1");
+	E2E_SetIni("Water", "DebugView", "0");
+	HMODULE m = E2E_LoadPlugin();
+	printf("loaded AC2ShadowOverhaul.asi: %s\n", m ? "ok" : "FAILED");
+	if (!m)
+		return 1;
+
+	IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+	D3DPRESENT_PARAMETERS pp = {};
+	pp.BackBufferWidth = 1920;
+	pp.BackBufferHeight = 1080;
+	pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+	pp.Windowed = TRUE;
+	pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+	pp.EnableAutoDepthStencil = TRUE;
+	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+	Game g;
+	if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g.dev)))
+		return printf("CreateDevice failed\n"), 1;
+	PFN_MockGetLog getLog = MockExport<PFN_MockGetLog>("MockGetLog");
+	g.log = getLog ? getLog() : nullptr;
+	if (!g.log)
+		return printf("not the mock d3d9.dll\n"), 1;
+	g.Create();
+	std::vector<DWORD> scene = Compile(kShaders, "Scene", "vs_3_0"), psCode = Compile(kShaders, "Ps", "ps_3_0"),
+					   transCode = Compile(kShaders, "Transparent", "ps_3_0");
+	g.dev->CreateVertexShader(scene.data(), &g.sceneVs);
+	g.dev->CreatePixelShader(psCode.data(), &g.ps);
+	g.dev->CreatePixelShader(waterCode.data(), &g.waterPs);
+	g.dev->CreatePixelShader(transCode.data(), &g.transparentPs);
+
+	CHECK(E2E_LogCount("Water: the game's water shader 93A7C4A2 recognised") == 1, "the water shader wasn't recognised");
+	CHECK(E2E_LogCount("left as the game's") == 0, "the water shader was rejected");
+
+	// Every water pixel shader in the game's forge archives (re/forge, into ../re/shaders/water_all):
+	// all but the two without fog or lightmap (and the four without a reflection, not water at all)
+	// must be recognised. 720 of 726, logged every 50.
+	if (mode == "every")
+	{
+		std::string dir = argc > 3 ? argv[3] : "";
+		WIN32_FIND_DATAA fd;
+		HANDLE h = FindFirstFileA((dir + "\\ps_*.cso").c_str(), &fd);
+		int n = 0;
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				std::vector<DWORD> code = ReadFileDwords(dir + "\\" + fd.cFileName);
+				IDirect3DPixelShader9* ps = nullptr;
+				if (!code.empty() && SUCCEEDED(g.dev->CreatePixelShader(code.data(), &ps)))
+					n++;
+			} while (FindNextFileA(h, &fd));
+			FindClose(h);
+		}
+		printf("  created %d of the game's water pixel shaders\n", n);
+		if (n == 0)
+			return printf("  skipped: no shaders in %s\n", dir.c_str()), 0;
+		CHECK(n == 726, "expected 726 shaders, found %d", n);
+		CHECK(E2E_LogCount("Water: 700 of the game's water shaders recognised so far") == 1 &&
+				  E2E_LogCount("Water: 750 of the game's water shaders recognised so far") == 0,
+			"not 700-749 of the game's water shaders were recognised");
+		CHECK(E2E_LogCount("left as the game's") == 2, "%d water shaders rejected (expected the 2 without fog or lightmap)",
+			E2E_LogCount("left as the game's"));
+		printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");
+		return g_failures ? 1 : 0;
+	}
+
+	// What the game's water pixel shader is when the plugin leaves it alone: the soft shadow variant
+	// (it samples the shadow atlas), whatever the device gets for it.
+	auto checkFrame = [&](const Game::Tags& t, bool expectOurs, bool expectTiles, const char* what) {
+		MockLog& L = *g.log;
+		int tiles = 0;
+		for (size_t i = t.opaque; i < t.water; i++)
+			tiles += E2E_Effect(L.draws[i]) == FX_WATER;
+		const MockDraw& w = L.draws[t.water];
+		if (!expectOurs)
+		{
+			CHECK(!IsWaterPs(w), "%s: PS_Water drew though the water is off", what);
+			CHECK(tiles == 0, "%s: %d wave tile passes though the water is off", what, tiles);
+			CHECK(w.tex[1] == g.gameTex1 && w.srcBlend == D3DBLEND_ONE, "%s: the game's water draw state was changed", what);
+			CHECK(w.zWrite == TRUE, "%s: the water's depth writes were changed though the water is off", what);
+			return;
+		}
+		// Two tiles, each mip level drawn (the mock's textures have at most 4 levels).
+		const int tilePasses = expectTiles ? 2 * (water::kTileLevels < 4 ? (int)water::kTileLevels : 4) : 0;
+		CHECK(tiles == tilePasses, "%s: %d wave tile passes before the water (expected %d)", what, tiles, tilePasses);
+		CHECK(IsWaterPs(w), "%s: the water draw didn't run PS_Water", what);
+		CHECK(w.rt[0] == g.s2, "%s: the water isn't drawn into the scene colour", what);
+		CHECK(w.tex[1] && w.tex[1] != g.gameTex1 && w.tex[2] && w.tex[2] != g.gameTex2 && w.tex[3] && w.tex[3] != g.gameTex3,
+			"%s: the scene copy and wave tiles aren't on samplers 1-3", what);
+		CHECK(w.tex[7] == g.t67 && w.tex[8] == g.t6 && w.tex[15] == g.t4, "%s: the game's own textures were moved", what);
+		CHECK(w.alphaBlend == TRUE && w.srcBlend == D3DBLEND_SRCALPHA && w.destBlend == D3DBLEND_INVSRCALPHA, "%s: the water doesn't alpha-blend",
+			what);
+		bool constsOk = true;
+		for (int i = 0; i < 32; i++)
+			for (int k = 0; k < 4; k++)
+				constsOk &= w.psConst[i][k] == 100.0f * i + k;
+		CHECK(constsOk, "%s: the game's constants changed for the water draw", what);
+		CHECK(w.zWrite == FALSE, "%s: PS_Water writes depth (overlapping water meshes would fight over it)", what);
+		if (t.water2)
+		{
+			const MockDraw& w2 = L.draws[t.water2];
+			CHECK(IsWaterPs(w2) && w2.tex[1] == w.tex[1], "%s: the second water draw isn't PS_Water with the same copy", what);
+			CHECK(t.water2 == t.water + 1, "%s: the second water draw made new passes (copy or tiles) before it", what);
+			CHECK(w2.zWrite == FALSE, "%s: the second water draw writes depth", what);
+		}
+		const MockDraw& a = L.draws[t.after];
+		CHECK(a.ps != w.ps && !IsWaterPs(a), "%s: the next game draw still has PS_Water", what);
+		CHECK(a.tex[1] == g.gameTex1 && a.tex[2] == g.gameTex2 && a.tex[3] == g.gameTex3, "%s: the game's textures 1-3 weren't put back", what);
+		CHECK(a.alphaBlend == TRUE && a.srcBlend == D3DBLEND_ONE && a.destBlend == D3DBLEND_SRCALPHA, "%s: the game's blend state wasn't put back", what);
+		CHECK(a.zWrite == TRUE, "%s: the game's depth writes weren't put back", what);
+	};
+
+	Game::Tags t = g.Frame(false);
+	checkFrame(t, !off, true, "frame 1");
+	t = g.Frame(true);
+	checkFrame(t, !off, true, "frame 2 (two water draws)");
+	if (!off)
+	{
+		CHECK(E2E_LogCount("Water: first water drawn (shader 93A7C4A2)") == 1, "no first-water log line");
+		CHECK(E2E_LogCount("Water: targets created") == 1, "targets created %d times (expected once)", E2E_LogCount("Water: targets created"));
+	}
+
+	if (menu)
+	{
+		// F7 opens the menu (item 0, the water, selected); Left switches it off.
+		auto frameWith = [&](int vk) {
+			if (vk)
+				g_keys[vk] = true;
+			Game::Tags r = g.Frame(false);
+			if (vk)
+				g_keys[vk] = false;
+			return r;
+		};
+		frameWith(VK_F1); // main menu; Water is the sixth entry
+		frameWith(0);
+		frameWith('6');
+		frameWith(0);
+		frameWith(VK_RETURN);
+		frameWith(0);
+		frameWith(VK_LEFT);
+		t = frameWith(0);
+		checkFrame(t, false, false, "switched off in the menu");
+		Sleep(1300); // saved a second after the last change
+		frameWith(0);
+		char v[16] = {};
+		GetPrivateProfileStringA("Water", "StartEnabled", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "0"), "[Water] StartEnabled is %s after switching it off (expected 0)", v);
+		frameWith(VK_RIGHT);
+		t = frameWith(0);
+		checkFrame(t, true, true, "switched back on");
+		// Per location: item 1 chooses whose settings to change (auto, Other, Florence, ...); a change
+		// then goes to that location's section only.
+		CHECK(E2E_LogCount("can't be detected in this build") == 1, "no log line saying the location can't be detected (mock process)");
+		frameWith(VK_DOWN);
+		frameWith(0);
+		frameWith(VK_RIGHT);
+		frameWith(0);
+		frameWith(VK_RIGHT);
+		frameWith(0);
+		CHECK(E2E_LogCount("Water: using the Florence settings (chosen in the menu)") == 1, "the menu didn't switch to Florence's settings");
+		frameWith(VK_DOWN);
+		frameWith(0);
+		frameWith(VK_RIGHT); // wave strength 1.00 -> 1.10
+		frameWith(0);
+		Sleep(1300);
+		t = frameWith(0);
+		checkFrame(t, true, true, "with Florence's settings");
+		GetPrivateProfileStringA("Water.Florence", "WaveStrength", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveStrength is %s (expected 1.10)", v);
+		GetPrivateProfileStringA("Water.Other", "WaveStrength", "-", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "-"), "[Water.Other] WaveStrength was written (%s): the change went to the wrong location", v);
+		GetPrivateProfileStringA("Water", "WaveStrength", "-", v, sizeof(v), E2E_INI);
+		CHECK(strcmp(v, "1.10") != 0, "[Water] WaveStrength became 1.10: the change went to the shared section");
+		// Back to auto: Other (the mock has no game world).
+		frameWith(VK_UP);
+		frameWith(0);
+		frameWith(VK_LEFT);
+		frameWith(0);
+		frameWith(VK_LEFT);
+		frameWith(0);
+		// Left: Other (chosen), then auto (still Other: no switch).
+		CHECK(E2E_LogCount("Water: using the Other settings") == 1, "back to auto didn't go back to the Other settings");
+		frameWith(VK_F1);
+	}
+
+	printf(g_failures ? "%d FAILURE(S)\n" : "all water end-to-end checks passed\n", g_failures);
+	return g_failures ? 1 : 0;
+}

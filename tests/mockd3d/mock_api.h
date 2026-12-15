@@ -47,7 +47,7 @@ struct MockDraw
 	const DWORD* psCode; // bytecode the pixel shader was created from (the mock's copy)
 	IDirect3DVertexShader9* vs;
 	D3DVIEWPORT9 vp;
-	DWORD alphaBlend, srcBlend, destBlend, blendOp, colorWrite;
+	DWORD alphaBlend, srcBlend, destBlend, blendOp, colorWrite, zWrite;
 	IDirect3DBaseTexture9* tex[16];
 	float psConst[32][4];
 	float c255[4]; // vertex shader constant 255 (the TAA jitter)

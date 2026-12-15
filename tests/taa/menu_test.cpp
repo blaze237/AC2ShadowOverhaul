@@ -1,5 +1,5 @@
 // Tests the TAA in-game menu's input and saving (src/taa/menu.cpp on the shared menu engine) with a
-// fake keyboard: F1 opens it, arrows select and change, values reach the TAA settings at once and
+// fake keyboard: F1 opens the main menu, Enter its only entry (TAA), 0 goes back, arrows select and change, values reach the TAA settings at once and
 // land in the ini a second later (comments kept); keys do nothing while it's hidden.
 #include <windows.h>
 static bool g_keys[256];
@@ -15,8 +15,10 @@ static int g_failures = 0;
 static void Press(int vk)
 {
 	g_keys[vk] = true;
+	core::Menu_MainOnPresent(nullptr);
 	Menu_OnPresent(nullptr);
 	g_keys[vk] = false;
+	core::Menu_MainOnPresent(nullptr);
 	Menu_OnPresent(nullptr);
 }
 
@@ -50,14 +52,20 @@ int main()
 	Press(VK_RIGHT); // hidden: ignored
 	CHECK(Taa_GetSettings().on == t0.on, "a key acted while the menu was hidden");
 
-	Press(VK_F1); // open
+	Press(VK_F1); // the main menu
+	Press(VK_RIGHT); // not a change: it opens the menu, and the key is still ignored once it's open
+	CHECK(g_menu.Visible() && Taa_GetSettings().on == t0.on, "Right in the main menu didn't just open the TAA menu");
+	Press('0'); // back
+	CHECK(!g_menu.Visible() && core::MenuOwner() == core::MENU_MAIN, "0 didn't go back to the main menu");
+	Press(VK_RETURN); // open
+	CHECK(g_menu.Visible(), "Enter didn't open the TAA menu");
 	Press('9'); // Average other effects' noise ([TAA] AssistEffects)
 	CHECK(g_menu.Selected() == ITEM_ASSIST, "key 9 selected item %d", g_menu.Selected());
 	Press(VK_LEFT);
 	CHECK(!Taa_GetSettings().assist, "AssistEffects not switched off");
 	Press(VK_RIGHT);
 	CHECK(Taa_GetSettings().assist, "AssistEffects not switched back on");
-	Press('0'); // Debug view
+	Press(VK_DOWN); // Debug view
 	Press(VK_DOWN); // wraps to TAA
 	Press(VK_DOWN); // Sharpness
 	CHECK(g_menu.Selected() == ITEM_SHARPNESS, "number key / arrows selected item %d", g_menu.Selected());
@@ -86,11 +94,13 @@ int main()
 	CHECK(text.find("; Sharpening of the result") != std::string::npos, "comments lost");
 
 	Press(VK_F1); // close
+	CHECK(!g_menu.Visible() && core::MenuOwner() == core::MENU_NONE, "F1 didn't close everything");
 	Press(VK_RIGHT);
 	CHECK(fabsf(Taa_GetSettings().sharpness - sharp) < 1e-4f && Taa_GetSettings().debugView == 0, "a key acted after closing");
 
 	// A change right before exit is written by the flush.
 	Press(VK_F1);
+	Press(VK_RETURN);
 	Press(VK_DOWN); // from Debug view (last selected) wraps to TAA
 	Press(VK_DOWN); // Sharpness
 	Press(VK_LEFT);

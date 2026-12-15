@@ -183,26 +183,52 @@ static void KeyName(int vk, char* buf, size_t n)
 		snprintf(buf, n, "key 0x%02X", vk);
 }
 
+// ---- The main menu ------------------------------------------------------------------------------
+
+static Menu* g_menus[8]; // in Init order
+static int g_menuCount = 0;
+static int g_mainKey = -1; // [Menu] MainMenuKey, read once
+static int g_mainSelected = 0;
+static bool g_mainKeyWas = false, g_mainUpWas = true, g_mainDownWas = true, g_mainOpenWas = true, g_mainNumWas[10];
+
+int Menu_MainKey()
+{
+	if (g_mainKey < 0)
+	{
+		g_mainKey = IniInt("Menu", "MainMenuKey", VK_F1);
+		if (g_mainKey <= 0 || g_mainKey >= 256)
+		{
+			g_mainKey = 0;
+			LogInfo("Menu: off ([Menu] MainMenuKey=0).");
+		}
+		else
+		{
+			char key[16];
+			KeyName(g_mainKey, key, sizeof(key));
+			LogInfo("Menu: %s shows/hides the main menu; Enter opens a feature's menu, 0 goes back; changes are saved to the ini.", key);
+		}
+	}
+	return g_mainKey;
+}
+
 bool Menu::Init()
 {
-	m_key = IniInt("Menu", m_def.keyIniKey, m_def.defaultKey);
-	m_enabled = m_key > 0 && m_key < 256;
-	m_visible = false; // only the shadow menu can start shown ([Menu] StartVisible)
+	m_visible = false;
+	m_enabled = Menu_MainKey() != 0;
 	if (!m_enabled)
-	{
-		LogInfo("Menu: off ([Menu] MenuKey=0).");
 		return false;
-	}
-	char key[16];
-	KeyName(m_key, key, sizeof(key));
-	LogInfo("Menu: %s shows/hides it; Up/Down or 1-0 select, Left/Right change; changes are saved to the ini.", key);
+	bool listed = false;
+	for (int i = 0; i < g_menuCount; i++)
+		listed = listed || g_menus[i] == this;
+	if (!listed && g_menuCount < (int)(sizeof(g_menus) / sizeof(g_menus[0])))
+		g_menus[g_menuCount++] = this;
 	return true;
 }
 
 void Menu::Show()
 {
-	m_visible = true;
-	MenuClaim(m_def.id);
+	if (m_enabled)
+		MenuClaim(MENU_MAIN); // the main menu's list
 }
 
 void Menu::Flush()
@@ -216,17 +242,18 @@ void Menu::SaveDirty()
 	for (int i = 0; i < m_def.itemCount; i++)
 	{
 		const MenuItem& it = m_def.items[i];
-		if (!(m_dirty & (1u << i)) || !it.section)
+		const char* section = SectionOf(i);
+		if (!(m_dirty & (1u << i)) || !section)
 			continue;
 		char v[32];
 		IniValue(i, v, sizeof(v));
-		if (IniWrite(it.section, it.key, v))
+		if (IniWrite(section, it.key, v))
 		{
 			if (m_def.logSaves)
-				LogInfo("Menu: saved [%s] %s=%s", it.section, it.key, v);
+				LogInfo("Menu: saved [%s] %s=%s", section, it.key, v);
 		}
 		else
-			LogWarn("Menu: could not write [%s] %s=%s to %s (error %lu)", it.section, it.key, v, IniPath(), GetLastError());
+			LogWarn("Menu: could not write [%s] %s=%s to %s (error %lu)", section, it.key, v, IniPath(), GetLastError());
 		AfterSave(i);
 	}
 	m_dirty = 0;
@@ -237,15 +264,16 @@ void Menu::DoChange(int item, int dir)
 	if (!Change(item, dir))
 		return;
 	const MenuItem& it = m_def.items[item];
+	const char* section = SectionOf(item);
 	char value[64];
 	Format(item, value, sizeof(value));
 	if (!m_def.logIniOnChange)
 		LogInfo("Menu: %s = %s", it.name, value);
-	else if (!it.section)
+	else if (!section)
 		LogInfo("Menu: %s = %s   (not saved)", it.name, value);
 	else
-		LogInfo("Menu: %s = %s   (ini: [%s] %s)", it.name, value, it.section, it.key);
-	if (it.section)
+		LogInfo("Menu: %s = %s   (ini: [%s] %s)", it.name, value, section, it.key);
+	if (section)
 	{
 		m_dirty |= 1u << item;
 		m_lastChange = GetTickCount();
@@ -262,30 +290,21 @@ void Menu::PollInput()
 		m_heldDir = 0;
 		return;
 	}
-	bool menu = KeyDown(m_key);
-	if (menu && !m_menuWas)
+	// Opened and closed through the main menu: open while it owns the menus.
+	bool open = MenuOwner() == m_def.id;
+	if (open != m_visible)
 	{
-		m_visible = !m_visible;
-		if (m_visible)
-			MenuClaim(m_def.id);
-		else
-			MenuRelease(m_def.id);
-		OnVisibleChanged(m_visible);
-		LogInfo("%s %s.", m_def.logName, m_visible ? "shown" : "hidden");
-	}
-	m_menuWas = menu;
-	if (m_visible && MenuOwner() != m_def.id)
-	{
-		m_visible = false; // another menu was opened
-		OnVisibleChanged(false);
+		m_visible = open;
+		OnVisibleChanged(open);
+		LogInfo("%s %s.", m_def.logName, open ? "shown" : "hidden");
 	}
 	const int count = Count();
 	if (m_selected >= count)
 		m_selected = 0;
 	if (!m_visible)
 	{
-		// Keys held while the menu opens don't count until released.
-		m_heldDir = 0;
+		// Keys held while the menu opens don't count until released (2: Left / Right wait for it).
+		m_heldDir = 2;
 		m_upWas = m_downWas = true;
 		for (bool& w : m_numWas)
 			w = true;
@@ -294,9 +313,20 @@ void Menu::PollInput()
 	for (int i = 0; i < 10; i++)
 	{
 		bool down = KeyDown(i < 9 ? '1' + i : '0') || KeyDown(i < 9 ? VK_NUMPAD1 + i : VK_NUMPAD0);
-		if (down && !m_numWas[i] && i < count)
-			m_selected = i;
+		bool press = down && !m_numWas[i];
 		m_numWas[i] = down;
+		if (press && i == 9)
+		{
+			// 0: back to the main menu.
+			InterlockedCompareExchange(&g_menuOwner, MENU_MAIN, m_def.id);
+			m_visible = false;
+			m_heldDir = 0;
+			OnVisibleChanged(false);
+			LogInfo("%s hidden.", m_def.logName);
+			return;
+		}
+		if (press && i < count)
+			m_selected = i;
 	}
 	bool up = KeyDown(VK_UP), dn = KeyDown(VK_DOWN);
 	if (up && !m_upWas)
@@ -307,7 +337,12 @@ void Menu::PollInput()
 	m_downWas = dn;
 	int dir = KeyDown(VK_RIGHT) ? 1 : KeyDown(VK_LEFT) ? -1 : 0;
 	DWORD now = GetTickCount();
-	if (dir != m_heldDir)
+	if (m_heldDir == 2)
+	{
+		if (!dir)
+			m_heldDir = 0;
+	}
+	else if (dir != m_heldDir)
 	{
 		m_heldDir = dir;
 		m_heldSince = m_lastRepeat = now;
@@ -321,9 +356,9 @@ void Menu::PollInput()
 	}
 }
 
-// Top right: title, help, status (if any), then the items, each "<number>  <name>   <value>",
-// right-aligned with a drop shadow; the selected item in red.
-void Menu::Draw(IDirect3DDevice9* dev)
+// Top right: title, help, status (if any), then the lines, each right-aligned with a drop shadow.
+// `body(line)` draws them: line(text, color).
+template <class F> static void DrawPanel(IDirect3DDevice9* dev, F body)
 {
 	BackBufferOverlay o(dev);
 	if (!o.Ok())
@@ -344,23 +379,118 @@ void Menu::Draw(IDirect3DDevice9* dev)
 		g_font.Draw(text, { 0, y, right, y + h * 2 }, fmt, color);
 		y += step;
 	};
-	char text[160], key[16], value[64], status[128];
-	KeyName(m_key, key, sizeof(key));
-	line(m_def.title, D3DCOLOR_XRGB(200, 200, 200));
-	snprintf(text, sizeof(text), "Up/Down or 1-0 select, Left/Right change, %s close", key);
-	line(text, D3DCOLOR_XRGB(160, 160, 160));
-	if (Status(status, sizeof(status)))
+	body(line);
+}
+
+static const D3DCOLOR kTitle = D3DCOLOR_XRGB(200, 200, 200), kHelp = D3DCOLOR_XRGB(160, 160, 160), kSelected = D3DCOLOR_XRGB(255, 50, 50),
+					  kNormal = D3DCOLOR_XRGB(255, 255, 255);
+
+static char NumberOf(int i) { return i < 9 ? (char)('1' + i) : ' '; }
+
+// Items: "<number>  <name>   <value>" (1-9; later ones by the arrows only), the selected one in red;
+// last "0  Back".
+void Menu::Draw(IDirect3DDevice9* dev)
+{
+	DrawPanel(dev, [&](auto& line) {
+		char text[160], key[16], value[64], status[128];
+		KeyName(g_mainKey, key, sizeof(key));
+		line(m_def.title, kTitle);
+		snprintf(text, sizeof(text), "Up/Down select, Left/Right change, 0 back, %s close", key);
+		line(text, kHelp);
+		if (Status(status, sizeof(status)))
+		{
+			snprintf(text, sizeof(text), "Status: %s", status);
+			line(text, D3DCOLOR_XRGB(255, 220, 120));
+		}
+		for (int i = 0; i < Count(); i++)
+		{
+			Format(i, value, sizeof(value));
+			snprintf(text, sizeof(text), "%c  %s   %s", NumberOf(i), m_def.items[i].name, value);
+			line(text, i == m_selected ? kSelected : kNormal);
+		}
+		line("0  Back", kHelp);
+	});
+}
+
+static void DrawMain(IDirect3DDevice9* dev)
+{
+	DrawPanel(dev, [&](auto& line) {
+		char text[160], key[16];
+		KeyName(g_mainKey, key, sizeof(key));
+		line("AC2 Shadow Overhaul", kTitle);
+		snprintf(text, sizeof(text), "Up/Down select, Enter open, 0 back, %s close", key);
+		line(text, kHelp);
+		for (int i = 0; i < g_menuCount; i++)
+		{
+			snprintf(text, sizeof(text), "%c  %s", NumberOf(i), g_menus[i]->HubName());
+			line(text, i == g_mainSelected ? kSelected : kNormal);
+		}
+		line("0  Back", kHelp);
+	});
+}
+
+// Main menu key: closes whatever is open, else opens the list. While the list is shown, Up / Down
+// and 1-9 select, Enter / Right open, 0 closes. Keys held when the list appears don't count.
+static void PollMain()
+{
+	if (!HasFocus())
+		return;
+	bool key = KeyDown(g_mainKey);
+	if (key && !g_mainKeyWas)
 	{
-		snprintf(text, sizeof(text), "Status: %s", status);
-		line(text, D3DCOLOR_XRGB(255, 220, 120));
+		bool open = MenuOwner() != MENU_NONE;
+		InterlockedExchange(&g_menuOwner, open ? MENU_NONE : MENU_MAIN);
+		LogInfo("Main menu %s.", open ? "hidden" : "shown");
+		g_mainKeyWas = true;
+		g_mainUpWas = g_mainDownWas = g_mainOpenWas = true;
+		for (bool& w : g_mainNumWas)
+			w = true;
+		return; // the list's keys count from the next poll
 	}
-	for (int i = 0; i < Count(); i++)
+	g_mainKeyWas = key;
+	if (MenuOwner() != MENU_MAIN || g_menuCount == 0)
 	{
-		const char num[2] = { i < 9 ? (char)('1' + i) : i == 9 ? '0' : ' ', 0 };
-		Format(i, value, sizeof(value));
-		snprintf(text, sizeof(text), "%s  %s   %s", num, m_def.items[i].name, value);
-		line(text, i == m_selected ? D3DCOLOR_XRGB(255, 50, 50) : D3DCOLOR_XRGB(255, 255, 255));
+		g_mainUpWas = g_mainDownWas = g_mainOpenWas = true;
+		for (bool& w : g_mainNumWas)
+			w = true;
+		return;
 	}
+	if (g_mainSelected >= g_menuCount)
+		g_mainSelected = 0;
+	for (int i = 0; i < 10; i++)
+	{
+		bool down = KeyDown(i < 9 ? '1' + i : '0') || KeyDown(i < 9 ? VK_NUMPAD1 + i : VK_NUMPAD0);
+		bool press = down && !g_mainNumWas[i];
+		g_mainNumWas[i] = down;
+		if (press && i == 9)
+		{
+			InterlockedCompareExchange(&g_menuOwner, MENU_NONE, MENU_MAIN);
+			LogInfo("Main menu hidden.");
+			return;
+		}
+		if (press && i < g_menuCount)
+			g_mainSelected = i;
+	}
+	bool up = KeyDown(VK_UP), dn = KeyDown(VK_DOWN);
+	if (up && !g_mainUpWas)
+		g_mainSelected = (g_mainSelected + g_menuCount - 1) % g_menuCount;
+	if (dn && !g_mainDownWas)
+		g_mainSelected = (g_mainSelected + 1) % g_menuCount;
+	g_mainUpWas = up;
+	g_mainDownWas = dn;
+	bool enter = KeyDown(VK_RETURN) || KeyDown(VK_RIGHT);
+	if (enter && !g_mainOpenWas)
+		InterlockedCompareExchange(&g_menuOwner, g_menus[g_mainSelected]->Id(), MENU_MAIN);
+	g_mainOpenWas = enter;
+}
+
+void Menu_MainOnPresent(IDirect3DDevice9* dev)
+{
+	if (Menu_MainKey() == 0)
+		return;
+	PollMain();
+	if (MenuOwner() == MENU_MAIN && dev)
+		DrawMain(dev);
 }
 
 void Menu::OnPresent(IDirect3DDevice9* dev)

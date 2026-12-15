@@ -36,11 +36,19 @@
 #   - end to end: alone, with TAA, and switched off; a still camera, a cut, a Reset, the F5 key
 #   - end to end: its render targets failing for a while (the retry every effect shares), and every
 #     effect on a pure device (none of them runs)
+#  Water (tests/water/)
+#   - the wave tile and water shaders on WARP: the tile against its sum of waves; a synthetic canal
+#     against a CPU reference (flat), deeper water bending more, nothing above the water refracted
+#     into it, glints on the sun's path, murky water hiding the floor, the debug views
+#   - end to end with the game's water shader (**): recognised, swapped at its draws and the game's
+#     state put back; off; through the F7 menu; with every effect on
 #  Everything at once (combined_test.cpp, combined/)
 #   - the frame order of all effects, one menu open at a time, MSAA, refusal next to an old plugin
 #   - the effects with TAA: the jitter they get is the game's c255, their noise offsets move only while
 #     TAA runs (on, switched off and on in the menu, disabled in the ini, AssistEffects=0)
 #
+# (**) needs the game's water pixel shader ps_93A7C4A2.cso from a frame dump's _allshaders folder in
+#     ../re/shaders/water (or set WATER_SHADERS=dir). Skipped if absent.
 # (*) needs the game's shaders exported by the F8 frame dump: pixel shaders (*.cso) in
 #     ../re/shaders/dump (or set SHADERS=dir), vertex shaders (vs_*.cso) in ../re/shaders/vs (or set
 #     VS_SHADERS=dir). Skipped if absent.
@@ -69,6 +77,10 @@ OUT="$TESTS/run_tests.out"
 winpath() { (cd "$1" 2>/dev/null && (pwd -W 2>/dev/null || pwd)) ; }
 SHADERS="$(winpath "${SHADERS:-../re/shaders/dump}")"
 VS_SHADERS="$(winpath "${VS_SHADERS:-../re/shaders/vs}")"
+WATER_SHADERS="$(winpath "${WATER_SHADERS:-../re/shaders/water}")"
+# Every water pixel shader of the game's forge archives (re/forge/shaders.py + classify.py).
+WATER_ALL_DIR="${WATER_ALL:-../re/shaders/water_all}"
+WATER_ALL="$(winpath "$WATER_ALL_DIR")"
 
 FAILED=""
 PASSED=0
@@ -254,6 +266,28 @@ if build "motion blur end to end" $CXX $SUB -o e2e_test.exe e2e_test.cpp -ld3d9;
 	run "motion blur: end to end, switched off" e2e -- ./AssassinsCreedIIGame.exe off
 	run "motion blur: end to end, its targets failing for a while (retried, as every effect does)" e2e -- ./AssassinsCreedIIGame.exe retry
 	run "every effect on a pure device: all stand down" e2e -- ./AssassinsCreedIIGame.exe pure
+fi
+cd ..
+
+# ---- Water -----------------------------------------------------------------------------------------
+
+cd water
+build "water WARP test" $CXX $SUB -o warp_test.exe warp_test.cpp ../../src/water/waves.cpp -ld3d11 &&
+	run "water: shaders on WARP" . -- ./warp_test.exe
+if [ -n "$WATER_SHADERS" ]; then
+	if build "water end to end" $CXX $SUB -o e2e_test.exe e2e_test.cpp -ld3d9; then
+		(cd .. && e2e_dir water/e2e)
+		mv e2e_test.exe e2e/AssassinsCreedIIGame.exe
+		run "water: end to end, alone" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS"
+		run "water: end to end, switched off" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" off
+		run "water: end to end, through the menu" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" menu
+		run "water: end to end, every effect on" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" all
+		if [ -n "$WATER_ALL" ]; then
+			run "water: every water shader in the game is recognised" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" every "$WATER_ALL"
+		fi
+	fi
+else
+	echo "== water: end to end skipped (no game water shader in ../re/shaders/water)"
 fi
 cd ..
 

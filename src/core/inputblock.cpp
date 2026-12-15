@@ -10,7 +10,7 @@ namespace core
 {
 
 static const GUID kGUID_SysKeyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
-static const BYTE kArrowsDik[4] = { DIK_UP, DIK_DOWN, DIK_LEFT, DIK_RIGHT };
+static const BYTE kArrowsDik[] = { DIK_UP, DIK_DOWN, DIK_LEFT, DIK_RIGHT, DIK_RETURN, DIK_NUMPADENTER }; // and Enter (opens a menu)
 
 static bool Blocking() { return MenuOwner() != MENU_NONE; }
 

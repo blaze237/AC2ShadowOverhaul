@@ -1,4 +1,4 @@
-// In-game menu: live tuning of the fog and the shafts ([Menu] VolumetricsMenuKey, default F11), with
+// In-game menu: live tuning of the fog and the shafts (opened from the main menu), with
 // a status line. The keys, drawing and saving are the shared menu engine's (core/menu.h).
 
 #include "common.h"
@@ -60,7 +60,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Shaft sky threshold", "SunShafts", "Threshold", true },
 	{ "All volumetric effects", nullptr, nullptr, true },
 };
-const core::MenuDef kDef = { core::MENU_VOLUMETRICS, "AC2 Shadow Overhaul - Volumetrics", "Volumetrics menu", "VolumetricsMenuKey", VK_F11,
+const core::MenuDef kDef = { core::MENU_VOLUMETRICS, "AC2 Shadow Overhaul - Volumetrics", "Volumetrics menu", "Volumetrics settings",
 	kItems, ITEM_COUNT, false, true };
 
 // Fog modes: off, on, then the debug views. Shaft modes: off, on, shafts only.

@@ -14,16 +14,19 @@
 #include "taa/vsjitter.h"
 #include "mb/motionblur.h"
 #include "mb/menu.h"
+#include "water/water.h"
+#include "water/menu.h"
 #include "core/scene.h"
 #include "core/menu.h"
 #include "core/gputimer.h"
+#include "core/timeofday.h"
 #include <stdio.h>
 #include <string.h>
 #include <string>
 
 volatile DWORD g_fxPassthroughThread = 0;
 
-static bool g_gi = false, g_vol = false, g_taa = false, g_mb = false; // configured on (hooks and shader rewrites set up)
+static bool g_gi = false, g_vol = false, g_taa = false, g_mb = false, g_water = false; // configured on (hooks and shader rewrites set up)
 static bool g_volMenu = false;
 static int g_allKey = VK_F5; // [Menu] AllEffectsKey
 static int g_frameTimesKey = VK_OEM_7; // [Menu] FrameTimesKey: the # key on a UK keyboard
@@ -38,12 +41,15 @@ bool Fx_Init()
 	taa::Menu_Init();
 	g_mb = mb::Mb_Init();
 	mb::Menu_Init();
+	g_water = water::Water_Init();
+	water::Menu_Init();
 	g_allKey = IniInt("Menu", "AllEffectsKey", VK_F5);
 	g_frameTimesKey = IniInt("Menu", "FrameTimesKey", VK_OEM_7);
 	if (g_allKey > 0 && g_allKey < 256)
 		LogInfo("All-effects key: 0x%02X switches every effect off and back on (not saved).", g_allKey);
 	core::GpuTimer_SetOn(IniInt("Debug", "ShowFrameTimes", 0) != 0);
-	return g_gi || g_vol || g_taa || g_mb;
+	core::TimeOfDay_Init();
+	return g_gi || g_vol || g_taa || g_mb || g_water;
 }
 
 void Fx_Flush()
@@ -52,6 +58,7 @@ void Fx_Flush()
 	vol::Menu_Flush();
 	taa::Menu_Flush();
 	mb::Menu_Flush();
+	water::Menu_Flush();
 }
 
 // ---- MSAA warning ------------------------------------------------------------------------------
@@ -88,6 +95,7 @@ static std::string MsaaBlockedEffects()
 	add(g_vol && vol::g_set.shaftsOn, "sun shafts");
 	add(g_taa && taa::Taa_Active(), "TAA");
 	add(g_mb && mb::Mb_Active(), "motion blur");
+	add(g_water && water::Water_Active(), "water");
 	return list;
 }
 
@@ -101,7 +109,7 @@ static std::string MsaaBlockedEffects()
 static bool g_allOff = false;
 static struct
 {
-	bool gi, taa, mb;
+	bool gi, taa, mb, water;
 } g_allSaved;
 
 static void SetAllEffects(bool on)
@@ -117,6 +125,7 @@ static void SetAllEffects(bool on)
 		g_allSaved.gi = g_gi && ssgi::GI_Active();
 		g_allSaved.taa = g_taa && taa::Taa_GetSettings().on;
 		g_allSaved.mb = g_mb && mb::Mb_GetSettings().on;
+		g_allSaved.water = g_water && water::Water_GetSettings().on;
 	}
 	// Coming back, each effect is on if it was on before or the user switched it on in its menu while
 	// everything was off: the snapshot is older than that edit, so it mustn't switch it off again.
@@ -136,6 +145,12 @@ static void SetAllEffects(bool on)
 		mb::MbSettings m = mb::Mb_GetSettings();
 		m.on = on && (m.on || g_allSaved.mb);
 		mb::Mb_SetSettings(m);
+	}
+	if (g_water)
+	{
+		water::WaterSettings w = water::Water_GetSettings();
+		w.on = on && (w.on || g_allSaved.water);
+		water::Water_SetSettings(w);
 	}
 	LogInfo("All-effects key: every effect %s.", on ? "back as it was" : "off (vanilla)");
 }
@@ -287,6 +302,8 @@ void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DW
 		taa::Taa_OnDeviceCreated(d3d, adapter, dev);
 	if (g_mb)
 		mb::Mb_OnDeviceCreated(dev, flags);
+	if (g_water)
+		water::Water_OnDeviceCreated(dev, flags);
 }
 
 void Fx_OnLostDevice()
@@ -296,6 +313,7 @@ void Fx_OnLostDevice()
 	g_warnFont.OnLostDevice();
 	g_noteFont.OnLostDevice();
 	g_timesFont.OnLostDevice();
+	core::TimeOfDay_OnLostDevice();
 	if (g_gi)
 		ssgi::GI_OnLostDevice();
 	if (g_vol)
@@ -304,6 +322,8 @@ void Fx_OnLostDevice()
 		taa::Taa_OnLostDevice();
 	if (g_mb)
 		mb::Mb_OnLostDevice();
+	if (g_water)
+		water::Water_OnLostDevice();
 }
 
 void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
@@ -316,6 +336,7 @@ void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
 	g_warnFont.OnResetDevice();
 	g_noteFont.OnResetDevice();
 	g_timesFont.OnResetDevice();
+	core::TimeOfDay_OnResetDevice();
 }
 
 // ---- Device calls ------------------------------------------------------------------------------
@@ -338,6 +359,8 @@ void Fx_BeforePresent(IDirect3DDevice9* dev)
 		taa::Taa_OnPresent(dev);
 	if (g_mb)
 		mb::Mb_OnPresent(dev);
+	if (g_water)
+		water::Water_OnPresent(dev);
 	core::GpuTimer_EndFrame(dev); // after every effect's passes of the frame
 }
 
@@ -349,8 +372,10 @@ void Fx_DrawOverlays(IDirect3DDevice9* dev)
 		vol::Menu_OnPresent(dev);
 	taa::Menu_OnPresent(dev);
 	mb::Menu_OnPresent(dev);
+	water::Menu_OnPresent(dev);
 	PollAllEffectsKey(dev);
 	DrawFrameTimes(dev);
+	core::TimeOfDay_OnPresent(dev);
 	DrawWarning(dev);
 }
 
@@ -433,6 +458,16 @@ void Fx_BeforeDraw(IDirect3DDevice9* dev)
 		taa::Taa_BeforeDraw(dev);
 	if (g_mb)
 		mb::Mb_BeforeDraw(dev); // after TAA's resolve
+	if (g_water)
+		water::Water_BeforeDraw(dev); // last: the volumetrics may apply at this draw, and the scene copy must hold them
+}
+
+void Fx_AfterDraw(IDirect3DDevice9* dev)
+{
+	if (!g_water)
+		return;
+	FxScope scope;
+	water::Water_AfterDraw(dev);
 }
 
 void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs)
@@ -445,6 +480,8 @@ void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps)
 {
 	if (g_vol)
 		vol::Vol_AfterSetPixelShader(ps);
+	if (g_water)
+		water::Water_AfterSetPixelShader(ps);
 }
 
 // ---- Shaders -----------------------------------------------------------------------------------
@@ -488,4 +525,6 @@ void Fx_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* gameCode)
 {
 	if (g_vol && ps && gameCode)
 		vol::Vol_OnCreatePixelShader(ps, gameCode);
+	if (g_water && ps && gameCode)
+		water::Water_OnCreatePixelShader(ps, gameCode);
 }

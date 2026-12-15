@@ -296,6 +296,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		caps->VertexShaderVersion = D3DVS_VERSION(3, 0);
 		caps->MaxPixelShader30InstructionSlots = 32768;
 		caps->MaxPShaderInstructionsExecuted = 65535;
+		caps->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR;
 		return S_OK;
 	}
 
@@ -462,6 +463,31 @@ struct MockDevice : Gen_IDirect3DDevice9
 		*out = sb;
 		return S_OK;
 	}
+	// A recorded state block: the calls between Begin and End don't change the device (as in the
+	// runtime); the block then captures and applies the whole State, a superset of what was recorded
+	// (the tests only look at what the plugin recorded).
+	State recordFrom;
+	bool recording = false;
+	STDMETHOD(BeginStateBlock)() override
+	{
+		if (recording)
+			return D3DERR_INVALIDCALL;
+		recordFrom = st;
+		recording = true;
+		return S_OK;
+	}
+	STDMETHOD(EndStateBlock)(IDirect3DStateBlock9** out) override
+	{
+		if (!recording || !out)
+			return D3DERR_INVALIDCALL;
+		recording = false;
+		st = recordFrom;
+		auto sb = new MockStateBlock;
+		sb->live = &st;
+		sb->saved = st;
+		*out = sb;
+		return S_OK;
+	}
 	STDMETHOD(CreateVertexDeclaration)(const D3DVERTEXELEMENT9*, IDirect3DVertexDeclaration9** out) override
 	{
 		*out = new MockDecl;
@@ -529,6 +555,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		d.destBlend = st.rs[D3DRS_DESTBLEND];
 		d.blendOp = st.rs[D3DRS_BLENDOP];
 		d.colorWrite = st.rs[D3DRS_COLORWRITEENABLE];
+		d.zWrite = st.rs[D3DRS_ZWRITEENABLE];
 		memcpy(d.tex, st.tex, sizeof(d.tex));
 		memcpy(d.psConst, st.psConst, sizeof(d.psConst));
 		memcpy(d.c255, st.vsConst[255], sizeof(d.c255));

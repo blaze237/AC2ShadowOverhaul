@@ -10,7 +10,7 @@
 // metres of depth (the near fade), where Ezio and those beside him are.
 //
 // It runs on its own; with TAA it blurs TAA's resolved image (TAA's history stays sharp). Nothing
-// runs while the camera stands still. The menu is [Menu] MotionBlurMenuKey (F6, mb/menu.cpp).
+// runs while the camera stands still. The menu is opened from the main menu (mb/menu.cpp).
 #pragma once
 
 #include <windows.h>

@@ -1,0 +1,83 @@
+// The water's wave tiles: which waves each holds (no Direct3D here, so the tests can use it).
+//
+// Each tile is a sum of kWaves directional waves with whole numbers of cycles across it (so it
+// tiles), drawn by shaders/water.hlsl PS_Waves with their phases of the frame (WavePhase). Wavelengths
+// are spread evenly in log between the tile's shortest and longest; directions round the wind (some
+// of them the other way: waves bounce off the canal walls), weighted towards it. Each wave's share of
+// the tile's slope (its amplitude is that over its wave number) is equal in tile A: the eye reads
+// water from its slopes, and an equal share keeps both long and short waves visible. Speeds are the
+// dispersion of water waves: omega^2 = g k + (surface tension / density) k^3.
+//
+// Tile B, the ripples, is gentler at its short end. Close up (4K, a metre or two from the water) an
+// equal share made the shortest ripples (3 cm then, only 4.5 texels each on a 256 px tile) carry most
+// of the surface's curvature, which is what bends reflections and refractions: crossing in every
+// direction, a quarter of them running back, they made an egg-crate of standing dimples, and the
+// tile's bilinear filtering put a texel-sized facet pattern on top (the curvature 16% off the waves'
+// own). So its shortest ripples are 5 cm, the tiles 512 px (15 texels across them, the curvature
+// within 5%), their slope share falls towards the short end (shortTilt), and they keep closer to
+// the wind and seldom run back.
+#pragma once
+
+namespace water
+{
+
+enum
+{
+	kWaves = 28, // shaders/water.hlsl WATER_WAVES
+	kTileSize = 512,
+	kTileLevels = 10,
+};
+
+struct Wave
+{
+	float kx, ky;  // 2 pi x cycles across the tile, along x and y
+	float amp;     // metres
+	double omega;  // rad/s
+	double phase0;
+};
+
+struct Tile
+{
+	float size = 1; // metres
+	Wave waves[kWaves] = {};
+};
+
+// What a tile holds (lengths in metres at wave size 1).
+struct Spectrum
+{
+	float size;      // the tile
+	float shortest, longest;
+	float rmsSlope;  // both axes together
+	float spread;    // degrees either side of the wind
+	float backShare; // the share of waves running against the wind
+	float shortTilt; // a wave's slope share goes as (length / longest)^shortTilt (0 = equal shares)
+	float windOffset; // degrees, added to the wind direction
+	unsigned seed;
+};
+
+// Where the tiles sit (at wave size 1): tile A 10 m with waves 0.25-6 m long; tile B (the ripples)
+// 1.7 m, 5-80 cm. PS_Water also samples tile A 2.63 times bigger, turned 37 degrees, at 0.7 (the
+// swell).
+constexpr float kTileA = 10.0f, kTileB = 1.7f;
+constexpr Spectrum kSpectrumA = { kTileA, 0.25f, 6.0f, 0.07f, 100.3f, 0.25f, 0.0f, 0.0f, 0x5EA1u };
+constexpr Spectrum kSpectrumB = { kTileB, 0.05f, 0.8f, 0.06f, 65.0f, 0.1f, 0.5f, 20.0f, 0xC0A57u };
+constexpr float kSwellScale = 2.63f, kSwellAngle = 37.0f, kSwellWeight = 0.7f;
+
+void BuildTile(Tile& t, const Spectrum& sp, float waveSize, float windDeg);
+// Both tiles for a wave size and wind direction (degrees).
+void BuildTiles(float waveSize, float windDeg, Tile& a, Tile& b);
+// A wave's phase at `time` (seconds of wave time), in [0, 2 pi).
+float WavePhase(const Wave& w, double time);
+
+// What PS_Waves draws into mip level `level` of a tile at `time`: its c0 (c_WaveParams) and per wave
+// (kx, ky, amplitude, phase). The levels aren't made by shrinking the one above (StretchRect): each is
+// drawn from the waves themselves, every wave's amplitude times how much of it a Gaussian over the
+// level's texels (sigma kMipSigma texels) keeps, so a level holds only the waves it can show; what
+// the filter takes away goes into the level's mean squared slope (c0.x, added to every texel's: the
+// slope variance PS_Water widens the sun's highlight by). A wave a level can't hold is gone from it,
+// never folded into a pattern its few texels can show: the coarsest levels, used along the far
+// edges of the water at grazing views, are flat there (the mean of whole-cycle waves).
+constexpr float kMipSigma = 0.8f;
+void LevelConstants(const Tile& t, int level, double time, float c0[4], float waves[kWaves][4]);
+
+} // namespace water
