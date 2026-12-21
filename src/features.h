@@ -60,6 +60,7 @@ void Fx_Flush(); // at exit: saves pending menu changes
 
 void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DWORD behaviourFlags, const D3DPRESENT_PARAMETERS* pp);
 void Fx_OnLostDevice();                                   // before Reset
+void Fx_OnDeviceDestroyed(); // the game made a new device: what the effects made on the old one goes (before Fx_OnDeviceCreated)
 void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp); // after a successful Reset
 
 // Device calls. Before* may run effect passes first.

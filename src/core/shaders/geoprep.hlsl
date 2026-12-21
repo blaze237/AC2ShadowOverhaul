@@ -1,6 +1,6 @@
 // Shared half-resolution geometry prep (core/geoprep.h): view-space normal and view z per 2x2 block
-// of the game's z/w target, computed once per frame for ambient occlusion (GTAO, contact shadows)
-// and SSGI (trace, temporal, blur).
+// of the game's z/w target, computed once per frame for ambient occlusion (GTAO; the contact
+// shadows reconstruct the depth's normal themselves, src/shaders/ao.hlsl) and SSGI (trace, temporal, blur).
 //
 // Compiled by tools/gen_shaders.c into src/core/shaders_gen.h - run it after editing this file.
 //
@@ -106,8 +106,7 @@ float3 OctDecode(float2 e)
 static const float kAgree = 0.2;
 // The lowest the normal may face the camera: normal maps and smoothed vertex normals can point away
 // from the viewer on surfaces seen at a grazing angle. GTAO would then count nearly the whole slice
-// as below the horizon (XeGTAO's projected-normal clamp limits but doesn't remove that), and the
-// contact shadow ray would start into the surface. Such normals are bent towards the camera until
+// as below the horizon (XeGTAO's projected-normal clamp limits but doesn't remove that). Such normals are bent towards the camera until
 // they face it by this much (the depth's normal faces it by construction).
 static const float kMinFacing = 0.05;
 

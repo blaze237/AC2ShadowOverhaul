@@ -6,13 +6,14 @@
 // render target 1, transparents, glow into the back buffer, post-processing reading the scene
 // colour, HUD), with the camera moving a little every frame. Checks:
 //   - frame 1 (no camera to compare with): no motion blur passes
-//   - from frame 2: right before the post draw (after TAA's output when TAA is on), prep, tile max,
-//     neighbour max and the blur into the scene colour (colour channels only), the z/w target read
+//   - from frame 2: right before the post draw (after TAA's output when TAA is on), prep, tile max
+//     (across, then down), neighbour max and the blur into the scene colour (colour channels only), the z/w target read
 //   - the game's state at the post draw is its own again
 //   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the F6 menu,
 //     which saves it
-//   - none while the camera stands still (or moves too little to blur a pixel), on a camera cut, on the first frame after a Reset, or
-//     while the all-effects key (F5) has everything off
+//   - none while the camera stands still (or moves too little to blur a pixel), on a camera cut, on a
+//     camera snap (a jump too small for a cut, src/mb/snap.h; the frame after it blurs again), on
+//     the first frame after a Reset, or while the all-effects key (F5) has everything off
 //
 // Usage: AssassinsCreedIIGame.exe [taa | off | retry | pure]
 //   (default) motion blur alone
@@ -235,16 +236,22 @@ int main(int argc, char** argv)
 			CHECK(passes.empty(), "%s: %zu motion blur passes (expected none)", what, passes.size());
 			return;
 		}
-		CHECK(passes.size() == 4, "%s: %zu motion blur passes (expected 4)", what, passes.size());
-		if (passes.size() != 4)
+		CHECK(passes.size() == 5, "%s: %zu motion blur passes (expected 5)", what, passes.size());
+		if (passes.size() != 5)
 			return;
 		CHECK(passes.front() > t.glow && passes.back() == t.post - 1, "%s: the passes aren't right before the post draw", what);
-		const char* order[4] = { "mb-prep", "mb-tilemax", "mb-neighbormax", "mb-reconstruct" };
-		for (int k = 0; k < 4; k++)
+		// The tile max runs twice: across the tiles' rows (c11 = 1, 0), then down them (0, 1).
+		const char* order[5] = { "mb-prep", "mb-tilemax", "mb-tilemax", "mb-neighbormax", "mb-reconstruct" };
+		for (int k = 0; k < 5; k++)
 		{
 			const char* n = E2E_PassName(L.draws[passes[k]]);
 			CHECK(n && !strcmp(n, order[k]), "%s: pass %d is %s (expected %s)", what, k, n ? n : "?", order[k]);
 		}
+		const float *across = L.draws[passes[1]].psConst[11], *down = L.draws[passes[2]].psConst[11];
+		CHECK(across[0] == 1 && across[1] == 0 && down[0] == 0 && down[1] == 1, "%s: the tile max's directions (c11) are %g, %g then %g, %g", what,
+			across[0], across[1], down[0], down[1]);
+		CHECK(L.draws[passes[2]].tex[0] != L.draws[passes[1]].tex[0] && L.draws[passes[3]].tex[0] != L.draws[passes[2]].tex[0],
+			"%s: the tile passes don't read each other's output", what);
 		CHECK(L.draws[passes[0]].tex[0] == g.t6, "%s: the prep pass doesn't read the z/w target", what);
 		const float* nearC = L.draws[passes[0]].psConst[10];
 		CHECK(nearC[0] == wantNear[0] && fabsf(nearC[1] - wantNear[1]) < 1e-6f, "%s: the prep pass's near fade (c10) is %g, %g (expected %g, %g)", what,
@@ -377,6 +384,32 @@ int main(int argc, char** argv)
 	checkFrame(g.Frame(eye), false, "camera cut");
 	eye += 0.05;
 	checkFrame(g.Frame(eye), on, "frame after the cut");
+
+	// Jumps too small for the shared cut (src/mb/snap.h). The camera moves 5 cm a frame (about 4.5 px
+	// of half-streak at 7 m), then 60 cm at once: many times last frame's motion and beyond half the
+	// longest streak. A steady pan of 80 cm a frame blurs from its second frame; a 2.5 m jump in it is
+	// only 3 times its motion but more than a metre in one frame (2.5 m: the limit grows with the
+	// frame time, 40 m/s, and a mock frame could take a few tens of milliseconds).
+	printf("== camera snaps\n");
+	eye += 0.05;
+	checkFrame(g.Frame(eye), on, "moving before the snap");
+	eye += 0.6;
+	checkFrame(g.Frame(eye), false, "a 60 cm snap");
+	eye += 0.05;
+	checkFrame(g.Frame(eye), on, "frame after the snap");
+	eye += 0.8;
+	checkFrame(g.Frame(eye), false, "a fast pan's first frame (a jump from 5 cm)");
+	for (int f = 0; f < 3; f++)
+	{
+		eye += 0.8;
+		checkFrame(g.Frame(eye), on, "a steady fast pan");
+	}
+	eye += 2.5;
+	checkFrame(g.Frame(eye), false, "a 2.5 m jump in the fast pan");
+	eye += 0.8;
+	checkFrame(g.Frame(eye), on, "the fast pan after the jump");
+	if (on)
+		CHECK(E2E_LogCount("Motion blur: a camera snap") == 1, "the first snap wasn't logged (once)");
 
 	printf("== Reset\n");
 	CHECK(SUCCEEDED(g.dev->Reset(&pp)), "Reset failed");

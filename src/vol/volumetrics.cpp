@@ -17,8 +17,8 @@
 // high the cover over a shaded point is, which takes the sky light away under roofs, vaults and in
 // tombs (SunAndSky in the shader).
 //
-// Noise: a tiling 3D noise volume (noise.h), made once and kept in D3DPOOL_MANAGED (it survives
-// Reset), drifts with the wind over a QueryPerformanceCounter clock; the shader modulates the
+// Noise: a tiling 3D noise volume (noise.h), its data made once on a worker thread, the texture kept
+// in D3DPOOL_MANAGED (it survives Reset), drifts with the wind over a QueryPerformanceCounter clock; the shader modulates the
 // density with it.
 
 #include "volumetrics.h"
@@ -32,6 +32,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <memory>
 #include <unordered_map>
 
 namespace vol
@@ -355,6 +356,9 @@ static const core::DeviceFns& D = core::Orig();
 static core::RenderTarget g_fog[2], g_shaft[2];
 static UINT g_w, g_h, g_lw, g_lh, g_sw, g_sh, g_div;
 static core::PassState g_state;
+// What the passes set (Apply): samplers 0-6, c0-c31 and multisampling off.
+static const D3DRENDERSTATETYPE kPassRenderStates[] = { D3DRS_MULTISAMPLEANTIALIAS };
+static const core::PassStateDesc kPassState = { 7, 32, kPassRenderStates, 1 };
 static IDirect3DVertexShader9* g_vs;
 static IDirect3DPixelShader9 *g_psMarch, *g_psBlur, *g_psMask, *g_psRadial, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -362,7 +366,7 @@ static bool g_failed = false; // can't run on this device: no shader model 3.0, 
 static core::CreateRetry g_retry("Volumetrics"); // its render targets / state block couldn't be made: later
 static const UINT kShaftsDiv = 4;
 // The noise volume (noise.h): kNoiseSize^3 L8 with mips, the cube kNoiseTile x NoiseSize metres
-// across. Made the first time the noise is wanted; if it can't be (no volume texture support, or a
+// across. Made the first time the noise is wanted (EnsureNoise); if it can't be (no volume texture support, or a
 // D3D9Ex device, which has no D3DPOOL_MANAGED), the fog runs without noise.
 static IDirect3DVolumeTexture9* g_noise;
 static bool g_noiseFailed = false;
@@ -450,7 +454,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	for (int i = 0; i < 2; i++)
 		if (!MakeTarget(dev, lw, lh, g_fog[i]) || !MakeTarget(dev, sw, sh, g_shaft[i]))
 			return false;
-	HRESULT hr = g_state.Create(dev);
+	HRESULT hr = g_state.Create(dev, kPassState);
 	if (FAILED(hr))
 		return Retry("could not create a state block", hr);
 	g_retry.Succeeded();
@@ -465,22 +469,107 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	return true;
 }
 
-// The noise volume, made once (D3DPOOL_MANAGED: kept across Reset, like the shaders).
+// The noise volume's data is made on a worker thread (MakeNoiseVolume: millions of hash evaluations,
+// tens of milliseconds, a hitch if done mid-frame); the texture is made and filled here, on the
+// render thread, once it's ready (D3DPOOL_MANAGED: kept across Reset, like the shaders). Until then
+// the fog runs without its noise, which then fades in over a second.
+//
+// g_noiseJob: NOISE_IDLE -> NOISE_RUNNING (render thread starts the worker) -> NOISE_READY or
+// NOISE_FAILED (worker, after publishing g_noiseData) -> NOISE_IDLE (render thread, having taken the
+// data). The Interlocked calls are full barriers, so the data is complete before READY is seen.
+enum
+{
+	NOISE_IDLE,
+	NOISE_RUNNING,
+	NOISE_READY,
+	NOISE_FAILED
+};
+static volatile LONG g_noiseJob = NOISE_IDLE;
+static std::vector<std::vector<uint8_t>>* g_noiseData; // the worker's result (owned by whoever holds it)
+static double g_noiseShownAt = -1.0; // NoiseClock() when the volume was first used (for the fade in)
+
+static void MakeNoiseData()
+{
+	std::vector<std::vector<uint8_t>>* levels = nullptr;
+	try
+	{
+		levels = new std::vector<std::vector<uint8_t>>;
+		MakeNoiseVolume((int)kNoiseSize, *levels);
+	}
+	catch (...)
+	{
+		delete levels;
+		levels = nullptr;
+	}
+	g_noiseData = levels;
+	InterlockedExchange(&g_noiseJob, levels ? NOISE_READY : NOISE_FAILED);
+}
+
+// The worker holds a reference on this module (taken by the render thread before it starts), so the
+// plugin can't be unmapped under it; it drops it as it exits. Detached: nothing ever waits for it.
+static HMODULE g_noiseModule;
+static DWORD WINAPI NoiseThread(LPVOID)
+{
+	MakeNoiseData();
+	FreeLibraryAndExitThread(g_noiseModule, 0);
+	return 0;
+}
+
+static void StartNoiseJob()
+{
+	if (InterlockedCompareExchange(&g_noiseJob, NOISE_RUNNING, NOISE_IDLE) != NOISE_IDLE)
+		return;
+	HMODULE self = nullptr;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)&NoiseThread, &self))
+	{
+		g_noiseModule = self;
+		HANDLE t = CreateThread(nullptr, 0, NoiseThread, nullptr, 0, nullptr);
+		if (t)
+		{
+			CloseHandle(t);
+			return;
+		}
+		FreeLibrary(self);
+	}
+	// No thread: make it here after all (one hitch, as before).
+	LogWarn("Could not start a thread for the fog's noise volume: making it now.");
+	MakeNoiseData();
+}
+
+// The noise volume, once its data is ready: true when it can be used this frame.
 static bool EnsureNoise(IDirect3DDevice9* dev)
 {
 	if (g_noise || g_noiseFailed)
 		return g_noise != nullptr;
-	g_noiseFailed = true; // until it's done
-	D3DCAPS9 caps = {};
-	dev->GetDeviceCaps(&caps);
-	if (!(caps.TextureCaps & D3DPTEXTURECAPS_VOLUMEMAP) || !(caps.TextureCaps & D3DPTEXTURECAPS_MIPVOLUMEMAP) ||
-		caps.MaxVolumeExtent < kNoiseSize)
+	const LONG job = InterlockedCompareExchange(&g_noiseJob, NOISE_IDLE, NOISE_IDLE); // read, with a barrier
+	if (job == NOISE_RUNNING)
+		return false; // not yet: the fog runs without noise
+	if (job == NOISE_IDLE)
 	{
-		LogWarn("The GPU has no (mipmapped) volume textures: the fog runs without its noise.");
+		D3DCAPS9 caps = {};
+		dev->GetDeviceCaps(&caps);
+		if (!(caps.TextureCaps & D3DPTEXTURECAPS_VOLUMEMAP) || !(caps.TextureCaps & D3DPTEXTURECAPS_MIPVOLUMEMAP) ||
+			caps.MaxVolumeExtent < kNoiseSize)
+		{
+			g_noiseFailed = true;
+			LogWarn("The GPU has no (mipmapped) volume textures: the fog runs without its noise.");
+			return false;
+		}
+		StartNoiseJob();
+		if (InterlockedCompareExchange(&g_noiseJob, NOISE_IDLE, NOISE_IDLE) == NOISE_RUNNING)
+			return false;
+	}
+	// Ready or failed: take the data (and the job back to idle, so a new device can start another).
+	std::unique_ptr<std::vector<std::vector<uint8_t>>> owned(g_noiseData);
+	g_noiseData = nullptr;
+	const bool made = InterlockedExchange(&g_noiseJob, NOISE_IDLE) == NOISE_READY && owned;
+	g_noiseFailed = true; // until it's done
+	if (!made)
+	{
+		LogWarn("Could not make the fog's noise volume (out of memory): the fog runs without its noise.");
 		return false;
 	}
-	std::vector<std::vector<uint8_t>> levels;
-	MakeNoiseVolume((int)kNoiseSize, levels);
+	const std::vector<std::vector<uint8_t>>& levels = *owned;
 	IDirect3DVolumeTexture9* tex = nullptr;
 	HRESULT hr = dev->CreateVolumeTexture(kNoiseSize, kNoiseSize, kNoiseSize, (UINT)levels.size(), 0, D3DFMT_L8, D3DPOOL_MANAGED, &tex, nullptr);
 	if (FAILED(hr) || !tex)
@@ -505,8 +594,9 @@ static bool EnsureNoise(IDirect3DDevice9* dev)
 	}
 	g_noise = tex;
 	g_noiseFailed = false;
+	g_noiseShownAt = -1.0;
 	LogInfo("Fog noise volume created (%u^3, %u mip levels).", kNoiseSize, (UINT)levels.size());
-	return true;
+	return true; // the CPU copy goes with `owned`
 }
 
 // Seconds since the first call, for the wind (QueryPerformanceCounter: steady whatever the frame rate).
@@ -528,6 +618,18 @@ void Vol_OnLostDevice()
 	ReleaseFrameRefs();
 	ReleaseTargets();
 	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
+
+void Vol_OnDeviceDestroyed()
+{
+	Vol_OnLostDevice();
+	// Made again on the new device.
+	Rel(g_vs);
+	for (IDirect3DPixelShader9** ps : { &g_psMarch, &g_psBlur, &g_psMask, &g_psRadial, &g_psComposite })
+		Rel(*ps);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
+	Rel(g_noise);
+	g_noiseFailed = false;
 }
 
 // ---- Frame tracking ----------------------------------------------------------------------------
@@ -787,6 +889,16 @@ static void Apply(IDirect3DDevice9* dev)
 		shaftFade = Clampf((sunView[2] - 0.02f) * 5.0f, 0.0f, 1.0f) * Clampf((3.0f - edge) * 0.5f, 0.0f, 1.0f);
 	}
 	const bool shafts = (g_set.shaftsOn || g_set.view == 3) && shaftFade > 0.0f && sceneTex;
+	// Shafts only, with the sun off screen or behind the camera: nothing to add to the scene. (The
+	// shafts-only debug view still draws, to show black rather than the unchanged scene.)
+	if (!fog && !shafts && g_set.view == 0)
+	{
+		depthTex->Release();
+		Rel(sceneTex);
+		ReleaseFrameRefs();
+		g_status = "running (sun off screen: no shafts)";
+		return;
+	}
 
 	g_state.Save(dev);
 	core::GpuTimer_Begin(dev, core::GT_VOL);
@@ -836,7 +948,7 @@ static void Apply(IDirect3DDevice9* dev)
 		copy4(16, S.offsetX);
 		copy4(17, S.offsetY);
 		copy4(18, S.bias);
-		set4(19, S.fade[0], S.fade[1], clouds ? 1.0f : 0.0f, 0);
+		set4(19, S.fade[0], S.fade[1], 0, 0);
 		// Sky occlusion (SunAndSky): cover height (m) = (depth - stored) / |atlas units per metre| x sun height.
 		// The sun is the only direction the atlas tests, so with a low sun most of the town is shaded
 		// from low cover and would read as indoors: below ~6 degrees the occlusion is off (the fog has
@@ -862,16 +974,24 @@ static void Apply(IDirect3DDevice9* dev)
 			const double u = (C.eye[k] - wind[k] * time) / tile;
 			c[30][k] = (float)(u - floor(u));
 		}
-		c[30][3] = g_set.noiseAmount;
+		// Fades in over a second the first time it's used (the fog ran without it while it was made).
+		if (g_noiseShownAt < 0.0)
+			g_noiseShownAt = time;
+		c[30][3] = g_set.noiseAmount * Clampf((float)(time - g_noiseShownAt), 0.0f, 1.0f);
 		c[31][0] = (float)(1.0 / tile);
 		// Mip level = log2(step length in texels) + this; the extra half level keeps clear of detail
 		// the step spacing only just resolves.
 		c[31][1] = (float)(log2(kNoiseSize / tile) + 0.5);
 	}
+	// The cloud texture and its scale come from the game's shading, not the shadow atlas.
+	c[19][2] = clouds ? 1.0f : 0.0f;
 	if (clouds)
 		copy4(20, F.cloudUV);
 	set4(21, F.sunDir[0], F.sunDir[1], F.sunDir[2], g_set.anisotropy);
-	set4(22, F.sunCol[0] * sunI, F.sunCol[1] * sunI, F.sunCol[2] * sunI, 0);
+	// Without the shadow map nothing tells the fog where the sun is blocked, so it would glow with
+	// sunlight through walls and indoors: it only scatters the sky light then.
+	const float sunS = shadowed ? sunI : 0.0f;
+	set4(22, F.sunCol[0] * sunS, F.sunCol[1] * sunS, F.sunCol[2] * sunS, 0);
 	if (F.fog)
 		set4(23, F.fogColor[0] * ambI, F.fogColor[1] * ambI, F.fogColor[2] * ambI, 0);
 	// w: added to the step noise (0 unless TAA averages frames)
@@ -953,7 +1073,7 @@ static void Apply(IDirect3DDevice9* dev)
 	Rel(sceneTex);
 	ReleaseFrameRefs();
 
-	g_status = shadowed ? "running" : "running (no shadow map found: fog is not shadowed)";
+	g_status = shadowed ? "running" : "running (no shadow map found: fog has sky light only)";
 	if (g_framesApplied++ == 0)
 	{
 		LogInfo("First frame applied: camera at (%.1f, %.1f, %.1f), near %.3f m, far %.0f m, horizontal fov %.1f deg%s.", C.eye[0], C.eye[1],
@@ -968,7 +1088,7 @@ static void Apply(IDirect3DDevice9* dev)
 			clouds ? "used" : "off", g_passDraws);
 		LogInfo("  applied %s; sky occlusion %.2f for this sun (of %.2f); noise %s.",
 			g_skySeen && g_set.placement == 0 ? "after the sky, before transparents" : "when the game left the scene target", (double)c[31][2],
-			(double)g_set.skyOcclusion, noise ? "on" : g_set.noiseAmount > 0 ? "unavailable" : "off");
+			(double)g_set.skyOcclusion, noise ? "on" : g_set.noiseAmount <= 0 ? "off" : g_noiseFailed ? "unavailable" : "still being made");
 	}
 }
 

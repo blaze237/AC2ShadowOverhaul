@@ -15,7 +15,8 @@
 // map). The combine is the first mad or add that adds a term carrying only AMB to a term carrying
 // only SH: the AMB term is the complete indirect light, the SH term the shadowed sun light. From
 // there the lit colour may only have terms added to it (mad with the lit colour as addend, add,
-// mov) until the final mad into oC0, which gives the fog factor. The albedo (for the bounce light)
+// mov) until the final mad into oC0, which gives the fog factor (none of these, the combine and
+// final included, may saturate it for AO: AO's outputs are 0 there). The albedo (for the bounce light)
 // is the factor the sun or ambient light is multiplied by that carries neither taint.
 //
 // Shading normal. g_AmbientCube is evaluated with the per-pixel normal the shader lights with
@@ -48,9 +49,28 @@
 //     G.xy  = G.xy / G.w ; G.z = Q.y / G.w     (G.z: 1 / the view z the texel should hold)
 //     Q     = tex2Dlod(s13, G.xy, 0)           (light, view z there)
 //     Q.w   = |Q.w * G.z - 1| - tolerance      (>= 0: the texel shows another surface)
+//   where it does, the texels at the two opposite corners of the filter footprint, each read alone
+//   (at its centre) and checked the same way; the first that matches is used (issue #12: at a
+//   silhouette the filtered z matches neither side, and a near object's edge took the background's
+//   light from the last level). Each read is repeated where an earlier one matched, which then
+//   returns the same, so the result stays in Q without another temp:
+//     Q.xy  = G.xy - frac(G.xy * c215.xy - 0.5) * c215.zw     (the lower corner's centre)
+//     G.xy  = Q.w >= 0 ? Q.xy : G.xy ; Q = tex2Dlod(s13, G.xy, 0) ; Q.w = the check as above
+//     Q.xy  = G.xy + c215.zw                                  (the upper corner's)
+//     G.xy  = Q.w >= 0 ? Q.xy : G.xy ; Q = tex2Dlod(s13, G.xy, 0) ; Q.w = the check
+//   then, where neither matches, the still texel: the one under this very pixel, not reprojected.
+//   The player moves with the camera, so he stays put on screen: the camera's reprojection sends his
+//   pixels, and the background he has just uncovered beside him, to texels showing something else,
+//   every frame while he moves. The last level there mixed his light into the background's, a dark
+//   trail that followed him. Under the pixel itself, last frame showed the same (he barely moved on
+//   screen); checked against the same expected z (camera motion between two frames changes it by far
+//   less than the tolerance):
+//     Q.xy  = (vPos / 2 - frac(vPos / 2) + 0.5) * c215.zw
+//     G.xy  = Q.w >= 0 ? Q.xy : G.xy ; Q = tex2Dlod(s13, G.xy, 0) ; Q.w = the check
 //     G     = Q.w >= 0 ? tex2Dlod(s13, G.xy, last level) : Q
 //     indirect' = albedo * G + indirect
-//   (Kg = (1, 0, tolerance, last level).) Without the z/w copy, the plain tex2D(s13, G.xy / G.w).
+//   (Kg = (1, 0, tolerance, last level), Kh.xy = (-0.5, 0.5), c215 = the GI texture's (w, h, 1 / w, 1 / h).)
+//   Without the z/w copy, the plain tex2D(s13, G.xy / G.w).
 //   and the combine reads indirect' instead. Everything after it (other light, fog) is unchanged, so
 //   the bounce light is fogged exactly like the game's ambient light. A shader with no GI texture
 //   bound samples black and renders exactly as before.
@@ -203,6 +223,7 @@ struct Lighting
 	DWORD sunSrc = 0;             // its source carrying the shadow (zeroing it removes the sun term)
 	DWORD fogSrc = 0;             // the fog factor at the final instruction (0: no fog)
 	bool fogNegatable = true;     // it can be negated with a source modifier (AO needs -fog)
+	bool litSaturated = false;    // _sat on the lit colour from the combine to the final (AO can't use it)
 	bool albedoFound = false;
 	std::string albedoWhy;
 	DWORD albedo = 0;   // source token, as read by instruction albedoI
@@ -423,6 +444,7 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 				haveComb = true;
 				f.combI = i;
 				f.form = form;
+				f.litSaturated = (d & 0x00100000u) != 0;
 				for (int k = 0; k < 4; k++)
 					res[k] |= T_LIT;
 			}
@@ -443,6 +465,10 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 					litMask |= 1 << s;
 				}
 			}
+			// A clamp on the way to the final colour (_sat) can leave less in the scene than the light
+			// AO captured, and the composite would then take the scene colour below zero.
+			if (litSrc && !haveFinal && (d & 0x00100000u))
+				f.litSaturated = true;
 			bool toColour0 = RegType(d) == REG_COLOROUT && RegNum(d) == 0 && (DstMask(d) & (X | Y | Z));
 			if (toColour0)
 			{
@@ -758,33 +784,33 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 	bool constUsed[256];
 	if (!RegisterUsage(code, insts, vars, maxTemp, constUsed))
 		return failBoth("relative constant addressing", "relative constant addressing");
-	for (int c = GI_CONST; c < GI_CONST + ssgi::GI_CONSTS && gi; c++)
+	for (int c = ssgi::GI_TEXEL_CONST; c < GI_CONST + ssgi::GI_CONSTS && gi; c++)
 		if (constUsed[c])
 		{
 			gi = false;
-			r.giWhy = "constants c216-c219 already used";
+			r.giWhy = "constants c215-c219 already used";
 		}
 
 	Lighting L;
 	std::string why;
 	const bool found = (gi || (ao && !aoZero)) && AnalyseLighting(code, insts, vars, L, why);
-	bool aoMatched = ao && !aoZero && found && L.fogNegatable;
+	bool aoMatched = ao && !aoZero && found && L.fogNegatable && !L.litSaturated;
 	if (ao && !aoMatched)
-		r.aoWhy = aoZero ? "zero outputs asked for" : !found ? why : "unusual fog factor";
+		r.aoWhy = aoZero ? "zero outputs asked for" : !found ? why : !L.fogNegatable ? "unusual fog factor" : "lit colour saturated";
 	if (gi && !(found && L.albedoFound))
 	{
 		gi = false;
 		r.giWhy = !found ? why : L.albedoWhy;
 	}
 
-	// Constants: AO's highest free one at or below c223 (clear of SSGI's c216-c219), SSGI's below c216.
-	const int Ka = ao ? FreeConst(constUsed, 223, gi ? GI_CONST : -1, gi ? GI_CONST + ssgi::GI_CONSTS - 1 : -1) : -1;
+	// Constants: AO's highest free one at or below c223 (clear of SSGI's c215-c219), SSGI's below c215.
+	const int Ka = ao ? FreeConst(constUsed, 223, gi ? ssgi::GI_TEXEL_CONST : -1, gi ? GI_CONST + ssgi::GI_CONSTS - 1 : -1) : -1;
 	if (ao && Ka < 0)
 	{
 		ao = aoMatched = false;
 		r.aoWhy = "no free constant register";
 	}
-	const int Kg = gi ? FreeConst(constUsed, GI_CONST - 1, -1, -1, Ka) : -1;
+	const int Kg = gi ? FreeConst(constUsed, ssgi::GI_TEXEL_CONST - 1, -1, -1, Ka) : -1;
 	if (gi && Kg < 0)
 	{
 		gi = false;
@@ -836,6 +862,9 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 	bool haveDef = false;
 	// Its sources are inputs and constants, so the copy can run before the combine.
 	const bool depthExact = gi && FindDepthSlice(code, insts, writeI, defI, haveDef);
+	// Kh = (-0.5, 0.5, 0, 0) for the edge texels and the still texel; without a free register, straight
+	// to the last level.
+	const int Kh = depthExact ? FreeConst(constUsed, Kg - 1, -1, -1, Ka) : -1;
 
 	std::vector<DWORD> out;
 	out.reserve(endPos + 96);
@@ -865,6 +894,8 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 		e.I(OP_DCL, { 0x90000000u, Dst(REG_SAMPLER, GI_SAMPLER, 0xF) });
 		e.I(OP_DEF, { Dst(REG_CONST, Kg, 0xF), FloatBits(1.0f), FloatBits(0.0f), FloatBits(ssgi::kGiDepthTolerance),
 		                 FloatBits((float)(ssgi::GI_LEVELS - 1)) });
+		if (Kh >= 0)
+			e.I(OP_DEF, { Dst(REG_CONST, Kh, 0xF), FloatBits(-0.5f), FloatBits(0.5f), FloatBits(0.0f), FloatBits(0.0f) });
 	}
 	if (ao)
 		e.I(OP_DEF, { Dst(REG_CONST, Ka, 0xF), FloatBits(0.0f), FloatBits(1.0f), FloatBits(2.0f), FloatBits(1.0f / 1048576.0f) });
@@ -952,11 +983,43 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 			{
 				// The depth check (see the top): the texel, or the last level where it shows another surface.
 				const DWORD qw = Src(REG_TEMP, Q, Rep(3));
+				const DWORD gSrc = Src(REG_TEMP, G, kIdentity), qSrc = Src(REG_TEMP, Q, kIdentity);
+				const DWORD gXy = Dst(REG_TEMP, G, X | Y), qXy = Dst(REG_TEMP, Q, X | Y);
+				auto readChecked = [&]() {
+					e.I(OP_TEXLDL, { Dst(REG_TEMP, Q, 0xF), gSrc, Src(REG_SAMPLER, GI_SAMPLER, kIdentity) });
+					e.I(OP_MAD, { Dst(REG_TEMP, Q, W), qw, Src(REG_TEMP, G, Rep(2)), Src(REG_CONST, Kg, Rep(0), true) });
+					e.I(OP_ADD, { Dst(REG_TEMP, Q, W), (qw & ~0x0F000000u) | (0xBu << 24), Src(REG_CONST, Kg, Rep(2), true) });
+				};
 				e.I(OP_MUL, { Dst(REG_TEMP, G, Z), Src(REG_TEMP, Q, Rep(1)), Src(REG_TEMP, G, Rep(3)) });
 				e.I(OP_MOV, { Dst(REG_TEMP, G, W), Src(REG_CONST, Kg, Rep(1)) });
-				e.I(OP_TEXLDL, { Dst(REG_TEMP, Q, 0xF), Src(REG_TEMP, G, kIdentity), Src(REG_SAMPLER, GI_SAMPLER, kIdentity) });
-				e.I(OP_MAD, { Dst(REG_TEMP, Q, W), qw, Src(REG_TEMP, G, Rep(2)), Src(REG_CONST, Kg, Rep(0), true) });
-				e.I(OP_ADD, { Dst(REG_TEMP, Q, W), (qw & ~0x0F000000u) | (0xBu << 24), Src(REG_CONST, Kg, Rep(2), true) });
+				readChecked();
+				if (Kh >= 0)
+				{
+					// The footprint's corner texels (see the top).
+					const DWORD size = Src(REG_CONST, ssgi::GI_TEXEL_CONST, kIdentity);
+					// Not one mad: D3D9's validator rejects an instruction reading two different
+					// constant registers (c215 and Kh), and every rewritten shader with it.
+					e.I(OP_MUL, { qXy, gSrc, size });
+					e.I(OP_ADD, { qXy, qSrc, Src(REG_CONST, Kh, Rep(0)) });
+					e.I(OP_FRC, { qXy, qSrc });
+					e.I(OP_MAD, { qXy, qSrc, Src(REG_CONST, ssgi::GI_TEXEL_CONST, Swz(2, 3, 2, 3), true), gSrc });
+					e.I(OP_CMP, { gXy, qw, qSrc, gSrc });
+					readChecked();
+					e.I(OP_ADD, { qXy, gSrc, Src(REG_CONST, ssgi::GI_TEXEL_CONST, Swz(2, 3, 2, 3)) });
+					e.I(OP_CMP, { gXy, qw, qSrc, gSrc });
+					readChecked();
+					// The still texel (see the top): the half-res texel under this pixel, at its centre,
+					// (floor(vPos / 2) + 0.5) / size = (vPos / 2 - frac(vPos / 2) + 0.5) * c215.zw.
+					const DWORD vpos = Src(REG_MISC, 0, Swz(0, 1, 0, 1));
+					const DWORD half = Src(REG_CONST, Kh, Rep(1));
+					e.I(OP_MUL, { qXy, vpos, half });
+					e.I(OP_FRC, { qXy, qSrc });
+					e.I(OP_MAD, { qXy, vpos, half, Src(REG_TEMP, Q, kIdentity, true) });
+					e.I(OP_ADD, { qXy, qSrc, half });
+					e.I(OP_MUL, { qXy, qSrc, Src(REG_CONST, ssgi::GI_TEXEL_CONST, Swz(2, 3, 2, 3)) });
+					e.I(OP_CMP, { gXy, qw, qSrc, gSrc });
+					readChecked();
+				}
 				e.I(OP_MOV, { Dst(REG_TEMP, G, W), Src(REG_CONST, Kg, Rep(3)) });
 				e.I(OP_TEXLDL, { Dst(REG_TEMP, G, 0xF), Src(REG_TEMP, G, kIdentity), Src(REG_SAMPLER, GI_SAMPLER, kIdentity) });
 				e.I(OP_CMP, { Dst(REG_TEMP, G, X | Y | Z), qw, Src(REG_TEMP, G, kIdentity), Src(REG_TEMP, Q, kIdentity) });
@@ -1060,6 +1123,7 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 		g.albedoAt = insts[L.albedoI].pos;
 		g.albedoCopied = L.albedoCopy;
 		g.depthExact = depthExact;
+		g.edgeTexels = Kh >= 0;
 		g.temp = G;
 		g.temp2 = Q;
 		g.constReg = Kg;

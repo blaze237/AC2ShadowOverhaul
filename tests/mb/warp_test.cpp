@@ -16,10 +16,19 @@
 //           keeps a short streak; the post (3 m, where Ezio would be) doesn't move and stays sharp:
 //           neither the wall behind it nor the block smears over it, and it doesn't streak over them
 //   debug - near with the debug view: it shows the faded velocity (the post as standing still)
+// In every case (and for more tile sizes, partial tiles at the edges among them) the two-pass tile
+// max (across, then down) must give the tiles the old single K x K pass gave, bit for bit: that pass
+// is kept below (kTileMaxRef) and run beside it.
+// In every case the plugin's CPU estimate of the longest half-streak (src/mb/still.h) must be at
+// least the prep pass's. turn - a slight turn just under and just over the still threshold: the
+// frame the plugin skips is untouched, the one it blurs changes.
+// Then, on the CPU, the plugin's snap test (src/mb/snap.h): which jumps of the camera aren't blurred.
 // Writes mb_warp_<case>.png (top: input, bottom: output).
 //
 // The HLSL is compiled for shader model 4 in backwards-compatibility mode with MB_D3D11 defined.
 #include "core/camera.h"
+#include "mb/snap.h"
+#include "mb/still.h"
 using namespace core;
 #include <windows.h>
 #include <d3d11.h>
@@ -269,11 +278,13 @@ static void Draw(Pass& p, const Target& out, const std::vector<std::pair<const c
 
 // ---- The frame ---------------------------------------------------------------------------------
 
-static Camera MakeCamera(double eyeX)
+static Camera MakeCamera(double eyeX, double yaw = 0)
 {
-	// Looking along +z from (eyeX, 0, 0); g_World = identity, so g_WorldViewProj = P * V.
+	// Looking along +z from (eyeX, 0, 0), turned yaw radians about y; g_World = identity, so
+	// g_WorldViewProj = P * V.
 	Mat4 P = { { { kP00, 0, 0, 0 }, { 0, kP11, 0, 0 }, { 0, 0, kA, kB }, { 0, 0, 1, 0 } } };
-	Mat4 V = { { { 1, 0, 0, -eyeX }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 } } };
+	const double c = cos(yaw), s = sin(yaw);
+	Mat4 V = { { { c, 0, -s, -c * eyeX }, { 0, 1, 0, 0 }, { s, 0, c, -s * eyeX }, { 0, 0, 0, 1 } } };
 	Mat4 vp = Mul(P, V);
 	float wvp[16], world[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	for (int r = 0; r < 4; r++)
@@ -296,21 +307,55 @@ struct Case
 	UINT K;           // tile size = longest half-streak (px)
 	float nearStart = 0.0f, nearEnd = 0.0f; // the near fade (m); both 0: none
 	float debugView = 0.0f;
+	double yaw = 0; // the previous camera turned this far (radians) as well
 };
 
 struct Result
 {
 	std::vector<float> in, out, prep;
+	float longest = 0;  // the longest half-velocity of the prep pass (px)
+	float estimate = 0; // the plugin's estimate of it on the CPU (still.h)
 };
 
-static Pass g_prep, g_tileMax, g_nmax, g_recon;
+static Pass g_prep, g_tileMax, g_nmax, g_recon, g_tileMaxRef;
+
+// The single-pass tile max the two passes replaced (one K x K loop per tile), as the reference.
+static const char kTileMaxRef[] = R"(
+float4 PS_TileMaxRef(VPOS_T vpos : VPOS) : COLOR0
+{
+	float2 t = PIXEL(vpos);
+	float K = c_Blur.w;
+	float2 base = t * K;
+	float2 best = 0;
+	float bestLen = 0;
+	[loop] for (int y = 0; y < 64; y++)
+	{
+		if (y >= K)
+			break;
+		[loop] for (int x = 0; x < 64; x++)
+		{
+			if (x >= K)
+				break;
+			float2 px = min(base + float2(x, y), c_Size.xy - 1.0);
+			float2 v = Fetch(s_0, PixUV(px)).xy;
+			float l = dot(v, v);
+			if (l > bestLen)
+			{
+				bestLen = l;
+				best = v;
+			}
+		}
+	}
+	return float4(best, 0, 0);
+}
+)";
 
 static Result RunCase(const Case& cs)
 {
 	// Camera: now at x = 0; then at -dx, so the wall (20 m) moved camMovePx px on screen: a point at
 	// depth z moves -P00 * dx / z * W / 2 px when the camera moves dx (x right).
 	const double dx = -cs.camMovePx * kWallZ / (kP00 * W / 2.0);
-	Camera now = MakeCamera(0.0), then = MakeCamera(-dx);
+	Camera now = MakeCamera(0.0), then = MakeCamera(-dx, cs.yaw);
 
 	// The frame: colour and z/w.
 	std::vector<uint16_t> colour((size_t)W * H * 4);
@@ -339,7 +384,8 @@ static Result RunCase(const Case& cs)
 	Target tZw = MakeTarget(W, H, DXGI_FORMAT_R32_FLOAT, zw.data(), W * 4);
 	Target tPrep = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
 	const UINT tx = (W + K - 1) / K, ty = (H + K - 1) / K;
-	Target tTile = MakeTarget(tx, ty, DXGI_FORMAT_R16G16B16A16_FLOAT), tNmax = MakeTarget(tx, ty, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	Target tTileRows = MakeTarget(tx, H, DXGI_FORMAT_R16G16B16A16_FLOAT), tTile = MakeTarget(tx, ty, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	Target tNmax = MakeTarget(tx, ty, DXGI_FORMAT_R16G16B16A16_FLOAT), tTileRef = MakeTarget(tx, ty, DXGI_FORMAT_R16G16B16A16_FLOAT);
 	Target tOut = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
 	float reproj[4][4];
@@ -360,18 +406,43 @@ static Result RunCase(const Case& cs)
 		{ cs.nearStart, nearScale, 0.0f, 0.0f },
 	};
 	const char* names[11] = { "c_Size", "c_Proj", "c_Proj2", "c_Reproj0", "c_Reproj1", "c_Reproj2", "c_Reproj3", "c_Blur", "c_Params", "c_Tiles", "c_Near" };
-	for (Pass* p : { &g_prep, &g_tileMax, &g_nmax, &g_recon })
+	for (Pass* p : { &g_prep, &g_tileMax, &g_nmax, &g_recon, &g_tileMaxRef })
 		for (int k = 0; k < 11; k++)
 			SetConst(*p, names[k], c[k]);
 
 	Draw(g_prep, tPrep, { { "s_0", tZw.srv } });
-	Draw(g_tileMax, tTile, { { "s_0", tPrep.srv } });
+	// The tile max as motionblur.cpp runs it: across (c11 = 1, 0, 1 / width, 1 / height), then down.
+	const float across[4] = { 1.0f, 0.0f, 1.0f / W, 1.0f / H }, down[4] = { 0.0f, 1.0f, 1.0f / tx, 1.0f / H };
+	SetConst(g_tileMax, "c_TileDir", across);
+	Draw(g_tileMax, tTileRows, { { "s_0", tPrep.srv } });
+	SetConst(g_tileMax, "c_TileDir", down);
+	Draw(g_tileMax, tTile, { { "s_0", tTileRows.srv } });
+	Draw(g_tileMaxRef, tTileRef, { { "s_0", tPrep.srv } });
+	{
+		std::vector<float> tile = Read(tTile), ref = Read(tTileRef);
+		size_t bad = 0, first = 0;
+		for (size_t i = 0; i < tile.size(); i++)
+			if (memcmp(&tile[i], &ref[i], 4) != 0 && !bad++)
+				first = i;
+		CHECK(bad == 0, "%s (K %u): the two-pass tile max differs from the single pass in %zu values (first at tile %zu,%zu: %g, expected %g)",
+			cs.name, K, bad, first / 4 % tx, first / 4 / tx, bad ? tile[first] : 0.0f, bad ? ref[first] : 0.0f);
+		float longest = 0;
+		for (size_t i = 0; i < ref.size(); i += 4)
+			longest = fmaxf(longest, sqrtf(ref[i] * ref[i] + ref[i + 1] * ref[i + 1]));
+		printf("  tiles (K %u, %ux%u, longest %.2f px): %s\n", K, tx, ty, longest, bad ? "DIFFER from the single pass" : "same as the single pass");
+	}
 	Draw(g_nmax, tNmax, { { "s_0", tTile.srv } });
 	Draw(g_recon, tOut, { { "s_0", tColour.srv }, { "s_1", tPrep.srv }, { "s_2", tNmax.srv } });
 
 	res.out = Read(tOut);
 	res.prep = Read(tPrep);
-	for (Target* t : { &tColour, &tZw, &tPrep, &tTile, &tNmax, &tOut })
+	// The plugin's estimate (still.h) must never be under what the prep pass gives (clamped to K).
+	for (size_t i = 0; i < res.prep.size(); i += 4)
+		res.longest = fmaxf(res.longest, sqrtf(res.prep[i] * res.prep[i] + res.prep[i + 1] * res.prep[i + 1]));
+	res.estimate = mb::LongestHalfStreak(now, reproj, W, H, 0.0f, 0.0f, cs.strength, 1.0f, cs.nearStart, cs.nearEnd);
+	CHECK(res.estimate >= res.longest * 0.999f - 1e-4f, "%s: the CPU's longest half-streak %.4f px is under the prep pass's %.4f px", cs.name, res.estimate,
+		res.longest);
+	for (Target* t : { &tColour, &tZw, &tPrep, &tTileRows, &tTile, &tNmax, &tTileRef, &tOut })
 		Free(*t);
 	return res;
 }
@@ -496,6 +567,7 @@ int main()
 	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
 		g_src.append(buf, n);
 	fclose(f);
+	g_src += kTileMaxRef;
 	if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &g_dev, nullptr, &g_ctx)))
 		return printf("no WARP device\n"), 2;
 
@@ -517,7 +589,7 @@ int main()
 		g_dev->CreateSamplerState(&s, &g_point);
 	}
 	if (!MakePass(g_prep, "PS_Prep") || !MakePass(g_tileMax, "PS_TileMax") || !MakePass(g_nmax, "PS_NeighborMax") ||
-		!MakePass(g_recon, "PS_Reconstruct"))
+		!MakePass(g_recon, "PS_Reconstruct") || !MakePass(g_tileMaxRef, "PS_TileMaxRef"))
 		return 2;
 
 	int fx, fy;
@@ -642,6 +714,56 @@ int main()
 		printf("  post %.3f (expected 0.075), wall blue %.3f (expected %.3f)\n", post, wall, wallWant);
 		CHECK(fabsf(post - 0.075f) < 0.002f && fabsf(At(r.out, PX0 + 2, PY0 + 4, 1) - 0.075f) < 0.002f, "debug: the post isn't shown still (%.3f)", post);
 		CHECK(fabsf(wall - wallWant) < 0.002f, "debug: the wall's velocity shows as %.3f, expected %.3f", wall, wallWant);
+	}
+	{
+		// The CPU's still test (still.h) against the reconstruction's own cut-off (half a pixel). A
+		// turn of the camera moves every depth alike, so the estimate is all but exact: just under
+		// the still threshold nothing may change (the passes are skipped then); just over it, they
+		// run and must change something. (Translation would add nothing here: the estimate counts
+		// the nearest depths, which this frame doesn't have.)
+		printf("== turn: a slight turn of the camera around the still threshold (still.h)\n");
+		Case probe = { "turn", 0.0, 1.0f, K, 0.0f, 0.0f, 0.0f, 1e-3 };
+		const double per = RunCase(probe).estimate / 1e-3; // px of half-streak per radian
+		for (float want : { 0.45f, 0.6f })
+		{
+			Case cs = { want < mb::kStillHalfStreak ? "turn-under" : "turn-over", 0.0, 1.0f, K, 0.0f, 0.0f, 0.0f, want / per };
+			Result r = RunCase(cs);
+			const bool same = Untouched(r, fx, fy), skip = r.estimate < mb::kStillHalfStreak;
+			printf("  estimate %.4f px, prep pass %.4f px: %s, %s\n", r.estimate, r.longest, skip ? "skipped" : "runs", same ? "untouched" : "changed");
+			CHECK(r.longest > 0.95f * r.estimate, "%s: the estimate %.4f px is far over the prep pass's %.4f px", cs.name, r.estimate, r.longest);
+			if (want < mb::kStillHalfStreak)
+				CHECK(skip && same, "%s: %s and %s (changed at %d,%d)", cs.name, skip ? "skipped" : "runs", same ? "untouched" : "changed", fx, fy);
+			else
+				CHECK(!skip && !same, "%s: %s and %s", cs.name, skip ? "skipped" : "runs", same ? "untouched" : "changed");
+		}
+	}
+	{
+		// The two-pass tile max against the single pass for more tile sizes: ones that don't divide
+		// the 320 x 180 frame (partial tiles at the right and bottom), and the largest, 64.
+		printf("== tiles: the two-pass tile max for more tile sizes\n");
+		for (UINT k : { 5u, 7u, 13u, 33u, 64u })
+		{
+			Case cs = { "tiles", 8.0, 1.0f, k }; // pan's: the wall, the block and the post all differ
+			RunCase(cs);
+		}
+	}
+	{
+		// The plugin's test for a jump of the camera (no blur that frame), at 1080p with the default
+		// settings: the longest half-streak drawn is 16 px, so jumps under 8 px pass as motion.
+		printf("== snap: which jumps of the camera aren't blurred (CPU, src/mb/snap.h)\n");
+		const float cap = 16.0f;
+		const double f60 = 1.0 / 60, f20 = 1.0 / 20;
+		CHECK(!mb::IsSnap(30.0f, 28.0f, true, cap, 0.1, f60), "snap: a steady fast pan counts as a jump");
+		CHECK(!mb::IsSnap(60.0f, 20.0f, true, cap, 0.1, f60), "snap: a pan speeding up 3 times over a frame counts as a jump");
+		CHECK(mb::IsSnap(60.0f, 5.0f, true, cap, 0.1, f60), "snap: 12 times last frame's motion passes as motion");
+		CHECK(!mb::IsSnap(7.0f, 0.5f, true, cap, 0.05, f60), "snap: a small start from still (under half the longest streak) counts as a jump");
+		CHECK(!mb::IsSnap(60.0f, 5.0f, false, cap, 0.1, f60), "snap: a jump from an unknown last frame (after a cut) counts as one");
+		CHECK(mb::IsSnap(100.0f, 90.0f, true, cap, 1.2, f60), "snap: 1.2 m in a 60 fps frame passes as motion");
+		CHECK(mb::IsSnap(100.0f, 90.0f, false, cap, 1.2, 0.0), "snap: 1.2 m with no frame time passes as motion");
+		CHECK(!mb::IsSnap(100.0f, 90.0f, true, cap, 1.2, f20), "snap: a 24 m/s fall at 20 fps (1.2 m a frame) counts as a jump");
+		CHECK(mb::IsSnap(100.0f, 90.0f, true, cap, 2.1, f20), "snap: 2.1 m in a 20 fps frame passes as motion");
+		CHECK(mb::IsSnap(100.0f, 90.0f, true, cap, 4.1, 1.0), "snap: a long hitch stretches the limit past 4 m");
+		CHECK(!mb::IsSnap(100.0f, 90.0f, true, cap, 3.9, 1.0), "snap: a long hitch's limit is below 4 m");
 	}
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
 	return g_failures ? 1 : 0;

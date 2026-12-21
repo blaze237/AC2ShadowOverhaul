@@ -7,7 +7,7 @@
 //
 // PS_Water runs with the game's water vertex shader (VS 98842530) and reads the game's constants
 // where the game's water shader has them (the registers below are its constant table's; water.cpp
-// copies them into these when a variant keeps them elsewhere). Ours are c200-c210. Samplers: the
+// copies them into these when a variant keeps them elsewhere). Ours are c200-c211. Samplers: the
 // game's s7 (planar reflection, half resolution, screen space), s8 (z/w of the opaque scene), s12
 // (world lightmap), s14 (cloud shadows), s15 (sun shadow atlas); ours s1 (a copy of the scene
 // colour taken just before the first water draw of the frame), s2 / s3 (wave tiles, see PS_Waves).
@@ -62,7 +62,7 @@ float4 c_Tiles REG(c200); // 1 / tile A size, 1 / tile A2 size, 1 / tile B size,
 float4 c_Rot REG(c201); // tile A2's rotation: cos, sin; swell weight; wave strength
 float4 c_Optics REG(c202); // 1 / clarity (m), refraction, reflection distortion, sun glints
 float4 c_Shore REG(c203); // edge softness (m), foam width (m), foam amount, debug view
-float4 c_Rough REG(c204); // base roughness^2, sun disc^2, max specular, 1 / distance the waves' bend has faded out by (m)
+float4 c_Rough REG(c204); // base roughness^2, sun disc^2, max specular, 1 / distance the waves' bend has faded out by (m; 0: never fades)
 float4 c_Absorb REG(c205); // extinction per metre per channel at clarity 1 (relative, follows the tint), wave Fresnel (0-1)
 float4 c_Tint REG(c206); // the water body's colour multipliers (1 = the game's; tint, saturation, brightness: water.cpp), the world's sea level (m; -1e5: unknown)
 float4 c_Night REG(c207); // night: the water's own light x, the reflection x, how much it's night (0-1); reflection strength
@@ -70,6 +70,12 @@ float4 c_Ssr REG(c208); // screen-space reflections: strength, farthest (m), thi
 // The far reflection colour (the lagoon material's ReflectionColor2: the game blends to it with
 // distance), w: 1 / the distance it's reached at (0: none, the material has one colour).
 float4 c_Refl2 REG(c209);
+// x: the screen-space reflections' per-frame noise offset (0..1: core::Scene_NoiseOffset, 0 without TAA).
+float4 c_Frame REG(c210);
+// The wave Fresnel (c_Absorb.w at 0 m) with distance: x the far value minus the near one (0: the same
+// everywhere), y 1 / the distance the far value is reached at (m), z the ramp's curve (1: linear;
+// more: stays near the near value longer, rising late towards the far distance; less: early).
+float4 c_Fresnel REG(c211);
 
 sampler2D s_Reflection : register(s7);
 sampler2D s_Depth      : register(s8);
@@ -260,9 +266,15 @@ float NightLift()
 // line, uv moves linearly and so does 1 / view depth (perspective), which gives the ray's depth at
 // each step. A hit is the ray passing behind the scene's surface by less than a thickness (the
 // depth the ray covers in the step, plus a little: the depth buffer has no back faces), then halved
-// down to the surface. Misses leave the planar one (the sky, distant scenery without depth); hits
-// fade near the screen's edges and for rays turned back towards the camera (what they'd show is
-// mostly off screen).
+// down to the surface. The steps start a fraction of a step along, different for each pixel (jit:
+// interleaved gradient noise): with the same steps for every pixel, something thinner than a step (a
+// railing, a ledge, a bridge deck) was found by some rows of water and stepped over by the next, in
+// bands that moved with the camera. While TAA runs the fraction also changes every frame (c_Frame.x)
+// for it to average; without TAA it's the same every frame (no flicker). The last step always lands
+// on the far end (the steps are a 23rd of the way, the last one held there): distant scenery near
+// the end of the ray is found as with even steps. Misses leave the planar one (the sky, distant
+// scenery without depth); hits fade near the screen's edges and for rays turned back towards the
+// camera (what they'd show is mostly off screen).
 
 #define SSR_STEPS 24
 #define SSR_REFINE 5
@@ -274,7 +286,7 @@ float SceneViewZ(float2 uv)
 }
 
 // rgb: the scene where the reflected ray meets it; a: how sure (0 = a miss).
-float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph)
+float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph, float jit)
 {
 	// The far end: c_Ssr.y metres, or before the near plane for a ray coming back at the camera.
 	float tEnd = c_Ssr.y;
@@ -291,7 +303,11 @@ float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph)
 	float sPrev = 0.0, sHit = -1.0, zPrev = -Pv.z;
 	[loop] for (int k = 1; k <= SSR_STEPS; k++)
 	{
-		float sk = sEnd * k * (1.0 / SSR_STEPS);
+#ifdef WATER_SSR_EVEN
+		float sk = sEnd * k * (1.0 / SSR_STEPS); // tests/water/warp_test.cpp: the even steps, to compare
+#else
+		float sk = sEnd * saturate((k - jit) * (1.0 / (SSR_STEPS - 1)));
+#endif
 		float zr = 1.0 / lerp(iz0, iz1, sk);
 		float zs = SceneViewZ(lerp(uv0, uv1, sk));
 		float thick = c_Ssr.z + c_Ssr.w * zr + (zr - zPrev);
@@ -353,7 +369,7 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	// plane and water at other heights (rivers) keep their own positions, with no line between. (Never
 	// a switch: one shows as a line, and the sea level itself is unreachable near the horizon.)
 	// seaScale: that point's distance along the view ray over the mesh's (the screen-space reflection
-	// starts there too).
+	// starts there too, if it's not under the mesh).
 	float seaA = 0.25 * saturate(2.0 - abs(world.z - c_Tint.w));
 	float seaScale = clamp((world.z + i.toEye.z - c_Tint.w) / max(i.toEye.z, 1e-3), 1.0 - seaA, 1.0 + seaA);
 	float2 wxy = world.xy + i.toEye.xy * (1.0 - seaScale);
@@ -402,7 +418,7 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	float cosD = max(max(saturate(dot(Nm, V)), V.z), 0.02);
 	float depthV = max(zBottom - zWater, 0.0) * toRay * cosD;
 	// The waves' bend fades smoothly to none by the fade distance: far away a pixel covers many waves,
-	// and the few slopes it lands on change every frame, so the bend flickers.
+	// and the few slopes it lands on change every frame, so the bend flickers. Off (c_Rough.w 0): no fade.
 	float bendFade = saturate(1.0 - dist * c_Rough.w);
 	bendFade *= bendFade;
 	float2 refrOffset = tiltScreen * c_Optics.y * bendFade * min(depthV, 3.0) / max(zWater, 0.5);
@@ -412,12 +428,13 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	// The two views' colours are blended where the test is in between, not their positions: a
 	// position in between is one nothing tested, and could land on the very post it had to avoid.
 	float useR = saturate((zR - zWaterR) * 10.0 - 0.5);
-	zR = lerp(zBottom, zR, useR);
 	float3 refr = lerp(tex2Dlod(s_Scene, float4(uv, 0, 0)).rgb, tex2Dlod(s_Scene, float4(uvR, 0, 0)).rgb, useR);
 	// How far light from what's seen there travels under water: its depth there over the cosine of the
 	// refracted ray (Snell, water 1.333: light enters steeper than the view grazes the surface, so at
-	// most 1.5 x the depth, never the metres the straight view ray runs at a grazing angle).
-	float depthR = max(zR - zWaterR, 0.0) * toRay * cosD;
+	// most 1.5 x the depth, never the metres the straight view ray runs at a grazing angle). The depth
+	// is blended like the colours: where the shifted view is rejected, it's the depth straight down
+	// here (bottom and water surface both at this pixel, not the water extrapolated to the other).
+	float depthR = max(lerp(zBottom - zWater, zR - zWaterR, useR), 0.0) * toRay * cosD;
 	float sinI2 = 1.0 - NdotV * NdotV;
 	float path = depthR / sqrt(1.0 - sinI2 / 1.777);
 
@@ -456,9 +473,12 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 		// steep waves at grazing angles fade out: they'd find the bottom, not a reflection.
 		float3 Ns = normalize(Ng + float3(-w.s * (c_Optics.z * bendFade), 0));
 		float3 R = reflect(-V, Ns);
-		// From where the view ray meets the sea level, like the waves: the same on both meshes.
-		float3 Pv = float3(dot(g_WorldToView[0], float4(world, 1.0)), dot(g_WorldToView[1], float4(world, 1.0)), -zWater) * seaScale;
-		hit = TraceSsr(Pv, normalize(ToView(R)), Ph);
+		// From where the view ray meets the sea level, like the waves: the same on both meshes. But
+		// never further than the mesh: water above the sea level (a canal a metre up) would start the
+		// ray under its surface, where the bed at shallow edges and steps counts as a hit at once.
+		float3 Pv = float3(dot(g_WorldToView[0], float4(world, 1.0)), dot(g_WorldToView[1], float4(world, 1.0)), -zWater) * min(seaScale, 1.0);
+		float jit = frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))) + c_Frame.x);
+		hit = TraceSsr(Pv, normalize(ToView(R)), Ph, jit);
 		hit.a *= saturate(dot(R, Ng) / cosV * 4.0); // relative to the unbent reflection: grazing views keep theirs
 		refl = lerp(refl, hit.rgb, hit.a * c_Ssr.x);
 	}
@@ -466,9 +486,11 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	// Fresnel (Schlick, water's 2%): the calm surface's, moved towards the wave normal's by the wave
 	// Fresnel setting (c_Absorb.w; at grazing angles the slopes turned towards the eye show what's
 	// under the water through most of the reflection, in patches where the waves are strong), times
-	// the reflection strength setting (c_Night.w), at most 1.
+	// the reflection strength setting (c_Night.w), at most 1. The wave Fresnel setting changes with
+	// distance from its near value to its far one (c_Fresnel).
 	float Fcalm = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
-	float F = saturate(lerp(Fcalm, 0.02 + 0.98 * pow(1.0 - NdotV, 5.0), c_Absorb.w) * c_Night.w);
+	float waveF = saturate(c_Absorb.w + c_Fresnel.x * pow(saturate(dist * c_Fresnel.y), c_Fresnel.z));
+	float F = saturate(lerp(Fcalm, 0.02 + 0.98 * pow(1.0 - NdotV, 5.0), waveF) * c_Night.w);
 	// The night lift on the reflection.
 	float Fl = F * c_Night.y;
 
@@ -542,45 +564,62 @@ WaterIn FromT1(WaterInT1 i)
 	return o;
 }
 
-float4 PS_Water(WaterIn i) : COLOR0
+// The water's outputs: its colour, and its mark in TAA's water mask (core/scene.h SceneState::waterMask;
+// water.cpp binds the mask as render target 1 while TAA runs, and nothing there otherwise): coverage
+// and coverage times the surface's view depth, blended with the colour's alpha like the colour.
+struct WaterOut
 {
-	return Water(i, false, true);
+	float4 colour : COLOR0;
+	float4 mask : COLOR1;
+};
+
+WaterOut Out(float4 c, float3 world)
+{
+	WaterOut o;
+	o.colour = c;
+	o.mask = float4(1, -dot(g_WorldToView[2], float4(world, 1.0)), 0, c.a);
+	return o;
+}
+
+WaterOut PS_Water(WaterIn i)
+{
+	return Out(Water(i, false, true), i.world.xyz);
 }
 
 // The same with screen-space reflections over the planar one (water.cpp picks it while they're on).
-float4 PS_WaterSSR(WaterIn i) : COLOR0
+WaterOut PS_WaterSSR(WaterIn i)
 {
-	return Water(i, true, true);
+	return Out(Water(i, true, true), i.world.xyz);
 }
 
-float4 PS_WaterNS(WaterInNS i) : COLOR0
+WaterOut PS_WaterNS(WaterInNS i)
 {
-	return Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false, false);
+	return Out(Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false, false), i.world.xyz);
 }
 
-float4 PS_WaterNSSSR(WaterInNS i) : COLOR0
+WaterOut PS_WaterNSSSR(WaterInNS i)
 {
-	return Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), true, false);
+	return Out(Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), true, false), i.world.xyz);
 }
 
-float4 PS_WaterT1(WaterInT1 i) : COLOR0
+WaterOut PS_WaterT1(WaterInT1 i)
 {
-	return Water(FromT1(i), false, true);
+	return Out(Water(FromT1(i), false, true), i.world.xyz);
 }
 
-float4 PS_WaterT1SSR(WaterInT1 i) : COLOR0
+WaterOut PS_WaterT1SSR(WaterInT1 i)
 {
-	return Water(FromT1(i), true, true);
+	return Out(Water(FromT1(i), true, true), i.world.xyz);
 }
 
-float4 PS_WaterT1NS(WaterInT1NS i) : COLOR0
+WaterOut PS_WaterT1NS(WaterInT1NS i)
 {
-	return Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false, false);
+	return Out(Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false, false), i.world.xyz);
 }
 
-float4 PS_WaterT1NSSSR(WaterInT1NS i) : COLOR0
+WaterOut PS_WaterT1NSSSR(WaterInT1NS i)
 {
-	return Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), true, false);
+	return Out(Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), true, false), i.world.xyz);
 }
 
 // ---- PS_WaterDraw: the "which water draw" debug view -----------------------------------------------

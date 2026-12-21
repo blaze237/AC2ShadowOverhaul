@@ -30,11 +30,20 @@ enum
 	GI_CONST = 216, // c216-c218: (z/w, vPos.x, vPos.y, 1) -> (u*w, v*w, w) in last frame's GI texture,
 	                // c219: -> 1 / (view z now), for the depth check (see GI_LEVELS)
 	GI_CONSTS = 4,
+	GI_TEXEL_CONST = 215, // the GI texture's (width, height, 1 / width, 1 / height), for the edge texels (below)
 	// The GI texture's mip levels. Its alpha holds the view z of each texel (0 = sky), so the game's
 	// shaders can tell whether the reprojected texel shows the surface they shade: where it doesn't
 	// (a surface just uncovered, or one moving with the camera such as the player), they read the
 	// last level instead, a wide average, rather than another surface's light (which left a dark
-	// trail of the player's outline on what was behind him when the camera turned).
+	// trail of the player's outline on what was behind him when the camera turned). Where the texel
+	// fails only because the filtering blended a near and a far texel (a silhouette: the half-res
+	// texture's z there matches neither), the two texels at opposite corners of the filter footprint
+	// are read alone first (at their centres), and the first whose z matches is used: otherwise a near
+	// object's edge pixels took the background's light from the last level (issue #12). Then the
+	// still texel, the one under the pixel itself, not reprojected: the player moves with the camera
+	// and stays put on screen, so for him and the background he just uncovered beside him the camera's
+	// reprojection fails every frame, and the last level mixed his light into the background's (a dark
+	// trail following him); under the pixel, last frame showed the same surface.
 	GI_LEVELS = 4,
 };
 static const float kGiDepthTolerance = 0.1f; // relative: |z there / z expected - 1| below this matches
@@ -100,11 +109,12 @@ struct GiRewriteLayout
 	size_t albedoAt = 0;     // token index (original code): the combine or an earlier ambient / sun product
 	bool albedoCopied = false; // its register changes before the combine, so it is copied at albedoAt
 	bool depthExact = false; // z/w copied from the oC1 code (else reprojection assumes "far away")
+	bool edgeTexels = false; // with it, the footprint's corner texels and the still texel before the last level (GI_LEVELS)
 	int temp = -1, temp2 = -1, constReg = -1;
 };
 extern GiRewriteLayout g_giLastLayout;
 
-// The camera and the reprojection rows for c216-c219 come from core/camera.h (ReprojectionRows,
+// The camera and the reprojection rows for c216-c219 (c215: the GI texture's size) come from core/camera.h (ReprojectionRows,
 // IdentityRows), the camera of each frame from core/scene.h.
 
 // ---- Device side (called from the hooks, framedump.cpp, through features.cpp) -------------------
@@ -120,5 +130,6 @@ bool GI_InPass();
 bool GI_BeforeOther(IDirect3DDevice9* dev);   // Clear, StretchRect, ColorFill, EndScene...
 bool GI_BeforePresent(IDirect3DDevice9* dev); // also ends the frame
 void GI_OnLostDevice();                       // before Reset: releases our textures
+void GI_OnDeviceDestroyed();                  // the game made a new device: also releases our shaders
 
 } // namespace ssgi

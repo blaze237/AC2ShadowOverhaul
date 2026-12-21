@@ -440,54 +440,60 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 		e.I(OP_MIN, { Dst(REG_TEMP, r, 1 << k), t(r, Rep(k)), t(T3, Rep(2)) });
 	}
 	e.I(OP_MOV, { Dst(REG_TEMP, T6, Z | W), c(CB, Rep(2)) });
+	// Column weights T7 = (1 - fx, 1, ..., fx) for columns 0-3, zero past column N (column 4's
+	// weight is fx); T1.z = 1 - fy, row 0's weight (row N's is fy, the rows between weigh 1).
+	const int lastCols = N < 3 ? N : 3; // highest column held in T7 / T9
+	auto upTo = [](int lo, int hi) {
+		int m = 0;
+		for (int k = lo; k <= hi; k++)
+			m |= 1 << k;
+		return m;
+	};
+	e.I(OP_ADD, { Dst(REG_TEMP, T7, X), c(CB, Rep(1)), t(T1, Rep(0), true) });
+	if (N > 1)
+		e.I(OP_MOV, { Dst(REG_TEMP, T7, upTo(1, N - 1 < 3 ? N - 1 : 3)), c(CB, Rep(1)) });
+	if (N < 4)
+		e.I(OP_MOV, { Dst(REG_TEMP, T7, 1 << N), t(T1, Rep(0)) });
+	if (N < 3)
+	{
+		e.I(OP_MOV, { Dst(REG_TEMP, T7, upTo(N + 1, 3)), c(CB, Rep(2)) });
+		e.I(OP_MOV, { Dst(REG_TEMP, T9, upTo(N + 1, 3)), c(CB, Rep(2)) }); // columns never sampled
+	}
+	e.I(OP_ADD, { Dst(REG_TEMP, T1, Z), c(CB, Rep(1)), t(T1, Rep(1), true) });
+	// The taps: plain texld where the game's own taps are texld (same place in the program, so
+	// gradients are as valid there as for the game's; the atlas is point sampled and the game reads
+	// it this way, so it's the same texel as texldl at level 0, in half the instruction slots).
+	const int tapOp = insts[first].op == OP_TEXLD ? OP_TEXLD : OP_TEXLDL;
 	const DWORD depthSrc = Src(depthType, depthReg, Rep(depthComp), true);
 	for (int j = 0; j <= N; j++)
 	{
 		e.I(OP_MAD, { Dst(REG_TEMP, T6, Y), t(T2, Rep(1)), idx(j), t(T0, Rep(1)) });
+		// Each tap's stored depth - receiver depth into T9 (columns 0-3) or T5.y (column 4).
 		for (int i = 0; i <= N; i++)
 		{
 			int r, k;
 			col(i, r, k);
 			e.I(OP_MOV, { Dst(REG_TEMP, T6, X), t(r, Rep(k)) });
-			e.I(OP_TEXLDL, { Dst(REG_TEMP, T8, 0xF), t(T6), Src(REG_SAMPLER, S, kIdentity) });
-			e.I(OP_ADD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), depthSrc });
-			e.I(OP_CMP, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), c(CB, Rep(1)), c(CB, Rep(2)) });
-			if (i == 0)
-				e.I(OP_MOV, { Dst(REG_TEMP, T7, Z), t(T8, Rep(0)) });
-			else if (i < N)
-			{
-				if (i == 1)
-					e.I(OP_MOV, { Dst(REG_TEMP, T7, Y), t(T8, Rep(0)) });
-				else
-					e.I(OP_ADD, { Dst(REG_TEMP, T7, Y), t(T7, Rep(1)), t(T8, Rep(0)) });
-			}
-			else
-			{
-				// row = interior + first + fx * (last - first)
-				e.I(OP_ADD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T7, Rep(2), true) });
-				e.I(OP_MAD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T1, Rep(0)), t(T7, Rep(2)) });
-				if (N > 1)
-					e.I(OP_ADD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T7, Rep(1)) });
-			}
+			e.I(tapOp, { Dst(REG_TEMP, T8, 0xF), t(T6), Src(REG_SAMPLER, S, kIdentity) });
+			e.I(OP_ADD, { i < 4 ? Dst(REG_TEMP, T9, 1 << i) : Dst(REG_TEMP, T5, Y), t(T8, Rep(0)), depthSrc });
 		}
+		// Lit (1) where >= 0, else 0, all columns at once; row = their weighted sum -> T8.x.
+		e.I(OP_CMP, { Dst(REG_TEMP, T9, upTo(0, lastCols)), t(T9), c(CB, Rep(1)), c(CB, Rep(2)) });
+		e.I(OP_DP4, { Dst(REG_TEMP, T8, X), t(T9), t(T7) });
+		if (N == 4)
+		{
+			e.I(OP_CMP, { Dst(REG_TEMP, T5, Y), t(T5, Rep(1)), c(CB, Rep(1)), c(CB, Rep(2)) });
+			e.I(OP_MAD, { Dst(REG_TEMP, T8, X), t(T5, Rep(1)), t(T1, Rep(0)), t(T8, Rep(0)) });
+		}
+		// Rows summed with their weights into T0.z.
 		if (j == 0)
-			e.I(OP_MOV, { Dst(REG_TEMP, T9, X), t(T8, Rep(0)) });
+			e.I(OP_MUL, { Dst(REG_TEMP, T0, Z), t(T8, Rep(0)), t(T1, Rep(2)) });
 		else if (j < N)
-		{
-			if (j == 1)
-				e.I(OP_MOV, { Dst(REG_TEMP, T9, Y), t(T8, Rep(0)) });
-			else
-				e.I(OP_ADD, { Dst(REG_TEMP, T9, Y), t(T9, Rep(1)), t(T8, Rep(0)) });
-		}
+			e.I(OP_ADD, { Dst(REG_TEMP, T0, Z), t(T0, Rep(2)), t(T8, Rep(0)) });
 		else
-		{
-			e.I(OP_ADD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T9, Rep(0), true) });
-			e.I(OP_MAD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T1, Rep(1)), t(T9, Rep(0)) });
-			if (N > 1)
-				e.I(OP_ADD, { Dst(REG_TEMP, T8, X), t(T8, Rep(0)), t(T9, Rep(1)) });
-		}
+			e.I(OP_MAD, { Dst(REG_TEMP, T0, Z), t(T8, Rep(0)), t(T1, Rep(1)), t(T0, Rep(2)) });
 	}
-	e.I(OP_MUL, { Dst(REG_TEMP, T9, X), t(T8, Rep(0)), c(CB, Rep(3)) });
+	e.I(OP_MUL, { Dst(REG_TEMP, T9, X), t(T0, Rep(2)), c(CB, Rep(3)) });
 
 	// Original code up to and including the game's lrp, then overwrite its result.
 	const Inst& lrp = insts[lrpI];
@@ -695,11 +701,12 @@ bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& params, s
 	e.I(OP_DP4, { d(A, Y), t(V), c(SX) });
 	e.I(OP_MAX, { d(A, Y), t(A, Rep(1)), t(A, Rep(1), true) });
 	e.I(OP_MUL, { d(A, Y), t(A, Rep(1)), c(K, Rep(0)) });
-	// Width in texels: metres * scale * texels per metre, clamped -> A.x; F.y = width^2.
+	// Width in texels: metres * scale * texels per metre, clamped -> A.x.
 	e.I(OP_MUL, { d(A, X), t(A, Rep(0)), t(A, Rep(1)) });
 	e.I(OP_MUL, { d(A, X), t(A, Rep(0)), c(CD, Rep(0)) });
 	e.I(OP_MAX, { d(A, X), t(A, Rep(0)), c(CD, Rep(1)) });
 	e.I(OP_MIN, { d(A, X), t(A, Rep(0)), c(CD, Rep(2)) });
+	// F.y = width^2.
 	e.I(OP_MUL, { d(F, Y), t(A, Rep(0)), t(A, Rep(0)) });
 	// The box's edges in grid cells: lo = frc(uv * size - 1.5) + 2 - width / 2, hi = lo + width.
 	// U = (lo.x, lo.y, hi.x, hi.y).
@@ -752,7 +759,7 @@ bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& params, s
 
 // ---- Settings ----------------------------------------------------------------------------------
 
-static bool g_allWidths = false;
+static bool g_menuVariants = false;
 static volatile bool g_active = true;
 static volatile int g_liveWidth = 3;
 static int g_width = 3;
@@ -762,8 +769,8 @@ void SoftShadows_SetActive(bool on) { g_active = on; }
 int SoftShadows_Width() { return g_width; }
 int SoftShadows_LiveWidth() { return g_liveWidth; }
 void SoftShadows_SetLiveWidth(int width) { g_liveWidth = width < 1 ? 1 : width > 4 ? 4 : width; }
-void SoftShadows_SetBuildAllWidths(bool all) { g_allWidths = all; }
-bool SoftShadows_BuildAllWidths() { return g_allWidths; }
+void SoftShadows_SetMenuVariants(bool on) { g_menuVariants = on; }
+bool SoftShadows_MenuVariants() { return g_menuVariants; }
 
 // Contact hardening: on at start / now; the settings as the menu shows them, and as the variants
 // were last built with (the menu's changes are taken once they have settled, so holding a key
@@ -786,6 +793,11 @@ SoftShadowsPcss SoftShadows_ClampPcss(const SoftShadowsPcss& in)
 	return p;
 }
 
+static bool SamePcss(const SoftShadowsPcss& a, const SoftShadowsPcss& b)
+{
+	return a.penumbraScale == b.penumbraScale && a.minWidth == b.minWidth && a.maxWidth == b.maxWidth;
+}
+
 bool SoftShadows_ContactHardeningAtStart() { return g_chStart; }
 bool SoftShadows_ContactHardening() { return g_ch; }
 void SoftShadows_SetContactHardening(bool on) { g_ch = on; }
@@ -803,12 +815,12 @@ int SoftShadows_PcssBuilt(SoftShadowsPcss* p)
 	if (g_pcssPending && GetTickCount() - g_pcssChangedAt >= kPcssSettleMs)
 	{
 		g_pcssPending = false;
-		if (memcmp(&g_pcss, &g_pcssBuilt, sizeof(g_pcss)) != 0)
+		if (!SamePcss(g_pcss, g_pcssBuilt))
 		{
 			g_pcssBuilt = g_pcss;
 			g_pcssVersion++;
 			LogInfo("Contact hardening: shaders rebuilt for penumbra %.3f m per m, width %.2f to %.2f texels.", g_pcssBuilt.penumbraScale,
-				g_pcssBuilt.minWidth, g_pcssBuilt.maxWidth);
+					g_pcssBuilt.minWidth, g_pcssBuilt.maxWidth);
 		}
 	}
 	if (p)

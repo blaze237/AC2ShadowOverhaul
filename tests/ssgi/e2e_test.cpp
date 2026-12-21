@@ -172,8 +172,8 @@ int main(int argc, char** argv)
 	printf("%zu game pixel shaders created: %d with the GI sampler, %d with an oC2 output\n", dump.size(), st->psWithS13, st->psWithOC2);
 	if (!dump.empty())
 	{
-		// Soft shadows are part of the plugin: several variants of each shader are created (also with
-		// FilterWidth=0, for the menu to switch live), all with our output.
+		// Soft shadows are part of the plugin: each shadow shader gets the variant handed to the game and
+		// the original filter (other widths are built when the menu first asks for them), all with our output.
 		CHECK(st->psWithS13 > 28, "expected the 28 rewritable dumped shaders and their variants, got %d", st->psWithS13);
 		// AO's outputs either way: alone, SSGI gets the shading normals through them (ao.h).
 		CHECK(st->psWithOC2 >= 28, "the AO outputs (for %s) are missing (%d shaders)", all ? "AO" : "the shading normals", st->psWithOC2);
@@ -344,9 +344,11 @@ int main(int argc, char** argv)
 		tap('2'); // SSGI, the second entry
 		menuKey(VK_RETURN, "SSGI menu shown");
 
-		// "1 SSGI" off: black, no passes of ours. On again: black for a frame (no stale light), then GI.
+		// "1 SSGI" off: black, no passes of ours, render targets released (issue #30). On again: made
+		// again, black for a frame (no stale light), then GI.
 		tap('1');
 		int offs = E2E_LogCount("Menu: SSGI = OFF"), ons = E2E_LogCount("Menu: SSGI = ON");
+		int released = E2E_LogCount("SSGI: off; render targets released"), created = E2E_LogCount("SSGI: render targets created");
 		g_keys[VK_LEFT] = true;
 		frame(vp1);
 		g_keys[VK_LEFT] = false;
@@ -354,12 +356,14 @@ int main(int argc, char** argv)
 		FrameResult f2 = frame(vp1);
 		printf("SSGI off: %s, s13 width %u\n", describe(f2).c_str(), f2.opaqueS13);
 		CHECK(passesOk(f2, 0) && f2.opaqueS13 == 1, "switched off: %s, s13 %u wide", describe(f2).c_str(), f2.opaqueS13);
+		CHECK(E2E_LogCount("SSGI: off; render targets released") == released + 1, "switched off: render targets not released");
 		g_keys[VK_RIGHT] = true;
 		frame(vp1);
 		g_keys[VK_RIGHT] = false;
 		CHECK(E2E_LogCount("Menu: SSGI = ON") == ons + 1, "menu: SSGI not switched on");
 		FrameResult f3 = frame(vp1), f4 = frame(vp1);
 		CHECK(f3.opaqueS13 == 1 && f4.opaqueS13 == (W + 1) / 2, "switched on: s13 %u then %u wide", f3.opaqueS13, f4.opaqueS13);
+		CHECK(E2E_LogCount("SSGI: render targets created") == created + 1, "switched on: render targets not made again (once)");
 
 		// Debug view (Down to "2 Debug view"): one more pass, into the scene colour.
 		tap(VK_DOWN);

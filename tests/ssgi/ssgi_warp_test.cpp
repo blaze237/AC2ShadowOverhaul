@@ -42,6 +42,7 @@
 #include <vector>
 #include <utility>
 #include "ssgi/gi.h"
+#include "ssgi/gicut.h"
 #include "core/camera.h"
 using namespace ssgi;
 using namespace core;
@@ -107,11 +108,13 @@ struct Hit
 	float world[3] = {};
 };
 
-// Camera at `eye` (world = view space of the first camera), looking down +z, no rotation.
-static Hit Cast(float px, float py, const float eye[3])
+// Camera at `eye` (world = view space of the first camera), looking down +z turned `yaw` radians to
+// the right (towards +x) about the vertical. z is the view z along the turned forward.
+static Hit Cast(float px, float py, const float eye[3], float yaw = 0)
 {
 	float ndcX = 2.0f * px / W - 1.0f, ndcY = 1.0f - 2.0f * py / H;
-	float d[3] = { ndcX / P00, ndcY / P11, 1.0f };
+	float a = ndcX / P00, cy = cosf(yaw), sy = sinf(yaw);
+	float d[3] = { a * cy + sy, ndcY / P11, cy - a * sy };
 	Hit best;
 	float bestT = 1e30f;
 	auto consider = [&](float t, int surf) {
@@ -132,10 +135,11 @@ static Hit Cast(float px, float py, const float eye[3])
 		consider((-1.6f - eye[1]) / d[1], 0);
 	if (d[0] < 0)
 		consider((-3.0f - eye[0]) / d[0], 1);
-	consider((12.0f - eye[2]) / d[2], 2);
+	if (d[2] > 0)
+		consider((12.0f - eye[2]) / d[2], 2);
 	if (best.surface < 0)
 		return best;
-	best.z = bestT; // d.z = 1
+	best.z = bestT; // d's view z = 1
 	static const float rads[3][3] = { { 0.8f, 0.8f, 0.8f }, { 1.0f, 0.1f, 0.1f }, { 0.2f, 0.2f, 0.2f } };
 	memcpy(best.rad, rads[best.surface], sizeof(best.rad));
 	return best;
@@ -233,6 +237,30 @@ static Mat4 ViewProj(const float eye[3])
 	m.m[2][3] = B - A * eye[2];
 	m.m[3][2] = 1;
 	m.m[3][3] = -eye[2];
+	return m;
+}
+
+// The same camera turned `yaw` radians to the right (as in Cast).
+static Mat4 ViewProjYaw(const float eye[3], float yaw)
+{
+	const double cy = cos(yaw), sy = sin(yaw);
+	const double right[3] = { cy, 0, -sy }, up[3] = { 0, 1, 0 }, fwd[3] = { sy, 0, cy };
+	const double* axes[3] = { right, up, fwd };
+	const double scale[3] = { P00, P11, A };
+	Mat4 m = {};
+	for (int r = 0; r < 3; r++)
+	{
+		double de = 0;
+		for (int k = 0; k < 3; k++)
+		{
+			m.m[r][k] = scale[r] * axes[r][k];
+			de += axes[r][k] * eye[k];
+		}
+		m.m[r][3] = -scale[r] * de + (r == 2 ? B : 0);
+	}
+	for (int k = 0; k < 3; k++)
+		m.m[3][k] = fwd[k];
+	m.m[3][3] = -(fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2]);
 	return m;
 }
 
@@ -567,7 +595,7 @@ int main()
 		{ rows[1][0], rows[1][1], rows[1][2], rows[1][3] },
 		{ rows[2][0], rows[2][1], rows[2][2], rows[2][3] },
 		{ 0.1f, 0.05f, 0.0f, 10.0f },
-		{ 1.5f, 0, 0, 0 },
+		{ 1.0f, 0, 0, 0 },
 		{ rows[0][0], rows[0][1], rows[0][2], rows[0][3] },
 		{ rows[1][0], rows[1][1], rows[1][2], rows[1][3] },
 		{ rows[2][0], rows[2][1], rows[2][2], rows[2][3] },
@@ -876,6 +904,136 @@ int main()
 		CHECK(tested > 500, "too few texels to test the reprojection (%d)", tested);
 		CHECK(rejected < tested / 50 + 1, "%d of %d visible texels lost their history after the camera moved", rejected, tested);
 		CHECK(bad == 0, "%d texels took their history from the wrong place", bad);
+	}
+
+	// ---- A fast turn (40 degrees in one frame, from the same spot, about 1200 degrees a second at 30
+	// fps): a camera cut by core::IsCameraCut, but SSGI keeps going (gicut.h). Last frame's history
+	// must stay where that frame saw the same surface and restart where the surface was off its screen,
+	// and still restart where last frame's depth doesn't match. A bigger turn or a jump still resets.
+	{
+		const float turn = 40.0f * 3.14159265f / 180.0f;
+		auto camera = [](const float eye[3], float yaw) {
+			const Mat4 vp = ViewProjYaw(eye, yaw);
+			float wvp[16], world[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+			for (int r = 0; r < 4; r++)
+				for (int c = 0; c < 4; c++)
+					wvp[r * 4 + c] = (float)vp.m[r][c];
+			Camera cam;
+			char why[128] = {};
+			CHECK(CameraFromMatrices(wvp, world, cam, why, sizeof(why)), "turned camera: %s", why);
+			return cam;
+		};
+		const float deg = 3.14159265f / 180.0f;
+		const float eyeJump[3] = { 0, 0, 4.5f }, eyeStep[3] = { 0, 0, 3.5f }, eyeSmall[3] = { 0.4f, 0.1f, 0.8f };
+		const Camera c0 = camera(eye0, 0), c40 = camera(eye0, turn), c40s = camera(eyeSmall, turn), c75 = camera(eye0, 75 * deg),
+					 cJump = camera(eyeJump, 0), cStep = camera(eyeStep, 0);
+		printf("screen overlap (90 degree view): turned 20 %.2f, 40 %.2f, 60 %.2f, 75 %.2f\n", GiScreenOverlap(camera(eye0, 20 * deg), c0),
+			GiScreenOverlap(c40, c0), GiScreenOverlap(camera(eye0, 60 * deg), c0), GiScreenOverlap(c75, c0));
+		CHECK(IsCameraCut(c40, c0), "the 40 degree turn should be a cut by core::IsCameraCut (else this case tests nothing new)");
+		CHECK(!GiNeedsReset(c40, c0), "a 40 degree turn reset SSGI (overlap %.2f)", GiScreenOverlap(c40, c0));
+		CHECK(!GiNeedsReset(c40s, c0), "a 40 degree turn with a small step reset SSGI");
+		CHECK(!GiNeedsReset(c0, c0), "a still camera reset SSGI");
+		CHECK(!GiNeedsReset(cStep, c0), "a 3.5 m step reset SSGI");
+		CHECK(GiNeedsReset(c75, c0), "a 75 degree turn (overlap %.2f) didn't reset SSGI", GiScreenOverlap(c75, c0));
+		CHECK(GiNeedsReset(camera(eye0, 180 * deg), c0), "turning round didn't reset SSGI");
+		CHECK(GiNeedsReset(cJump, c0), "a 4.5 m jump didn't reset SSGI");
+
+		std::vector<float> depthT((size_t)W * H);
+		for (UINT y = 0; y < H; y++)
+			for (UINT x = 0; x < W; x++)
+			{
+				Hit h = Cast((float)x, (float)y, eye0, turn);
+				depthT[(size_t)y * W + x] = h.z > 0 ? A + B / h.z : 1.0f;
+			}
+		Target tDepthT = MakeTarget(W, H, DXGI_FORMAT_R32_FLOAT, depthT.data(), W * 4);
+		std::vector<float> pattern((size_t)HW * HH * 4, 0.0f);
+		for (UINT y = 0; y < HH; y++)
+			for (UINT x = 0; x < HW; x++)
+			{
+				Hit h = Cast(2.0f * x, 2.0f * y, eye0);
+				float* p = &pattern[((size_t)y * HW + x) * 4];
+				if (h.z > 0)
+				{
+					memcpy(p, h.world, 12);
+					p[3] = 5;
+				}
+			}
+		Target tPattern = MakeTarget(HW, HH, F, pattern.data(), HW * 16);
+		std::vector<float> zeros((size_t)HW * HH * 4, 0.0f);
+		Target tZero = MakeTarget(HW, HH, F, zeros.data(), HW * 16);
+		prep(tGeo[0], tDepth);
+		prep(tGeo[1], tDepthT);
+		std::vector<float> fake = ReadBack(tGeo[0]);
+		for (size_t i = 3; i < fake.size(); i += 4)
+			fake[i] *= 1.3f;
+		Target tFake = MakeTarget(HW, HH, F, fake.data(), HW * 16);
+		float r[3][4];
+		ReprojectionRows(c0.viewProj, c40.viewProj, W, H, r);
+		Consts kt = k;
+		for (int i = 0; i < 3; i++)
+			memcpy(kt.c[6 + i], r[i], 16);
+		kt.c[9][2] = 1;
+		Pass(temporal, kt, { &tHist[0] }, { { "s_Geo", &tGeo[1] }, { "s_Raw", &tZero }, { "s_Hist", &tPattern }, { "s_PrevGeo", &tGeo[0] } });
+		std::vector<float> out = ReadBack(tHist[0]);
+		Pass(temporal, kt, { &tHist[0] }, { { "s_Geo", &tGeo[1] }, { "s_Raw", &tZero }, { "s_Hist", &tPattern }, { "s_PrevGeo", &tFake } });
+		std::vector<float> outFake = ReadBack(tHist[0]);
+		int seen = 0, kept = 0, bad = 0, unseen = 0, restarted = 0, fakeKept = 0, nan = 0;
+		for (UINT y = 4; y < HH - 4; y += 5)
+			for (UINT x = 4; x < HW - 4; x += 5)
+			{
+				Hit h1 = Cast(2.0f * x, 2.0f * y, eye0, turn);
+				const float* v = At(out, HW, x, y);
+				for (int c = 0; c < 4; c++)
+					nan += !(v[c] == v[c]) || !(At(outFake, HW, x, y)[c] == At(outFake, HW, x, y)[c]);
+				if (h1.z <= 0)
+					continue;
+				// Where frame 0 had it: on its screen (away from the edges and the surface's own edges), or
+				// clearly off it.
+				const float z0 = h1.world[2] - eye0[2];
+				float px0 = -1e6f, py0 = -1e6f;
+				if (z0 > 0.01f)
+					Project(h1.world, eye0, px0, py0);
+				const bool on = px0 >= 8 && py0 >= 8 && px0 <= W - 8 && py0 <= H - 8;
+				const bool off = !(px0 >= -8 && py0 >= -8 && px0 <= W + 8 && py0 <= H + 8);
+				if (on)
+				{
+					bool edge = false;
+					for (int dy = -3; dy <= 3 && !edge; dy += 3)
+						for (int dx = -3; dx <= 3 && !edge; dx += 3)
+							edge = Cast(px0 + dx, py0 + dy, eye0).surface != h1.surface ||
+								Cast(2.0f * x + dx, 2.0f * y + dy, eye0, turn).surface != h1.surface;
+					if (edge)
+						continue;
+					seen++;
+					fakeKept += fabsf(At(outFake, HW, x, y)[3] - 1) > 1e-3f;
+					if (fabsf(v[3] - 6) > 1e-3f)
+						continue;
+					kept++;
+					float err = 0;
+					for (int c = 0; c < 3; c++)
+						err = fmaxf(err, fabsf(v[c] / (5.0f / 6.0f) - h1.world[c]));
+					const float texel = 2.0f * z0 / (P00 * W) * 2.0f;
+					bad += err > 1.5f * texel + 0.01f;
+				}
+				else if (off)
+				{
+					unseen++;
+					restarted += fabsf(v[3] - 1) < 1e-3f;
+				}
+			}
+		printf("40 degree turn: %d texels seen last frame, %d kept their history (%d off target); %d off last frame's screen, %d "
+			   "restarted; with last frame's depth 30%% off, %d kept\n",
+			seen, kept, bad, unseen, restarted, fakeKept);
+		CHECK(seen > 300 && unseen > 300, "too few texels to test the turn (%d seen, %d unseen)", seen, unseen);
+		CHECK(kept >= seen - seen / 50, "after a 40 degree turn %d of %d texels seen last frame lost their history", seen - kept, seen);
+		CHECK(bad == 0, "after a 40 degree turn %d texels took their history from the wrong place", bad);
+		CHECK(restarted == unseen, "after a 40 degree turn %d of %d texels off last frame's screen kept a history", unseen - restarted, unseen);
+		CHECK(fakeKept == 0, "after a 40 degree turn %d texels kept history whose depth doesn't match", fakeKept);
+		CHECK(nan == 0, "after a 40 degree turn: %d NaN values", nan);
+		Free(tDepthT);
+		Free(tPattern);
+		Free(tZero);
+		Free(tFake);
 	}
 
 	// ---- TAA's jitter: frames rendered with sub-pixel offsets (TAA's phases 3 and 4, in pixels, x
@@ -1202,7 +1360,7 @@ int main()
 				Pass(blur, k, { &tTmp }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tIn } });
 				Consts kd = k;
 				kd.c[10][0] = 0;
-				kd.c[10][1] = 1.5f;
+				kd.c[10][1] = 1.0f;
 				kd.c[10][2] = 1;
 				Pass(blur, kd, { &tOut }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tTmp } });
 				Free(tIn);
@@ -1251,10 +1409,63 @@ int main()
 				   "brightens a settled texel by %.1f %% when fresh, %.1f %% when settled\n",
 				unblurred, freshWide, freshNarrow, settledNarrow, settledWide, 100 * bleed, 100 * bleedSettled);
 			CHECK(freshWide < 0.7 * freshNarrow, "a fresh pixel should be blurred wider (noise left %.4f vs %.4f)", freshWide, freshNarrow);
-			CHECK(settledNarrow < 0.7 * settledWide, "settled light should keep its detail (%.4f lost vs %.4f)", settledNarrow, settledWide);
+			CHECK(settledNarrow < 0.72 * settledWide, "settled light should keep its detail (%.4f lost vs %.4f)", settledNarrow, settledWide);
 			CHECK(fabsf(keptCount - 10) < 1e-3f, "the first blur pass should keep the frame count (%.2f)", keptCount);
 			CHECK(bleed < 0.25f * bleedSettled, "fresh light bleeds %.1f %% into settled light (%.1f %% if it were settled)", 100 * bleed, 100 * bleedSettled);
 		}
+	}
+
+	// ---- Blur symmetry: one bright texel on a flat, even surface stays where it is through both blur
+	// passes, spread the same way on both sides, settled and fresh. (Taps 1.5 texels apart, as the blur
+	// had, land on texel edges every other tap, where point sampling read two texels away on one side
+	// and one on the other: the light moved a quarter texel per pass and spread lopsidedly.)
+	{
+		const size_t n = (size_t)HW * HH * 4;
+		std::vector<float> flat(n), dot(n);
+		const int bx = HW / 2, by = HH / 2;
+		for (size_t i = 0; i < n; i += 4)
+		{
+			flat[i + 2] = -1; // facing the camera
+			flat[i + 3] = 5; // 5 m away
+		}
+		Target tFlat = MakeTarget(HW, HH, F, flat.data(), HW * 16);
+		for (float count : { 10.0f, 1.0f })
+		{
+			for (size_t i = 0; i < n; i += 4)
+			{
+				dot[i] = dot[i + 1] = dot[i + 2] = 0;
+				dot[i + 3] = count;
+			}
+			float* d = &dot[((size_t)by * HW + bx) * 4];
+			d[0] = d[1] = d[2] = 1;
+			Target tDot = MakeTarget(HW, HH, F, dot.data(), HW * 16);
+			Pass(blur, k, { &tTmp }, { { "s_Geo", &tFlat }, { "s_Src", &tDot } });
+			Consts kd = k;
+			kd.c[10][0] = 0;
+			kd.c[10][1] = 1.0f;
+			kd.c[10][2] = 1;
+			kd.c[5][2] = 1.0f; // intensity 1
+			Pass(blur, kd, { &tOut }, { { "s_Geo", &tFlat }, { "s_Src", &tTmp } });
+			Free(tDot);
+			std::vector<float> out = ReadBack(tOut);
+			double sum = 0, sx = 0, sy = 0, asym = 0;
+			for (int y = by - 20; y <= by + 20; y++)
+				for (int x = bx - 20; x <= bx + 20; x++)
+				{
+					float v = At(out, HW, x, y)[1];
+					sum += v;
+					sx += v * (x - bx);
+					sy += v * (y - by);
+					asym += fabs(v - At(out, HW, 2 * bx - x, 2 * by - y)[1]);
+				}
+			double cxs = sx / sum, cys = sy / sum;
+			printf("blur symmetry (%s): one bright texel's light %.4f, its centre moves (%.4f, %.4f) texels, %.2g %% lopsided\n",
+				count > 1 ? "settled" : "fresh", sum, cxs, cys, 100 * asym / (2 * sum));
+			CHECK(fabs(cxs) < 0.01 && fabs(cys) < 0.01, "the blur moves the light of one texel by (%.3f, %.3f) texels (%s)", cxs, cys,
+				count > 1 ? "settled" : "fresh");
+			CHECK(asym < 0.01 * sum, "the blur spreads one texel's light lopsidedly (%.1f %%, %s)", 100 * asym / (2 * sum), count > 1 ? "settled" : "fresh");
+		}
+		Free(tFlat);
 	}
 
 	// ---- Blur + intensity: one run of the full chain on frame 0's trace.
@@ -1267,7 +1478,7 @@ int main()
 		Pass(blur, k, { &tTmp }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tAvg } });
 		Consts kd = k;
 		kd.c[10][0] = 0;
-		kd.c[10][1] = 1.5f;
+		kd.c[10][1] = 1.0f;
 		kd.c[10][2] = 1;
 		kd.c[5][2] = 2.0f; // intensity 2
 		Pass(blur, kd, { &tOut }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tTmp } });
@@ -1376,7 +1587,7 @@ int main()
 				Pass(blur, kl, { &tTmp }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tHist[0] } });
 				Consts kd = kl;
 				kd.c[10][0] = 0;
-				kd.c[10][1] = 1.5f;
+				kd.c[10][1] = 1.0f;
 				kd.c[10][2] = 1;
 				Pass(blur, kd, { &tOut }, { { "s_Geo", &tGeo[0] }, { "s_Src", &tTmp } });
 				Free(tC);

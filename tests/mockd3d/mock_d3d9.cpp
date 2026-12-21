@@ -2,8 +2,9 @@
 // the test exe (AssassinsCreedIIGame.exe) exactly like a ReShade d3d9.dll proxy would.
 //
 // It keeps the device state the plugin reads and restores (constants, textures, sampler and render
-// states, shaders, viewport, targets, depth, stream frequencies). State blocks snapshot everything
-// but render targets and depth, like the real runtime's D3DSBT_ALL. It records what the tests check
+// states, shaders, viewport, targets, depth, stream frequencies). Created state blocks snapshot
+// everything but render targets and depth, like the real runtime's D3DSBT_ALL; recorded ones
+// (BeginStateBlock / EndStateBlock) only what was set while recording. It records what the tests check
 // (see mock_api.h): AO counters, the SSGI view of the game's draws, and a log of every draw.
 // Drawing an INTZ texture into a target marks it as a depth copy, which GetRenderTargetData then
 // fills with a fake depth minus an "object" (for the frame dump's depth comparison).
@@ -219,21 +220,61 @@ struct State
 	}
 };
 
+// Which parts of State a state block holds: all of them for CreateStateBlock, what was set while
+// recording for EndStateBlock (as in the runtime, Capture and Apply then touch only those).
+struct StateMask
+{
+	bool vsConst[256] = {}, psConst[224] = {};
+	bool tex[21] = {};
+	bool samp[21][14] = {};
+	bool rs[256] = {};
+	bool vs = false, ps = false, vp = false;
+	void SetAll() { memset(this, 1, sizeof(*this)); }
+};
+
+static void CopyMasked(State& to, const State& from, const StateMask& m)
+{
+	for (int i = 0; i < 256; i++)
+		if (m.vsConst[i])
+			memcpy(to.vsConst[i], from.vsConst[i], 16);
+	for (int i = 0; i < 224; i++)
+		if (m.psConst[i])
+			memcpy(to.psConst[i], from.psConst[i], 16);
+	for (int i = 0; i < 21; i++)
+	{
+		if (m.tex[i])
+			to.tex[i] = from.tex[i];
+		for (int t = 0; t < 14; t++)
+			if (m.samp[i][t])
+				to.samp[i][t] = from.samp[i][t];
+	}
+	for (int i = 0; i < 256; i++)
+		if (m.rs[i])
+			to.rs[i] = from.rs[i];
+	if (m.vs)
+		to.vs = from.vs;
+	if (m.ps)
+		to.ps = from.ps;
+	if (m.vp)
+		to.vp = from.vp;
+}
+
 struct MockStateBlock : MockUnknown<IDirect3DStateBlock9>
 {
 	State* live = nullptr;
 	State saved;
+	StateMask mask;
 	int captures = 0, applies = 0;
 	STDMETHOD(Capture)() override
 	{
 		captures++;
-		saved = *live;
+		CopyMasked(saved, *live, mask);
 		return S_OK;
 	}
 	STDMETHOD(Apply)() override
 	{
 		applies++;
-		*live = saved;
+		CopyMasked(*live, saved, mask);
 		return S_OK;
 	}
 };
@@ -347,6 +388,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetViewport)(const D3DVIEWPORT9* v) override
 	{
 		st.vp = *v;
+		recMask.vp |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetViewport)(D3DVIEWPORT9* v) override
@@ -357,7 +399,10 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetRenderState)(D3DRENDERSTATETYPE t, DWORD v) override
 	{
 		if ((UINT)t < 256)
+		{
 			st.rs[t] = v;
+			recMask.rs[t] |= recording;
+		}
 		return S_OK;
 	}
 	STDMETHOD(GetRenderState)(D3DRENDERSTATETYPE t, DWORD* v) override
@@ -371,6 +416,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (k < 0 || (UINT)t >= 14)
 			return D3DERR_INVALIDCALL;
 		st.samp[k][t] = v;
+		recMask.samp[k][t] |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetSamplerState)(DWORD s, D3DSAMPLERSTATETYPE t, DWORD* v) override
@@ -385,6 +431,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (k < 0)
 			return D3DERR_INVALIDCALL;
 		st.tex[k] = t;
+		recMask.tex[k] |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetTexture)(DWORD s, IDirect3DBaseTexture9** t) override
@@ -400,6 +447,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (r + n > 256)
 			return D3DERR_INVALIDCALL;
 		memcpy(st.vsConst[r], v, n * 16);
+		for (UINT i = 0; i < n; i++)
+			recMask.vsConst[r + i] |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetVertexShaderConstantF)(UINT r, float* v, UINT n) override
@@ -414,6 +463,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (r + n > 224)
 			return D3DERR_INVALIDCALL;
 		memcpy(st.psConst[r], v, n * 16);
+		for (UINT i = 0; i < n; i++)
+			recMask.psConst[r + i] |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetPixelShaderConstantF)(UINT r, float* v, UINT n) override
@@ -426,6 +477,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetVertexShader)(IDirect3DVertexShader9* s) override
 	{
 		st.vs = s;
+		recMask.vs |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetVertexShader)(IDirect3DVertexShader9** s) override
@@ -436,6 +488,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetPixelShader)(IDirect3DPixelShader9* s) override
 	{
 		st.ps = s;
+		recMask.ps |= recording;
 		return S_OK;
 	}
 	STDMETHOD(GetPixelShader)(IDirect3DPixelShader9** s) override
@@ -459,20 +512,23 @@ struct MockDevice : Gen_IDirect3DDevice9
 		auto sb = new MockStateBlock;
 		sb->live = &st;
 		sb->saved = st;
+		sb->mask.SetAll();
 		lastSb = sb;
 		*out = sb;
 		return S_OK;
 	}
 	// A recorded state block: the calls between Begin and End don't change the device (as in the
-	// runtime); the block then captures and applies the whole State, a superset of what was recorded
-	// (the tests only look at what the plugin recorded).
+	// runtime) and the block holds only what they set, with the values they set; Capture and Apply
+	// then touch only that. (Here the calls go to the device as usual and End puts it back.)
 	State recordFrom;
+	StateMask recMask;
 	bool recording = false;
 	STDMETHOD(BeginStateBlock)() override
 	{
 		if (recording)
 			return D3DERR_INVALIDCALL;
 		recordFrom = st;
+		recMask = StateMask();
 		recording = true;
 		return S_OK;
 	}
@@ -481,10 +537,12 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (!recording || !out)
 			return D3DERR_INVALIDCALL;
 		recording = false;
-		st = recordFrom;
 		auto sb = new MockStateBlock;
 		sb->live = &st;
-		sb->saved = st;
+		sb->saved = st; // the recorded values (only the masked ones count)
+		sb->mask = recMask;
+		st = recordFrom;
+		lastSb = sb;
 		*out = sb;
 		return S_OK;
 	}

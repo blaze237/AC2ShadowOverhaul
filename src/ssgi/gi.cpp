@@ -9,6 +9,7 @@
 // the next frame.
 
 #include "gi.h"
+#include "gicut.h"
 #include "common.h"
 #include "shaders_gen.h"
 #include "core/scene.h"
@@ -150,6 +151,8 @@ static IDirect3DSurface9* g_outLast[2];
 static D3DFORMAT g_colourCopyFmt = D3DFMT_UNKNOWN;
 static UINT g_w, g_h, g_hw, g_hh;
 static core::PassState g_state;
+// What the passes set (RunPasses, and the geometry prep's c0-c6 and samplers 0-2): samplers 0-3, c0-c15.
+static const core::PassStateDesc kPassState = { 4, 16 };
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9 *g_psRadiance, *g_psTrace, *g_psTraceQuarter, *g_psUpsample, *g_psTemporal, *g_psBlur, *g_psCoarse, *g_psDebug;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -163,21 +166,43 @@ static int g_outBound = 0;        // GI texture the game's shaders read this fra
 static bool g_outValid = false;   // g_out[g_outBound] holds a result
 static bool g_histValid = false;  // g_hist[1 - g_cur] holds last frame's (its geometry: core::Geo_Previous())
 static bool g_wroteThisFrame = false;
+static int g_frameOn = -1; // GI_Active() at this frame's first opaque pass (-1: none yet), so a
+                           // toggle mid-frame can't release and make the targets again in one frame
 static unsigned g_frame = 0;
 
 static bool g_inPass, g_pending, g_giBound;
 static IDirect3DSurface9 *g_depthSurf, *g_colourSurf;
-static IDirect3DBaseTexture9* g_gameTex13;
+static IDirect3DBaseTexture9* g_gameTex13; // holds a reference (SetGameTex13)
+
+// Keeps a reference to what the game bound to s13, so it is still there to put back if the game
+// releases it while it stays bound (or after we bound ours over it).
+static void SetGameTex13(IDirect3DBaseTexture9* tex)
+{
+	if (tex)
+		tex->AddRef();
+	if (g_gameTex13)
+		g_gameTex13->Release();
+	g_gameTex13 = tex;
+}
 
 // dev: if our texture is bound to s13, the game's (or nothing) goes back there first, so the
 // rewritten shaders don't keep sampling a texture we no longer hold (nullptr: a Reset, which
-// clears every binding itself).
-static void ReleaseTargets(IDirect3DDevice9* dev)
+// clears every binding itself). keepBlack (switched off): the 1x1 black stays, and goes on s13 in
+// place of our GI texture.
+static void ReleaseTargets(IDirect3DDevice9* dev, bool keepBlack = false)
 {
-	// Not g_giBound alone: UnbindGi leaves our black there when the game has no texture of its own.
-	if (dev && g_black.tex && (g_giBound || !g_gameTex13))
-		D.SetTexture(dev, GI_SAMPLER, g_gameTex13);
-	g_giBound = false;
+	if (keepBlack)
+	{
+		if (dev && g_giBound && g_black.tex)
+			D.SetTexture(dev, GI_SAMPLER, g_black.tex);
+	}
+	else
+	{
+		// Not g_giBound alone: UnbindGi leaves our black there when the game has no texture of its own.
+		if (dev && g_black.tex && (g_giBound || !g_gameTex13))
+			D.SetTexture(dev, GI_SAMPLER, g_gameTex13);
+		g_giBound = false;
+	}
 	for (int i = 0; i < 2; i++)
 	{
 		g_hist[i].Release();
@@ -192,7 +217,8 @@ static void ReleaseTargets(IDirect3DDevice9* dev)
 	g_rawQuarter.Release();
 	g_quarterFailed = false;
 	g_tmp.Release();
-	g_black.Release();
+	if (!keepBlack)
+		g_black.Release();
 	g_colourCopy.Release();
 	g_colourCopyFmt = D3DFMT_UNKNOWN;
 	g_state.Release();
@@ -256,7 +282,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 		D3DSURFACE_DESC d = {};
 		ok = SUCCEEDED(g_outLast[0]->GetDesc(&d)) && SUCCEEDED(g_coarse.Create(dev, d.Width, d.Height, F));
 	}
-	HRESULT hr = ok ? g_state.Create(dev) : E_FAIL;
+	HRESULT hr = ok ? g_state.Create(dev, kPassState) : E_FAIL;
 	if (!ok || FAILED(hr))
 	{
 		// May be a passing shortage of video memory (core::CreateRetry): release and try again later.
@@ -287,13 +313,45 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	return true;
 }
 
+// Switched off: the render targets go (tens of MB at 1440p, in a 32-bit process), the shaders
+// stay. Only the 1x1 black is kept, for the rewritten shaders to read in the opaque pass (they
+// still sample s13). EnsureResources makes the rest again when switched back on.
+static bool EnsureOff(IDirect3DDevice9* dev)
+{
+	if (g_out[0].tex)
+	{
+		ReleaseTargets(dev, true);
+		LogInfo("SSGI: off; render targets released.");
+	}
+	if (g_black.tex)
+		return true;
+	if (FAILED(g_black.Create(dev, 1, 1, D3DFMT_A16B16G16R16F)))
+	{
+		g_black.Release();
+		return false;
+	}
+	dev->ColorFill(g_black.surf, NULL, 0);
+	return true;
+}
+
 void GI_OnLostDevice()
 {
 	ReleaseTargets(nullptr);
 	g_retry.Reset(); // the Reset frees video memory: try again at once
 	g_inPass = g_pending = g_giBound = false;
+	g_frameOn = -1;
 	g_depthSurf = g_colourSurf = nullptr;
-	g_gameTex13 = nullptr;
+	SetGameTex13(nullptr);
+}
+
+void GI_OnDeviceDestroyed()
+{
+	GI_OnLostDevice();
+	// Made again on the new device.
+	for (IDirect3DPixelShader9** ps : { &g_psRadiance, &g_psTrace, &g_psTraceQuarter, &g_psUpsample, &g_psTemporal, &g_psBlur, &g_psCoarse, &g_psDebug })
+		core::ReleaseObject(*ps);
+	core::ReleaseObject(g_vsFull);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
 }
 
 // ---- Opaque pass tracking ----------------------------------------------------------------------
@@ -304,14 +362,14 @@ void GI_OnLostDevice()
 // what the game itself last bound to s13. (Declared above ReleaseTargets.)
 static bool g_done = false;      // our passes ran this frame (or were skipped for good)
 static bool g_constsDirty = false;
-static bool g_cut = false;       // this frame's camera jumped: no GI from the last frame
+static bool g_cut = false;       // this frame's camera jumped (GiNeedsReset): no GI from the last frame
 static int g_passDraws = 0;
 
 void GI_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 {
 	if (stage == GI_SAMPLER)
 	{
-		g_gameTex13 = tex;
+		SetGameTex13(tex);
 		g_giBound = false;
 		g_constsDirty = true; // rebind ours before the next draw in the pass
 	}
@@ -396,7 +454,11 @@ void GI_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfac
 	if (s)
 	{
 		UINT w, h;
-		if (g_done || !IsOpaquePass(s, rt0, w, h) || !EnsureResources(dev, w, h))
+		if (g_done || !IsOpaquePass(s, rt0, w, h))
+			return;
+		if (g_frameOn < 0)
+			g_frameOn = GI_Active() ? 1 : 0;
+		if (!(g_frameOn ? EnsureResources(dev, w, h) : EnsureOff(dev)))
 			return;
 		if (g_historyReset)
 		{
@@ -445,13 +507,20 @@ static void SetFrameConstants(IDirect3DDevice9* dev)
 	const float zRow[4] = { invB, 0, 0, -cam.A * invB };
 	memcpy(rows[3], zRow, sizeof(zRow));
 	dev->SetPixelShaderConstantF(GI_CONST, &rows[0][0], GI_CONSTS);
+	// c215: the GI texture's size, for the edge texels (gi.h, GI_LEVELS).
+	const float texel[4] = { (float)g_hw, (float)g_hh, g_hw ? 1.0f / g_hw : 0.0f, g_hh ? 1.0f / g_hh : 0.0f };
+	dev->SetPixelShaderConstantF(GI_TEXEL_CONST, texel, 1);
 }
 
+// Only a jump or a turn that leaves little of last frame's view on screen (gicut.h); after a smaller
+// turn last frame's GI is still reprojected, checked texel by texel against this frame's depth.
+// There is no fresh result to show instead on such a frame: the game's shaders read the GI while
+// they draw the pass, and this frame's is traced from that pass's output.
 static void CheckCut()
 {
 	if (!g_camOk || !g_outValid)
 		return;
-	if (core::IsCameraCut(Cam(), g_prevCam))
+	if (GiNeedsReset(Cam(), g_prevCam))
 	{
 		g_cut = true;
 		g_histValid = false;
@@ -491,8 +560,8 @@ bool GI_BeforeDraw(IDirect3DDevice9* dev)
 	}
 	if (!scene)
 		return false;
-	if (g_camOk)
-		SetFrameConstants(dev);
+	if (g_camOk && g_frameOn == 1)
+		SetFrameConstants(dev); // off: black on s13, so the shaders' lookup doesn't matter
 	BindGi(dev, g_camOk);
 	g_constsDirty = !g_camOk && g_inPass; // try the camera again on the next draw
 	return false;
@@ -525,6 +594,7 @@ bool GI_BeforePresent(IDirect3DDevice9* dev)
 	g_done = g_pending = g_wroteThisFrame = g_cut = false;
 	g_camOk = false;
 	g_passDraws = 0;
+	g_frameOn = -1;
 	return ran;
 }
 
@@ -586,7 +656,7 @@ static void RunPasses(IDirect3DDevice9* dev)
 {
 	g_pending = false;
 	g_done = true;
-	if (!GI_Active())
+	if (!GI_Active() || !g_out[0].tex) // switched on mid-frame: from the next frame
 		return;
 	if (!g_camOk)
 	{
@@ -645,7 +715,7 @@ static void RunPasses(IDirect3DDevice9* dev)
 		{ rows[1][0], rows[1][1], rows[1][2], rows[1][3] },
 		{ rows[2][0], rows[2][1], rows[2][2], rows[2][3] },
 		{ minBlend, g_depthTolerance, reproject ? 1.0f : 0.0f, 1.0f / minBlend },
-		{ 1.5f, 0, 0, quarter ? 1.0f : 0.0f },
+		{ 1.0f, 0, 0, quarter ? 1.0f : 0.0f },
 		{ giRows[0][0], giRows[0][1], giRows[0][2], giRows[0][3] },
 		{ giRows[1][0], giRows[1][1], giRows[1][2], giRows[1][3] },
 		{ giRows[2][0], giRows[2][1], giRows[2][2], giRows[2][3] },
@@ -705,7 +775,7 @@ static void RunPasses(IDirect3DDevice9* dev)
 		D.SetTexture(dev, 1, g_hist[cur].tex);
 		D.SetPixelShader(dev, g_psBlur);
 		core::DrawFullscreen(dev);
-		const float down[4] = { 0, 1.5f, 1, 0 };
+		const float down[4] = { 0, 1.0f, 1, 0 };
 		dev->SetPixelShaderConstantF(10, down, 1);
 		core::SetTarget(dev, g_out[next].surf, g_hw, g_hh);
 		D.SetTexture(dev, 1, g_tmp.tex);

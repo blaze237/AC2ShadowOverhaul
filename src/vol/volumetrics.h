@@ -69,6 +69,7 @@ void Vol_AfterSetPixelShader(IDirect3DPixelShader9* ps);
 void Vol_BeforeStretchRect(IDirect3DDevice9* dev, IDirect3DSurface9* src);
 void Vol_BeforePresent(IDirect3DDevice9* dev);
 void Vol_OnLostDevice();
+void Vol_OnDeviceDestroyed(); // the game made a new device: also releases our shaders and noise volume
 void Vol_OnDeviceReady(IDirect3DDevice9* dev);
 
 // Status for the menu.

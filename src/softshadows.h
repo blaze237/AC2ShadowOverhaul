@@ -19,8 +19,10 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& out, 
 int SoftShadows_Width();         // configured FilterWidth (the variant handed to the game)
 int SoftShadows_LiveWidth();     // width currently selected (debug menu); shaders switch on the fly
 void SoftShadows_SetLiveWidth(int width);
-void SoftShadows_SetBuildAllWidths(bool all); // create every width variant up front (debug menu)
-bool SoftShadows_BuildAllWidths();
+// The menu can switch widths and contact hardening: each shadow shader keeps the game's code, and
+// the variants it switches to are built when first drawn with them.
+void SoftShadows_SetMenuVariants(bool on);
+bool SoftShadows_MenuVariants();
 
 // Contact hardening ([SoftShadows] ContactHardening): a variant of its own whose filter width
 // follows the distance from the receiver to the shadow's caster (PCSS). With it off the shaders
@@ -36,7 +38,7 @@ SoftShadowsPcss SoftShadows_ClampPcss(const SoftShadowsPcss& p); // into the ran
 // reason) for every shader SoftShadows_Rewrite fails for, and for a few more (missing cascade
 // constants, too few free registers or instruction slots); those keep the plain filter.
 bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& p, std::vector<DWORD>& out, std::string& reason);
-bool SoftShadows_ContactHardeningAtStart(); // the ini's value (the variant handed to the game)
+bool SoftShadows_ContactHardeningAtStart(); // the ini's value
 bool SoftShadows_ContactHardening();        // currently on (menu)
 void SoftShadows_SetContactHardening(bool on);
 SoftShadowsPcss SoftShadows_Pcss();         // settings as currently chosen (menu)

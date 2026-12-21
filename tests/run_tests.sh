@@ -20,6 +20,8 @@
 #     AssassinsCreedIIGame.exe, UPlay, mapped without running; skipped if ../AssassinsCreedIIGame.exe
 #     is absent): cascades, fade, detail distances, render list guards, the cascade hook's EFLAGS
 #  SSGI (tests/ssgi/)
+#   - every SSGI / AO rewrite of the game's shaders (*), alone and on the soft shadow rewrite, given
+#     to the real d3d9.dll (NULLREF device): its validator must accept them, the mock doesn't check
 #   - the SSGI passes on WARP; the rewrite on the game's shaders (*), also stacked on the soft
 #     shadow and AO rewrites, and merged with the AO outputs as the plugin does it (oC2 = the baked
 #     indirect light only, the bounce light still in the colour)
@@ -170,7 +172,7 @@ fi
 if build "hook watch end to end" $CXX $FLAGS -o hookwatch_test.exe hookwatch_test.cpp -ld3d9; then
 	e2e_dir hookwatch
 	mv hookwatch_test.exe hookwatch/AssassinsCreedIIGame.exe
-	for mode in normal bypass late restore swap loop war; do
+	for mode in normal bypass late restore swap loop war direct dummy; do
 		run "Direct3D hooks: $mode" hookwatch -- ./AssassinsCreedIIGame.exe $mode
 	done
 fi
@@ -202,6 +204,9 @@ if [ -n "$SHADERS" ]; then
 	build "gishader test" $CXX $SUB -Wno-unused -DWITH_OVERHAUL -o gishader_test.exe gishader_test.cpp ../../src/litshader.cpp \
 		../../src/softshadows.cpp ../../src/common.cpp ../../src/core/shaderinfo.cpp &&
 		run "SSGI: rewrite on the game's shaders (alone, stacked, and merged with the AO outputs)" . '$p' -- ./gishader_test.exe "$SHADERS"
+	build "shader validation test" $CXX $SUB -Wno-unused -o validate_test.exe validate_test.cpp ../../src/litshader.cpp \
+		../../src/softshadows.cpp ../../src/common.cpp ../../src/core/shaderinfo.cpp -ld3d9 -lversion &&
+		run "SSGI / AO: every rewrite accepted by the real Direct3D 9 runtime" . -- ./validate_test.exe "$SHADERS"
 else
 	echo "== SSGI: shader rewrite test skipped (no exported shaders in ../re/shaders/dump)"
 fi

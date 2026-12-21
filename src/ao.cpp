@@ -36,7 +36,7 @@ static bool g_aoConfigured = false; // [AmbientOcclusion] Enabled
 static bool g_csConfigured = false; // [ContactShadows] Enabled
 static bool g_ssgiConfigured = false; // [SSGI] Enabled: the shaders get the outputs for the normals
 static volatile bool g_on = true, g_csOn = true, g_normalsOn = true;
-static volatile float g_radius = 1.0f, g_strength = 0.5f, g_csLength = 0.5f;
+static volatile float g_radius = 1.0f, g_strength = 0.5f, g_csLength = 0.5f, g_csStrength = 1.0f;
 static volatile int g_view = 0;
 
 bool AO_Enabled() { return g_enabled; }
@@ -49,6 +49,8 @@ bool CS_Active() { return g_csConfigured && g_csOn; }
 void CS_SetOn(bool on) { g_csOn = on; }
 float CS_Length() { return g_csLength; }
 void CS_SetLength(float m) { g_csLength = m < 0.05f ? 0.05f : m > 4.0f ? 4.0f : m; }
+float CS_Strength() { return g_csStrength; }
+void CS_SetStrength(float s) { g_csStrength = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s; }
 void AO_SetOn(bool on) { g_on = on; }
 float AO_Radius() { return g_radius; }
 void AO_SetRadius(float m) { g_radius = m < 0.25f ? 0.25f : m > 8.0f ? 8.0f : m; }
@@ -88,8 +90,9 @@ bool CS_Init()
 		return g_enabled;
 	}
 	CS_SetLength(IniFloat(S, "Length", 0.5f));
+	CS_SetStrength(IniFloat(S, "Strength", 1.0f));
 	g_csOn = IniInt(S, "StartEnabled", 1) != 0;
-	LogInfo("Contact shadows: length %.2f m%s.", (double)g_csLength, g_csOn ? "" : " (starting off)");
+	LogInfo("Contact shadows: length %.2f m, strength %.2f%s.", (double)g_csLength, (double)g_csStrength, g_csOn ? "" : " (starting off)");
 	return true;
 }
 
@@ -105,6 +108,8 @@ static core::RenderTarget g_indirect, g_sun; // full size: the opaque pass's ind
 static core::RenderTarget g_ao[2];           // half size: r = AO, g = view z, b = contact shadow
 static UINT g_w, g_h, g_hw, g_hh;
 static core::PassState g_state;
+// What the passes set (Composite, and the geometry prep's c0-c6 and samplers 0-2): samplers 0-3, c0-c8.
+static const core::PassStateDesc kPassState = { 4, 9 };
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9 *g_psGtao, *g_psBlur, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -178,7 +183,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	for (int i = 0; i < 2; i++)
 		if (FAILED(hr = g_ao[i].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
 			return Retry("could not create its AO targets", hr);
-	if (FAILED(hr = g_state.Create(dev)))
+	if (FAILED(hr = g_state.Create(dev, kPassState)))
 		return Retry("could not create a state block", hr);
 	g_retry.Succeeded();
 	g_w = w;
@@ -193,6 +198,16 @@ void AO_OnLostDevice()
 {
 	ReleaseTargets();
 	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
+
+void AO_OnDeviceDestroyed()
+{
+	AO_OnLostDevice();
+	core::ReleaseObject(g_vsFull); // made again on the new device
+	core::ReleaseObject(g_psGtao);
+	core::ReleaseObject(g_psBlur);
+	core::ReleaseObject(g_psComposite);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
 }
 
 // ---- Opaque pass tracking ----------------------------------------------------------------------
@@ -253,6 +268,17 @@ static IDirect3DSurface9* OurTarget(DWORD index)
 	return index == 3 && g_useSun ? g_sun.surf : nullptr;
 }
 
+// RT1 left the z/w target: unbind ours, and AO is due once the pass drew anything.
+static void EndPass(IDirect3DDevice9* dev)
+{
+	for (DWORD i = 2; i <= 3; i++)
+		if (OurTarget(i))
+			D.SetRenderTarget(dev, i, nullptr);
+	g_inPass = false;
+	if (g_passDraws > 0)
+		g_pending = true;
+}
+
 // Between its opaque batches the game unbinds render target 1 and also resets targets 2 and 3, so
 // only a change of render target 0 (or a draw, clear, ...) ends the pass.
 bool AO_BeforeSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s)
@@ -309,7 +335,12 @@ void AO_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfac
 	{
 		UINT w, h;
 		if (g_done || (!g_cleared && !FrameTargets()) || !IsOpaquePass(s, rt0, w, h) || !EnsureResources(dev, w, h))
+		{
+			// RT1 went straight from the z/w target to another target: the pass is over, as below.
+			if (g_inPass)
+				EndPass(dev);
 			return;
+		}
 		if (!g_cleared)
 		{
 			// 0 everywhere: no light to remove, and no normal (the geometry prep falls back to the
@@ -330,14 +361,7 @@ void AO_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfac
 		g_colourSurf = rt0;
 	}
 	else if (g_inPass)
-	{
-		for (DWORD i = 2; i <= 3; i++)
-			if (OurTarget(i))
-				D.SetRenderTarget(dev, i, nullptr);
-		g_inPass = false;
-		if (g_passDraws > 0)
-			g_pending = true;
-	}
+		EndPass(dev);
 }
 
 bool AO_BeforeDraw(IDirect3DDevice9* dev)
@@ -464,7 +488,7 @@ static void Composite(IDirect3DDevice9* dev)
 		{ g_radius, 0.5f * cam.P00 * g_w, 0.1f * g_h, 0.6f },
 		{ aoStrength, view, 1, 0 },
 		{ sunView[0], sunView[1], sunView[2], cs ? g_csLength : 0.0f },
-		{ 0.05f, 0.01f, 1.0f, 0.002f }, // contact shadows: thickness base (m), thickness per metre, strength, depth bias per metre
+		{ 0.05f, 0.01f, g_csStrength, 0.002f }, // contact shadows: thickness base (m), thickness per metre, strength, depth bias per metre
 	};
 	dev->SetPixelShaderConstantF(0, &c[0][0], 8);
 	// The composite reads only the targets written this frame (the others hold an older frame's).

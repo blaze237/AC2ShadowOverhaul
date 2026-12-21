@@ -6,7 +6,10 @@
 //     colour at the combine (the interpreter injects it there), so fog etc. apply to it unchanged;
 //  4. the GI texture is read once, at (Q . c216, Q . c217) / (Q . c218) with Q = (oC1.x, vPos, 1);
 //     with the z/w copy, with coord.z = (Q . c219) / (Q . c218) (1 / the view z the texel should
-//     hold), and its last level is read too and used instead when the texel's alpha isn't that z.
+//     hold), and its last level is read too and used instead when the texel's alpha isn't that z;
+//  5. at a silhouette (the filtered z matches neither side, issue #12): with the z/w copy, the texel
+//     at either corner of the filter footprint whose z matches (read at its centre, from the GI
+//     texture's size in c215), the last level only where neither does.
 // Built with WITH_OVERHAUL (tests/run_tests.sh does, with src/softshadows.cpp and src/litshader.cpp):
 //  - the same checks on the soft shadow + AO rewritten shaders (the AO outputs and the bounce light
 //    as two separate rewrites, one on top of the other);
@@ -124,7 +127,7 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		R.text = "DISASSEMBLY FAILED";
 		return R;
 	}
-	int trials = 0, blackBad = 0, giBad = 0, uvBad = 0, readsBad = 0, fallbackBad = 0;
+	int trials = 0, blackBad = 0, giBad = 0, uvBad = 0, readsBad = 0, fallbackBad = 0, edgeTrials = 0, edgeBad = 0, stillBad = 0;
 	float worst = 0;
 	std::string err;
 	for (int n = 0; n < 400 && trials < 150; n++)
@@ -153,7 +156,7 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		}
 		if (!Same(a, b, true, worst))
 			blackBad++;
-		if (b.giReads != 1 || b.giCoarseReads != (L.depthExact ? 1 : 0))
+		if (b.giReads != (L.edgeTexels ? 4 : 1) || b.giCoarseReads != (L.depthExact ? 1 : 0))
 			readsBad++;
 		// 4. where the GI texture was read
 		float q[4] = { L.depthExact ? a.oC[1][0] : 1.0f, in.misc[0][0], in.misc[0][1], 1.0f };
@@ -208,18 +211,88 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		}
 		if (!Same(expG, gotG, false, worst))
 			fallbackBad++;
+		// 6. the reprojected texels show another surface, the still one (under the pixel) this one:
+		// its light (the player moving with the camera, and what he just uncovered).
+		if (L.edgeTexels)
+		{
+			Inputs st = g;
+			st.giStillMatch = true;
+			for (int k = 0; k < 3; k++)
+				st.giStill[k] = Rand() * 2;
+			Inputs ie = inj;
+			memcpy(ie.gi, st.giStill, sizeof(ie.gi));
+			if (!Run(out, st, gotG, err) || !Run(code, ie, expG, err))
+			{
+				R.failed = true;
+				R.text = "interpreter (still texel): " + err;
+				return R;
+			}
+			if (!Same(expG, gotG, false, worst))
+				stillBad++;
+		}
+		// 5. a silhouette: near texels in some columns, far ones in the others, a blend between.
+		if (L.edgeTexels)
+		{
+			Inputs e = g;
+			const float size[4] = { 8, 4, 0.125f, 0.25f };
+			memcpy(e.c[GI_TEXEL_CONST], size, sizeof(size));
+			e.giTexels[0] = size[0];
+			e.giTexels[1] = size[1];
+			for (int k = 0; k < 3; k++)
+				e.giFar[k] = Rand() * 2;
+			Outputs first;
+			if (!Run(out, e, first, err))
+			{
+				R.failed = true;
+				R.text = "interpreter (silhouette): " + err;
+				return R;
+			}
+			// The footprint: columns lx (its lower corner) and lx + 1. Not too close to a texel centre,
+			// where float rounding may pick either.
+			const float tx = first.giUv[0] * size[0] - 0.5f, ty = first.giUv[1] * size[1] - 0.5f;
+			const float fx = tx - floorf(tx), fy = ty - floorf(ty);
+			if (fabsf(tx) < 1000 && fabsf(ty) < 1000 && fx > 0.01f && fx < 0.99f && fy > 0.01f && fy < 0.99f)
+			{
+				edgeTrials++;
+				const int lx = (int)floorf(tx);
+				// near on the upper corner's side, on the lower's, on neither
+				const int lo[3] = { lx + 1, lx - 100, lx + 2 }, hi[3] = { lx + 100, lx, lx + 100 };
+				for (int s = 0; s < 3; s++)
+				{
+					e.giNearLo = lo[s];
+					e.giNearHi = hi[s];
+					// Neither corner near: the still texel (under the pixel, column floor(vPos.x / 2)) if
+					// it is, else the last level.
+					const int stillCol = (int)floorf(e.misc[0][0] * 0.5f);
+					const bool stillNear = stillCol >= lo[s] && stillCol <= hi[s];
+					Inputs ie = inj;
+					memcpy(ie.gi, s < 2 || stillNear ? e.gi : e.giCoarse, sizeof(ie.gi));
+					if (!Run(out, e, gotG, err) || !Run(code, ie, expG, err))
+					{
+						R.failed = true;
+						R.text = "interpreter (silhouette): " + err;
+						return R;
+					}
+					if (!Same(expG, gotG, false, worst))
+						edgeBad++;
+				}
+			}
+		}
 	}
-	char buf[256];
+	if (L.edgeTexels && !edgeTrials)
+		edgeBad++;
+	char buf[384];
 	static const char* forms[] = { "sun*albedo + indirect", "ambient*albedo + sun", "sun + indirect" };
-	if (blackBad || giBad || uvBad || readsBad || fallbackBad || !trials)
+	if (blackBad || giBad || uvBad || readsBad || fallbackBad || edgeBad || stillBad || !trials)
 	{
 		R.failed = true;
-		snprintf(buf, sizeof(buf), "FAILED (%d trials: %d changed with black GI, %d wrong with GI (worst %g), %d wrong with the fallback, %d wrong uv, %d bad read counts)",
-			trials, blackBad, giBad, worst, fallbackBad, uvBad, readsBad);
+		snprintf(buf, sizeof(buf), "FAILED (%d trials: %d changed with black GI, %d wrong with GI (worst %g), %d wrong with the fallback, %d wrong uv, %d bad read counts, %d of %d wrong at a silhouette, %d wrong with the still texel)",
+			trials, blackBad, giBad, worst, fallbackBad, uvBad, readsBad, edgeBad, edgeTrials, stillBad);
 	}
 	else
-		snprintf(buf, sizeof(buf), "bounce light added (%s, albedo r%d%s, z/w %s), %d trials ok", forms[L.form], RegNum(L.albedo),
-			L.albedoCopied ? " copied early" : "", L.depthExact ? "copied" : "NOT FOUND (rotation-only reprojection)", trials);
+		snprintf(buf, sizeof(buf), "bounce light added (%s, albedo r%d%s, z/w %s), %d trials ok (%d at a silhouette)", forms[L.form], RegNum(L.albedo),
+			L.albedoCopied ? " copied early" : "", L.depthExact ? (L.edgeTexels ? "copied, edge texels" : "copied") : "NOT FOUND (rotation-only reprojection)", trials,
+			edgeTrials);
 	R.text = buf;
 	return R;
 }

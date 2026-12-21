@@ -118,15 +118,21 @@ bool IniWrite(const char* section, const char* key, const char* value)
 
 // ---- Patching --------------------------------------------------------------------------------
 
+// The copy goes through WriteProcessMemory rather than memcpy: another patcher (an overlay putting
+// its hooks back) can make the page read-only again between our VirtualProtect and the copy, and a
+// plain copy would then fault (on the hook watchdog's thread, or in the game's own call into the
+// shader Release hook). WriteProcessMemory makes the page writable itself where it needs to, and
+// fails instead of faulting if it can't; the caller sees false, as for a failed VirtualProtect.
 bool WriteMemory(uintptr_t address, const void* data, size_t size)
 {
 	DWORD old;
 	if (!VirtualProtect((void*)address, size, PAGE_EXECUTE_READWRITE, &old))
 		return false;
-	memcpy((void*)address, data, size);
+	SIZE_T written = 0;
+	const bool ok = WriteProcessMemory(GetCurrentProcess(), (void*)address, data, size, &written) && written == size;
 	VirtualProtect((void*)address, size, old, &old);
 	FlushInstructionCache(GetCurrentProcess(), (void*)address, size);
-	return true;
+	return ok;
 }
 
 bool InjectHook(uintptr_t address, const void* target, int type)

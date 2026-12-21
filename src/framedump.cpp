@@ -16,7 +16,8 @@
 // IDirect3D9 that d3d9.dll makes). If neither sees a device while the game shows a window (the
 // plugin was loaded after the game set up Direct3D), the player is told; see the hook watch below.
 // Another overlay can take the device hooks away after we set them; a watchdog puts them back (see
-// "Device hooks and their watchdog").
+// "Device hooks and their watchdog"). Only the game's own device is worked on: the throwaway devices
+// overlays make to find the device methods are left alone (see "Which device is the game's").
 
 #include "common.h"
 #include "softshadows.h"
@@ -298,15 +299,18 @@ static std::unordered_map<void*, uint32_t> g_psHash;
 static std::unordered_map<void*, uint32_t> g_vsHash;
 // Soft shadows: shader handed to the game (rewritten) -> the game's original shader, used when
 // soft shadows are toggled off and for exporting the original bytecode, and the other variants
-// the menu switches to. Released when the game releases its shader (h_PsRelease).
+// the menu switches to. Only the handed variant and the original are made with the shader; the
+// menu's other widths and contact hardening are built from `code` when first drawn with them
+// (h_SetPixelShader). Released when the game releases its shader (h_PsRelease).
 struct SoftSet
 {
 	IDirect3DPixelShader9* original = nullptr; // owned
-	IDirect3DPixelShader9* byWidth[5] = {};    // owned, except the one handed to the game
+	IDirect3DPixelShader9* byWidth[5] = {};    // owned, except the one handed to the game; null until built
 	IDirect3DPixelShader9* pcss = nullptr;     // contact hardening; owned, except when handed to the game
 	IDirect3DPixelShader9* handed = nullptr;   // the shader the game holds (not owned)
-	int pcssVersion = 0;                       // the contact hardening settings `pcss` was built with
-	std::vector<DWORD> code;                   // the game's bytecode, to rebuild `pcss` (menu only)
+	int pcssVersion = -1;                      // the contact hardening settings `pcss` was built with (-1 never tried)
+	unsigned widthTried = 0;                   // bit w: building width w was tried (a failure isn't retried every draw)
+	std::vector<DWORD> code;                   // the game's bytecode, to build the other variants (menu only)
 	void Release()
 	{
 		if (original)
@@ -344,6 +348,22 @@ struct ShaderLock
 static std::unordered_map<void*, bool> g_aoOutput;
 static volatile bool g_softAny = false;
 static LONG g_softRewritten = 0, g_softSkipped = 0, g_softFailed = 0;
+// Bumped (under g_shaderLock) whenever g_softOriginal or a set's variants change, or a pixel shader
+// is created (its address may be a released one's): h_SetPixelShader's cache drops older entries.
+static volatile LONG g_softGen = 0;
+// The last shader the opaque-pass AO check (BeforeDraw) looked up; reset when a pixel shader is
+// created, as the address may be reused.
+static void* volatile g_aoCheckedPs = nullptr;
+// h_SetPixelShader's cache: game shader -> the shader it hands to Direct3D for the settings in `key`.
+struct PsSubCache
+{
+	void* ps;
+	IDirect3DPixelShader9* sub;
+	int key;
+	LONG gen;
+};
+enum { kPsSubCache = 64 };
+static PsSubCache g_psSubCache[kPsSubCache];
 
 static uint32_t HashShader(const DWORD* code)
 {
@@ -362,6 +382,25 @@ static uint32_t HashShader(const DWORD* code)
 			break;
 	}
 	return h;
+}
+
+// Number of tokens in shader bytecode, the end token included. Walks the instructions rather than
+// stopping at the first 0x0000FFFF, which can also be a value inside a comment (the constant table)
+// or an immediate constant. SM1 has no instruction lengths: there only comments are skipped.
+static size_t ShaderTokenCount(const DWORD* code)
+{
+	const bool sm2 = ((code[0] >> 8) & 0xFF) >= 2;
+	for (size_t i = 1; i < (1u << 20);)
+	{
+		DWORD tok = code[i];
+		if (tok == 0x0000FFFF) // end
+			return i + 1;
+		if ((tok & 0xFFFF) == 0xFFFE) // comment: length in bits 16..30
+			i += 1 + ((tok >> 16) & 0x7FFF);
+		else
+			i += sm2 ? 1 + ((tok >> 24) & 0xF) : 1; // SM2+: instruction length in tokens
+	}
+	return 1u << 20;
 }
 
 // ---- Tracked device state ----------------------------------------------------------------------
@@ -499,11 +538,37 @@ static void FlushSegment()
 
 static void Event(const std::string& text, const std::string& caller)
 {
+	// The hooks look at g_capturing before they take the lock: one may get it only after EndCapture
+	// (or a Reset) ended the capture, and from then on the output is EndCapture's alone.
+	if (!g_capturing)
+		return;
 	FlushSegment();
 	Out("%5d %-90s <- %s", ++g_event, text.c_str(), caller.c_str());
 }
 
-static std::vector<void*> g_capTex; // RT textures sampled during the dump (alive this frame)
+static std::vector<void*> g_capTex; // RT textures sampled during the dump (we hold a reference)
+
+// A reference to what the capture keeps for EndCapture (sampled RT textures, depth buffers, drawn
+// shaders), so nothing the game releases or streams out in between is freed before it is read.
+// From the device where it can be asked (the binding is the device's, so the object is alive);
+// nullptr if the device has something else bound than the tracked state says (an effect's pass
+// left it changed): that one is left out of the dump. A pure device can't be asked for its textures
+// (`hr` failed); then the tracked pointer is taken as it is.
+template <typename T> static T* HoldBound(T* tracked, HRESULT hr, T* bound)
+{
+	if (FAILED(hr))
+	{
+		tracked->AddRef();
+		return tracked;
+	}
+	if (bound == tracked)
+		return bound; // the getter's reference becomes ours
+	if (bound)
+		bound->Release();
+	return nullptr;
+}
+
+static void ReleaseCaptureRefs();
 
 static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 {
@@ -516,6 +581,8 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 	dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
 	dev->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite);
 	Lock l;
+	if (!g_capturing)
+		return; // ended while this thread waited for the lock
 	g_seg.draws++;
 	g_seg.prims += prims;
 	if (zEnable && g_ds)
@@ -536,7 +603,12 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 		if (ins.second)
 		{
 			u.firstEvent = g_event;
-			g_capDepth.push_back(g_ds);
+			// Pure devices answer this one too: failing, nothing is bound.
+			IDirect3DSurface9* bound = nullptr;
+			if (FAILED(dev->GetDepthStencilSurface(&bound)))
+				bound = nullptr;
+			if (HoldBound(g_ds, S_OK, bound))
+				g_capDepth.push_back(g_ds);
 		}
 		u.draws++;
 		if (colourOff)
@@ -563,6 +635,8 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 		}
 		if (g_snaps.size() >= kMaxSnaps)
 			continue;
+		// The game is drawing with it, so it is alive; held until EndCapture reads its bytecode.
+		((IUnknown*)sh)->AddRef();
 		ShaderSnap sn;
 		sn.shader = sh;
 		sn.vertex = vertex != 0;
@@ -587,7 +661,12 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 		if (it == g_res.end() || !it->second.isTexture)
 			continue;
 		if (std::find(g_capTex.begin(), g_capTex.end(), g_tex[i]) == g_capTex.end())
-			g_capTex.push_back(g_tex[i]);
+		{
+			IDirect3DBaseTexture9* bound = nullptr;
+			HRESULT hr = dev->GetTexture(i < 16 ? (DWORD)i : D3DVERTEXTEXTURESAMPLER0 + (DWORD)(i - 16), &bound);
+			if (HoldBound(g_tex[i], hr, bound))
+				g_capTex.push_back(g_tex[i]);
+		}
 		std::pair<void*, int> key(g_tex[i], i);
 		if (std::find(g_seg.reads.begin(), g_seg.reads.end(), key) == g_seg.reads.end())
 			g_seg.reads.push_back(key);
@@ -595,7 +674,10 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 		{
 			auto sp = std::find_if(g_shadowPs.begin(), g_shadowPs.end(), [&](const ShadowPs& x) { return x.ps == g_ps && x.stage == i; });
 			if (sp == g_shadowPs.end())
+			{
+				((IUnknown*)g_ps)->AddRef(); // held until EndCapture exports it, like the snapshots' shaders
 				g_shadowPs.push_back({ g_ps, i, 1 });
+			}
 			else
 				sp->draws++;
 		}
@@ -604,6 +686,7 @@ static void OnDraw(IDirect3DDevice9* dev, UINT prims)
 
 static void BeginCapture()
 {
+	ReleaseCaptureRefs(); // nothing should be left; never carry a reference into the next capture
 	Lock l;
 	for (auto it = g_res.begin(); it != g_res.end();)
 		it = it->second.transient ? g_res.erase(it) : std::next(it);
@@ -937,6 +1020,85 @@ static void ExportShadowShaders(const char* base)
 	LogInfo("Exported %d shadow-sampling pixel shaders to %s_shaders.txt / %s.", written, base, dir);
 }
 
+// ---- Device hook slots ---------------------------------------------------------------------------
+//
+// What each hooked vtable slot holds and how the hooks there are chained (see "Device hooks and their
+// watchdog" below). Declared here for HOOK_ENTRY, at the start of every device hook.
+
+enum
+{
+	kDeviceSlots = 119, // IDirect3DDevice9's methods
+	kMaxRepairs = 5,
+};
+
+// The threads inside one slot's call down the chain. Thread ids rather than thread_local (see
+// features.h); claimed with interlocked operations, since the game calls the device from its loading
+// threads too. A thread finding every entry taken goes unguarded.
+struct ThreadSet
+{
+	volatile LONG ids[8];
+	int Add(DWORD id)
+	{
+		for (int i = 0; i < 8; i++)
+			if (InterlockedCompareExchange(&ids[i], (LONG)id, 0) == 0)
+				return i;
+		return -1;
+	}
+	void Remove(int i)
+	{
+		if (i >= 0)
+			InterlockedExchange(&ids[i], 0);
+	}
+	bool Has(DWORD id) const
+	{
+		for (int i = 0; i < 8; i++)
+			if ((DWORD)ids[i] == id)
+				return true;
+		return false;
+	}
+};
+
+struct SlotHook
+{
+	const char* name;
+	void* hook;          // our h_ function
+	void** orig;         // its o_ pointer: what it calls on to
+	void* up;            // chained: the thunk in the slot
+	void* down;          // chained: what o_ points to
+	void* volatile next; // chained: the other hook, which Down calls
+	void* volatile real; // chained: what o_ was before; Up's way out of a loop
+	volatile bool chained;
+	volatile LONG loopLogged;
+	ThreadSet inDown, inFallback;
+	volatile unsigned calls;    // our hook's calls on the game's device (HOOK_ENTRY; not exact across threads)
+	void* volatile cameBack;    // chained: `next` called our hook directly (HOOK_ENTRY); the watchdog unchains
+	// The watchdog's view of another hook found in the slot (StillReachesUs).
+	void* accepted;             // known to call ours: left in the slot
+	void* watched;              // being watched since watchedSince, when calls was watchedCalls
+	unsigned watchedCalls;
+	DWORD watchedSince;
+	bool watchedLost;           // watched long enough without a call reaching ours: taken as lost
+};
+static SlotHook g_slots[kDeviceSlots]; // by vtable index; hook is null for slots we don't hook
+static std::vector<int> g_hookedSlots;
+
+// The game's device (see "Which device is the game's" below). Every device of its class shares the
+// vtable, and so the hooks: another one's calls are passed straight on (HOOK_ENTRY).
+static IDirect3DDevice9* volatile g_gameDev;
+
+// Our hook was called directly by the hook we put ours in front of (it saved ours as its original):
+// this thread is inside our call down the chain on that slot. The call goes on to what our hook
+// called before (as if we weren't chained), and the watchdog puts that hook back in front of ours.
+static bool CameBackDirectly(int slot)
+{
+	SlotHook& s = g_slots[slot];
+	if (!s.inDown.Has(GetCurrentThreadId()))
+		return false;
+	if (!s.cameBack)
+		s.cameBack = s.next;
+	return true;
+}
+
 // Original device functions (filled in by HookDevice).
 #define ORIG(name, ret, ...) typedef ret(__stdcall* PFN_##name)(IDirect3DDevice9*, ##__VA_ARGS__); static PFN_##name o_##name;
 
@@ -965,6 +1127,17 @@ ORIG(CreateVertexShader, HRESULT, const DWORD*, IDirect3DVertexShader9**)
 ORIG(SetVertexShader, HRESULT, IDirect3DVertexShader9*)
 ORIG(CreatePixelShader, HRESULT, const DWORD*, IDirect3DPixelShader9**)
 ORIG(SetPixelShader, HRESULT, IDirect3DPixelShader9*)
+
+// The start of every device hook, cheap as it runs on every call: a call that came back to us
+// directly from the hook we put ours in front of (CameBackDirectly; only looked at while the slot is
+// chained) goes on to what we called before; another device's call is passed straight on; the game's
+// is counted for the watchdog (StillReachesUs).
+#define HOOK_ENTRY(name, ...) \
+	if (g_slots[DEV_##name].chained && CameBackDirectly(DEV_##name)) \
+		return ((PFN_##name)g_slots[DEV_##name].real)(dev, ##__VA_ARGS__); \
+	if (dev != g_gameDev) \
+		return o_##name(dev, ##__VA_ARGS__); \
+	g_slots[DEV_##name].calls++
 
 // Text overlays (menus, warnings) draw through the device vtable: pass their calls straight on.
 // Only on the thread that asked for it (features.h): a loading thread's calls are the game's.
@@ -1362,11 +1535,32 @@ static void EndCapture(IDirect3DDevice9* dev)
 	snprintf(base, sizeof(base), "%sAC2ShadowOverhaul_FrameDump_%04d%02d%02d_%02d%02d%02d", ModuleDir(), t.wYear, t.wMonth, t.wDay,
 		t.wHour, t.wMinute, t.wSecond);
 
-	std::string text;
 	{
 		Lock l;
+		if (!g_capturing)
+			return;
 		FlushSegment();
 		g_capturing = false;
+	}
+	// The slow part (readbacks, disassembly, files) runs without g_lock, which the loading threads'
+	// shader and texture hooks take. The capture's lists and output are this thread's alone now: the
+	// hooks check g_capturing again under the lock before adding to them, and the next capture starts
+	// from Present on this thread. g_res stays shared (the Create hooks register into it), so it is
+	// only looked at under the lock. The readbacks' device calls pass straight through, unseen by the
+	// effects (TAA, motion blur) and the tracked state.
+	FxPassthroughScope passthrough;
+	auto resName = [](void* p, std::string* name, bool* intz) {
+		Lock l;
+		auto it = g_res.find(p);
+		if (it == g_res.end())
+			return false;
+		*name = it->second.name;
+		if (intz)
+			*intz = it->second.intz;
+		return true;
+	};
+	std::string text;
+	{
 		Out("");
 		Out("Screen-sized float render targets sampled this frame (read back at Present):");
 		int n = 0;
@@ -1379,8 +1573,8 @@ static void EndCapture(IDirect3DDevice9* dev)
 		std::vector<FloatImage> screenFloats; // R32F ones, compared with the depth buffers below
 		for (void* tex : g_capTex)
 		{
-			auto it = g_res.find(tex);
-			if (it == g_res.end())
+			std::string resN;
+			if (!resName(tex, &resN, nullptr))
 				continue;
 			D3DSURFACE_DESC d = {};
 			auto t9 = (IDirect3DTexture9*)tex;
@@ -1389,8 +1583,8 @@ static void EndCapture(IDirect3DDevice9* dev)
 			if (d.Format != D3DFMT_R32F && d.Format != D3DFMT_R16F)
 				continue;
 			char png[MAX_PATH];
-			snprintf(png, sizeof(png), "%s_%s.png", base, it->second.name.c_str());
-			FloatImage img = { it->second.name, {}, 0, 0 };
+			snprintf(png, sizeof(png), "%s_%s.png", base, resN.c_str());
+			FloatImage img = { resN, {}, 0, 0 };
 			std::string err;
 			if (!ReadFloats(dev, t9, img.v, img.w, img.h, err))
 				Out("  %s: %s", img.name.c_str(), err.c_str());
@@ -1426,14 +1620,20 @@ static void EndCapture(IDirect3DDevice9* dev)
 		Out("Depth buffers used this frame (draws / depth-writing / colour-off, viewport depth range of the depth writes):");
 		for (void* s : g_capDepth)
 		{
-			auto it = g_res.find(s);
-			std::string name = it != g_res.end() ? it->second.name : SurfName((IDirect3DSurface9*)s, false);
+			std::string name;
+			bool intz = false;
+			const bool known = resName(s, &name, &intz);
+			if (!known)
+			{
+				Lock l;
+				name = SurfName((IDirect3DSurface9*)s, false);
+			}
 			const DepthUse& u = g_depthUse[s];
 			Out("  %s: %d draws, %d depth-writing, %d colour-off, first after event %d, depth range %g..%g%s", name.c_str(), u.draws,
 				u.zWrite, u.colourOff, u.firstEvent, u.minZ, u.maxZ, u.mixedRange ? " (MIXED ranges)" : "");
 			if (!g_readableDepth)
 				continue;
-			if (it == g_res.end() || !it->second.intz)
+			if (!known || !intz)
 			{
 				Out("    not readable (not created as INTZ)");
 				continue;
@@ -1463,6 +1663,7 @@ static void EndCapture(IDirect3DDevice9* dev)
 		ExportShaderSnaps(base);
 		text.swap(g_out);
 	}
+	ReleaseCaptureRefs();
 	char path[MAX_PATH];
 	snprintf(path, sizeof(path), "%s.txt", base);
 	FILE* f = fopen(path, "w");
@@ -1477,6 +1678,47 @@ static void EndCapture(IDirect3DDevice9* dev)
 	{
 		LogWarn("Could not write frame dump to %s.", path);
 	}
+}
+
+// Drops the references OnDraw took for EndCapture. The lists are emptied under the lock and the
+// objects released after it (a pixel shader's Release goes through h_PsRelease).
+static void ReleaseCaptureRefs()
+{
+	std::vector<IUnknown*> refs;
+	{
+		Lock l;
+		for (void* p : g_capTex)
+			refs.push_back((IUnknown*)p);
+		for (void* p : g_capDepth)
+			refs.push_back((IUnknown*)p);
+		for (const ShaderSnap& s : g_snaps)
+			refs.push_back((IUnknown*)s.shader);
+		for (const ShadowPs& sp : g_shadowPs)
+			refs.push_back((IUnknown*)sp.ps);
+		g_capTex.clear();
+		g_capDepth.clear();
+		g_snaps.clear();
+		g_snapIndex[0].clear();
+		g_snapIndex[1].clear();
+		g_shadowPs.clear();
+	}
+	for (IUnknown* u : refs)
+		u->Release();
+}
+
+// Ends a capture without writing it: before a Reset (render targets in the default pool must all be
+// released for it to succeed) and when the game makes a new device.
+static void AbortCapture(const char* why)
+{
+	{
+		Lock l;
+		if (!g_capturing)
+			return;
+		g_capturing = false;
+		g_out.clear();
+	}
+	ReleaseCaptureRefs();
+	LogWarn("Frame dump abandoned (%s).", why);
 }
 
 // ---- Device hooks ------------------------------------------------------------------------------
@@ -1518,10 +1760,13 @@ static void BeforeDraw(IDirect3DDevice9* dev)
 	Fx_BeforeDraw(dev);
 	if (AO_InPass() && g_ps)
 	{
+		// Only a warning in the log: nothing to do without a log, and the lookup is skipped while the
+		// same shader keeps drawing.
 		static int logged = 0;
-		if (logged >= 10)
+		if (logged >= 10 || !LogEnabled() || g_ps == g_aoCheckedPs)
 			return;
 		Lock l;
+		g_aoCheckedPs = g_ps;
 		auto it = g_aoOutput.find(g_ps);
 		if (it == g_aoOutput.end() || !it->second)
 		{
@@ -1535,12 +1780,15 @@ static void BeforeDraw(IDirect3DDevice9* dev)
 }
 
 static volatile LONG g_presentSeen = 0;      // a Present reached h_Present
+static volatile bool g_gamePresented = false; // the game's current device has presented (IsGameDevice)
 static volatile DWORD g_watchFastSince = 0;  // the device was created or reset: the watchdog checks often
 
 static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
+	HOOK_ENTRY(Reset, pp);
 	g_watchFastSince = GetTickCount(); // overlays may hook again around a Reset
 	LogInfo("Device Reset: %s", DescribePresent(pp).c_str());
+	AbortCapture("device reset");
 	core::Scene_OnLostDevice();
 	core::Geo_OnLostDevice();
 	AO_OnLostDevice();
@@ -1558,6 +1806,8 @@ static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
 
 static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
+	HOOK_ENTRY(Present, a, b, w, r);
+	g_gamePresented = true;
 	if (!InterlockedExchange(&g_presentSeen, 1))
 	{
 		LogInfo("First Present seen%s.", g_dumpEnabled ? "; frame dump available from the menu" : "");
@@ -1603,6 +1853,7 @@ static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const R
 static HRESULT __stdcall h_CreateTexture(IDirect3DDevice9* dev, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
 	IDirect3DTexture9** out, HANDLE* shared)
 {
+	HOOK_ENTRY(CreateTexture, w, h, levels, usage, fmt, pool, out, shared);
 	HRESULT hr = o_CreateTexture(dev, w, h, levels, usage, fmt, pool, out, shared);
 	if (SUCCEEDED(hr) && out && *out && (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)))
 	{
@@ -1617,6 +1868,7 @@ static HRESULT __stdcall h_CreateTexture(IDirect3DDevice9* dev, UINT w, UINT h, 
 static HRESULT __stdcall h_CreateRenderTarget(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE ms, DWORD q,
 	BOOL lockable, IDirect3DSurface9** out, HANDLE* shared)
 {
+	HOOK_ENTRY(CreateRenderTarget, w, h, fmt, ms, q, lockable, out, shared);
 	HRESULT hr = o_CreateRenderTarget(dev, w, h, fmt, ms, q, lockable, out, shared);
 	if (SUCCEEDED(hr) && out && *out)
 	{
@@ -1659,6 +1911,7 @@ static bool CreateReadableDepth(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT
 static HRESULT __stdcall h_CreateDepthStencilSurface(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE ms,
 	DWORD q, BOOL discard, IDirect3DSurface9** out, HANDLE* shared)
 {
+	HOOK_ENTRY(CreateDepthStencilSurface, w, h, fmt, ms, q, discard, out, shared);
 	if (CreateReadableDepth(dev, w, h, fmt, ms, out, shared))
 	{
 		Lock l;
@@ -1680,6 +1933,7 @@ static HRESULT __stdcall h_CreateDepthStencilSurface(IDirect3DDevice9* dev, UINT
 static HRESULT __stdcall h_StretchRect(IDirect3DDevice9* dev, IDirect3DSurface9* src, const RECT* sr, IDirect3DSurface9* dst,
 	const RECT* dr, D3DTEXTUREFILTERTYPE filter)
 {
+	HOOK_ENTRY(StretchRect, src, sr, dst, dr, filter);
 	FX_PASSTHROUGH(StretchRect, src, sr, dst, dr, filter);
 	if (g_capturing)
 	{
@@ -1693,6 +1947,7 @@ static HRESULT __stdcall h_StretchRect(IDirect3DDevice9* dev, IDirect3DSurface9*
 
 static HRESULT __stdcall h_ColorFill(IDirect3DDevice9* dev, IDirect3DSurface9* s, const RECT* r, D3DCOLOR c)
 {
+	HOOK_ENTRY(ColorFill, s, r, c);
 	FX_PASSTHROUGH(ColorFill, s, r, c);
 	if (g_capturing)
 	{
@@ -1708,6 +1963,7 @@ static HRESULT __stdcall h_ColorFill(IDirect3DDevice9* dev, IDirect3DSurface9* s
 
 static HRESULT __stdcall h_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s)
 {
+	HOOK_ENTRY(SetRenderTarget, index, s);
 	FX_PASSTHROUGH(SetRenderTarget, index, s);
 	NoteAO(AO_BeforeSetRenderTarget(dev, index, s));
 	Fx_BeforeSetRenderTarget(dev, index, s);
@@ -1745,6 +2001,7 @@ static HRESULT __stdcall h_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, I
 
 static HRESULT __stdcall h_SetDepthStencilSurface(IDirect3DDevice9* dev, IDirect3DSurface9* s)
 {
+	HOOK_ENTRY(SetDepthStencilSurface, s);
 	FX_PASSTHROUGH(SetDepthStencilSurface, s);
 	HRESULT hr = o_SetDepthStencilSurface(dev, s);
 	if (SUCCEEDED(hr))
@@ -1761,6 +2018,7 @@ static HRESULT __stdcall h_SetDepthStencilSurface(IDirect3DDevice9* dev, IDirect
 
 static HRESULT __stdcall h_BeginScene(IDirect3DDevice9* dev)
 {
+	HOOK_ENTRY(BeginScene);
 	FX_PASSTHROUGH(BeginScene);
 	if (g_capturing)
 	{
@@ -1772,6 +2030,7 @@ static HRESULT __stdcall h_BeginScene(IDirect3DDevice9* dev)
 
 static HRESULT __stdcall h_EndScene(IDirect3DDevice9* dev)
 {
+	HOOK_ENTRY(EndScene);
 	FX_PASSTHROUGH(EndScene);
 	if (g_capturing)
 	{
@@ -1785,6 +2044,7 @@ static HRESULT __stdcall h_EndScene(IDirect3DDevice9* dev)
 
 static HRESULT __stdcall h_Clear(IDirect3DDevice9* dev, DWORD count, const D3DRECT* rects, DWORD flags, D3DCOLOR c, float z, DWORD stencil)
 {
+	HOOK_ENTRY(Clear, count, rects, flags, c, z, stencil);
 	FX_PASSTHROUGH(Clear, count, rects, flags, c, z, stencil);
 	if (g_capturing)
 	{
@@ -1801,6 +2061,7 @@ static HRESULT __stdcall h_Clear(IDirect3DDevice9* dev, DWORD count, const D3DRE
 
 static HRESULT __stdcall h_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9* vp)
 {
+	HOOK_ENTRY(SetViewport, vp);
 	FX_PASSTHROUGH(SetViewport, vp);
 	HRESULT hr = o_SetViewport(dev, vp);
 	if (SUCCEEDED(hr) && vp)
@@ -1820,6 +2081,7 @@ static HRESULT __stdcall h_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9
 
 static HRESULT __stdcall h_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex)
 {
+	HOOK_ENTRY(SetTexture, stage, tex);
 	FX_PASSTHROUGH(SetTexture, stage, tex);
 	int slot = -1;
 	if (stage < 16)
@@ -1837,12 +2099,14 @@ static HRESULT __stdcall h_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirec
 
 static HRESULT __stdcall h_SetSamplerState(IDirect3DDevice9* dev, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
 {
+	HOOK_ENTRY(SetSamplerState, sampler, type, value);
 	FX_PASSTHROUGH(SetSamplerState, sampler, type, value);
 	return o_SetSamplerState(dev, sampler, type, Fx_SamplerState(sampler, type, value));
 }
 
 static HRESULT __stdcall h_SetVertexShaderConstantF(IDirect3DDevice9* dev, UINT start, const float* v, UINT count)
 {
+	HOOK_ENTRY(SetVertexShaderConstantF, start, v, count);
 	HRESULT hr = o_SetVertexShaderConstantF(dev, start, v, count);
 	if (!Fx_Passthrough())
 		Fx_AfterVertexConstants(dev, start, count);
@@ -1851,6 +2115,7 @@ static HRESULT __stdcall h_SetVertexShaderConstantF(IDirect3DDevice9* dev, UINT 
 
 static HRESULT __stdcall h_GetRenderTargetData(IDirect3DDevice9* dev, IDirect3DSurface9* src, IDirect3DSurface9* dst)
 {
+	HOOK_ENTRY(GetRenderTargetData, src, dst);
 	FX_PASSTHROUGH(GetRenderTargetData, src, dst);
 	Fx_BeforeCopyFrom(dev, src, false);
 	return o_GetRenderTargetData(dev, src, dst);
@@ -1858,6 +2123,7 @@ static HRESULT __stdcall h_GetRenderTargetData(IDirect3DDevice9* dev, IDirect3DS
 
 static HRESULT __stdcall h_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT start, UINT count)
 {
+	HOOK_ENTRY(DrawPrimitive, t, start, count);
 	FX_PASSTHROUGH(DrawPrimitive, t, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
@@ -1868,6 +2134,7 @@ static HRESULT __stdcall h_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE
 
 static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, INT base, UINT minIdx, UINT numV, UINT start, UINT count)
 {
+	HOOK_ENTRY(DrawIndexedPrimitive, t, base, minIdx, numV, start, count);
 	FX_PASSTHROUGH(DrawIndexedPrimitive, t, base, minIdx, numV, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
@@ -1878,6 +2145,7 @@ static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMIT
 
 static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT count, const void* data, UINT stride)
 {
+	HOOK_ENTRY(DrawPrimitiveUP, t, count, data, stride);
 	FX_PASSTHROUGH(DrawPrimitiveUP, t, count, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
@@ -1889,6 +2157,7 @@ static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETY
 static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT minIdx, UINT numV, UINT count,
 	const void* idx, D3DFORMAT idxFmt, const void* data, UINT stride)
 {
+	HOOK_ENTRY(DrawIndexedPrimitiveUP, t, minIdx, numV, count, idx, idxFmt, data, stride);
 	FX_PASSTHROUGH(DrawIndexedPrimitiveUP, t, minIdx, numV, count, idx, idxFmt, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
@@ -2068,6 +2337,7 @@ static ULONG __stdcall h_PsRelease(IDirect3DPixelShader9* ps)
 		if (it != g_psSerial.end() && it->second == serial)
 		{
 			g_psSerial.erase(it);
+			InterlockedIncrement(&g_softGen);
 			auto s = g_softOriginal.find(ps);
 			if (s != g_softOriginal.end())
 			{
@@ -2109,6 +2379,7 @@ static void HookPsRelease(IDirect3DPixelShader9* ps, int* attempt)
 
 static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD* code, IDirect3DPixelShader9** out)
 {
+	HOOK_ENTRY(CreatePixelShader, code, out);
 	FX_PASSTHROUGH(CreatePixelShader, code, out);
 	SoftSet set;
 	bool haveSet = false;
@@ -2122,55 +2393,47 @@ static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD*
 		std::string reason;
 		if (SoftShadows_Rewrite(code, width, soft, reason))
 		{
-			hr = CreatePs(dev, soft.data(), out, &aoKind, &aoWhy);
-			if (FAILED(hr))
+			// Contact hardening on at start: its variant is handed to the game, and the plain one is made
+			// only if it fails (with the menu, also later when it is turned off there).
+			if (SoftShadows_ContactHardeningAtStart())
 			{
-				LONG n = InterlockedIncrement(&g_softFailed);
-				if (n <= 10)
-					LogWarn("Soft shadows: the driver rejected rewritten shader %08X (0x%08lX); using the original.", HashShader(code), hr);
+				SoftShadowsPcss p;
+				set.pcssVersion = SoftShadows_PcssBuilt(&p);
+				int pcssKind = 0;
+				std::string pcssWhy;
+				set.pcss = CreatePcss(dev, code, p, &pcssKind, &pcssWhy);
+				if (set.pcss)
+				{
+					*out = set.pcss;
+					hr = S_OK;
+					aoKind = pcssKind;
+					aoWhy = pcssWhy;
+				}
 			}
-			else
+			if (!set.pcss)
+			{
+				hr = CreatePs(dev, soft.data(), out, &aoKind, &aoWhy);
+				if (FAILED(hr))
+				{
+					LONG n = InterlockedIncrement(&g_softFailed);
+					if (n <= 10)
+						LogWarn("Soft shadows: the driver rejected rewritten shader %08X (0x%08lX); using the original.", HashShader(code), hr);
+				}
+				else
+					set.byWidth[width] = *out;
+			}
+			if (SUCCEEDED(hr))
 			{
 				haveSet = true;
 				set.handed = *out;
-				set.byWidth[width] = *out;
-				// Contact hardening: handed to the game instead when on at start (the plain width
-				// variant stays, for the menu and as the fallback), built too when the menu can switch
-				// to it; the menu's settings changes rebuild it from the game's code.
-				if (SoftShadows_ContactHardeningAtStart() || SoftShadows_BuildAllWidths())
-				{
-					SoftShadowsPcss p;
-					set.pcssVersion = SoftShadows_PcssBuilt(&p);
-					int pcssKind = 0;
-					std::string pcssWhy;
-					set.pcss = CreatePcss(dev, code, p, &pcssKind, &pcssWhy);
-					if (set.pcss && SoftShadows_ContactHardeningAtStart())
-					{
-						set.handed = *out = set.pcss;
-						aoKind = pcssKind;
-						aoWhy = pcssWhy;
-					}
-					if (set.pcss && SoftShadows_BuildAllWidths())
-						for (size_t i = 0; i < (1u << 20); i++)
-						{
-							set.code.push_back(code[i]);
-							if (code[i] == 0x0000FFFF)
-								break;
-						}
-				}
-				// The game's filter (F6) and the debug menu's other widths. Each gets the AO output too,
-				// as any of them may be drawn in the opaque pass.
+				// With the menu, its other widths and contact hardening are made from the game's code
+				// when a shader is first drawn with them (h_SetPixelShader), not all up front.
+				if (SoftShadows_MenuVariants())
+					set.code.assign(code, code + ShaderTokenCount(code));
+				// The game's filter (soft shadows off, F5), made now so switching to it never stalls. It
+				// gets the AO output too, as any variant may be drawn in the opaque pass.
 				if (FAILED(CreatePs(dev, code, &set.original, nullptr, nullptr)))
 					set.original = nullptr;
-				for (int w = 1; w <= 4 && SoftShadows_BuildAllWidths(); w++)
-				{
-					if (w == width)
-						continue;
-					std::vector<DWORD> v;
-					std::string why;
-					if (SoftShadows_Rewrite(code, w, v, why) && FAILED(CreatePs(dev, v.data(), &set.byWidth[w], nullptr, nullptr)))
-						set.byWidth[w] = nullptr;
-				}
 				LONG n = InterlockedIncrement(&g_softRewritten);
 				if (n == 1 || n % 50 == 0)
 					LogInfo("Soft shadows: %ld shadow shaders rewritten so far.", n);
@@ -2204,17 +2467,14 @@ static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD*
 			Lock l;
 			g_psHash[*out] = h;
 			g_aoOutput[*out] = aoKind != 0;
+			g_aoCheckedPs = nullptr;
 			core::Scene_OnCreatePixelShader(*out, code);
 			Fx_OnCreatePixelShader(*out, code);
 		}
 		const bool keepCode = g_dumpEnabled && (haveSet || aoKind);
 		std::vector<DWORD> gameCode;
-		for (size_t i = 0; keepCode && i < (1u << 20); i++)
-		{
-			gameCode.push_back(code[i]);
-			if (code[i] == 0x0000FFFF)
-				break;
-		}
+		if (keepCode)
+			gameCode.assign(code, code + ShaderTokenCount(code));
 		SoftSet stale;
 		bool haveStale = false;
 		int hookAttempt = 0;
@@ -2231,6 +2491,7 @@ static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD*
 			}
 			g_gameCode.erase(*out);
 			g_psSerial.erase(*out);
+			InterlockedIncrement(&g_softGen);
 			if (haveSet || keepCode)
 			{
 				HookPsRelease(*out, &hookAttempt);
@@ -2259,6 +2520,7 @@ static HRESULT __stdcall h_CreatePixelShader(IDirect3DDevice9* dev, const DWORD*
 
 static HRESULT __stdcall h_CreateVertexShader(IDirect3DDevice9* dev, const DWORD* code, IDirect3DVertexShader9** out)
 {
+	HOOK_ENTRY(CreateVertexShader, code, out);
 	FX_PASSTHROUGH(CreateVertexShader, code, out);
 	// TAA: shaders that transform geometry get the sub-pixel jitter added to their position.
 	std::vector<DWORD> jittered;
@@ -2290,6 +2552,7 @@ static HRESULT __stdcall h_CreateVertexShader(IDirect3DDevice9* dev, const DWORD
 
 static HRESULT __stdcall h_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs)
 {
+	HOOK_ENTRY(SetVertexShader, vs);
 	FX_PASSTHROUGH(SetVertexShader, vs);
 	g_vs = vs;
 	HRESULT hr = o_SetVertexShader(dev, vs);
@@ -2300,6 +2563,7 @@ static HRESULT __stdcall h_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVerte
 
 static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
 {
+	HOOK_ENTRY(SetPixelShader, ps);
 	FX_PASSTHROUGH(SetPixelShader, ps);
 	g_ps = ps;
 	Fx_AfterSetPixelShader(ps);
@@ -2311,30 +2575,72 @@ static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelS
 		int version = ch ? SoftShadows_PcssBuilt(nullptr) : 0;
 		if (!active || width != SoftShadows_Width() || ch != SoftShadows_ContactHardeningAtStart() || version != 0)
 		{
-			std::vector<DWORD> rebuild;
+			// A small cache of the shader handed for each game shader with these settings, so the lock and
+			// lookup are skipped for the rest of the session once the menu has changed them. An entry
+			// counts only while g_softGen is unchanged (no variant changed, no shader released or created
+			// at a reused address since).
+			const int key = (active ? 1 : 0) | (ch ? 2 : 0) | (width << 2) | (version << 8);
+			PsSubCache& c = g_psSubCache[((uintptr_t)ps >> 4) % kPsSubCache];
+			if (c.ps == ps && c.key == key && c.gen == g_softGen)
+				return o_SetPixelShader(dev, c.sub);
+			// The shader to hand for these settings, given the variants built so far.
+			auto pick = [&](const SoftSet& set) { return !active ? set.original : ch && set.pcss ? set.pcss : set.byWidth[width]; };
+			// A variant this shader doesn't have yet for these settings: the contact hardening one (or its
+			// rebuild after the menu changed its settings) or the plain one at this width. Each is tried
+			// once (a failure keeps the fallback: the variant handed to the game).
+			enum { BuildNone, BuildPcss, BuildWidth } build = BuildNone;
+			std::vector<DWORD> code;
 			{
 				ShaderLock l;
+				IDirect3DPixelShader9* game = ps;
 				auto it = g_softOriginal.find(ps);
 				if (it != g_softOriginal.end())
 				{
 					SoftSet& set = it->second;
-					if (active && ch && set.pcssVersion != version && !set.code.empty())
-						rebuild = set.code;
-					else
+					if (active && !set.code.empty())
 					{
-						IDirect3DPixelShader9* sub = !active ? set.original : ch && set.pcss ? set.pcss : set.byWidth[width];
-						if (sub)
-							ps = sub;
+						if (ch && set.pcssVersion != version)
+							build = BuildPcss;
+						else if (!(ch && set.pcss) && !set.byWidth[width] && !(set.widthTried & (1u << width)))
+							build = BuildWidth;
 					}
+					if (build != BuildNone)
+						code = set.code;
+					else if (IDirect3DPixelShader9* sub = pick(set))
+						ps = sub;
+				}
+				if (build == BuildNone)
+				{
+					c.ps = game;
+					c.sub = ps;
+					c.key = key;
+					c.gen = g_softGen; // read under the lock, which every change to it holds
 				}
 			}
-			if (!rebuild.empty())
+			if (build != BuildNone)
 			{
-				// The contact hardening settings changed in the menu: this shader's variant is rebuilt
-				// when it is first drawn with them (outside the lock: it creates shaders).
-				SoftShadowsPcss p;
-				version = SoftShadows_PcssBuilt(&p);
-				IDirect3DPixelShader9* fresh = CreatePcss(dev, rebuild.data(), p, nullptr, nullptr);
+				// Built when the shader is first drawn with the menu's new settings (outside the lock: it
+				// creates shaders), then put in its set under the lock.
+				IDirect3DPixelShader9* fresh = nullptr;
+				if (build == BuildPcss)
+				{
+					SoftShadowsPcss p;
+					version = SoftShadows_PcssBuilt(&p);
+					fresh = CreatePcss(dev, code.data(), p, nullptr, nullptr);
+				}
+				else
+				{
+					std::vector<DWORD> v;
+					std::string why;
+					HRESULT hr = SoftShadows_Rewrite(code.data(), width, v, why) ? CreatePs(dev, v.data(), &fresh, nullptr, nullptr) : E_FAIL;
+					if (FAILED(hr))
+					{
+						fresh = nullptr;
+						if (InterlockedIncrement(&g_softFailed) <= 10)
+							LogWarn("Soft shadows: width %d of shader %08X could not be made (0x%08lX); it keeps the variant it has.", width,
+								HashShader(code.data()), hr);
+					}
+				}
 				IDirect3DPixelShader9* old = nullptr; // released after the lock, like every Release here
 				{
 					ShaderLock l;
@@ -2342,23 +2648,35 @@ static HRESULT __stdcall h_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelS
 					if (it != g_softOriginal.end())
 					{
 						SoftSet& set = it->second;
-						if (fresh)
+						if (build == BuildPcss)
 						{
-							if (set.pcss && set.pcss != set.handed)
-								old = set.pcss;
-							set.pcss = fresh;
-							fresh = nullptr;
+							if (fresh)
+							{
+								if (set.pcss && set.pcss != set.handed)
+									old = set.pcss;
+								set.pcss = fresh;
+								fresh = nullptr;
+							}
+							set.pcssVersion = version; // also when it failed: keep the old variant, don't retry every draw
 						}
-						set.pcssVersion = version; // also when it failed: keep the old variant, don't retry every draw
-						IDirect3DPixelShader9* sub = set.pcss ? set.pcss : set.byWidth[width];
-						if (sub)
+						else
+						{
+							if (fresh && !set.byWidth[width])
+							{
+								set.byWidth[width] = fresh;
+								fresh = nullptr;
+							}
+							set.widthTried |= 1u << width; // also when it failed: not retried every draw
+						}
+						InterlockedIncrement(&g_softGen);
+						if (IDirect3DPixelShader9* sub = pick(set))
 							ps = sub;
 					}
 				}
 				if (old)
 					old->Release(); // if it is still bound, the device keeps it alive until it isn't
 				if (fresh)
-					fresh->Release();
+					fresh->Release(); // the game's shader went meanwhile
 			}
 		}
 	}
@@ -2393,55 +2711,13 @@ template <typename T> static void HookSlot(void** vtbl, int index, T hook, T& or
 //    meanwhile or a wrapper object is never written to. Reads go through ReadProcessMemory, which
 //    fails rather than faults, and only code addresses are chained to;
 //  - at most kMaxRepairs times per device: if something keeps taking the hooks, we stop and say so.
-
-enum
-{
-	kDeviceSlots = 119, // IDirect3DDevice9's methods
-	kMaxRepairs = 5,
-};
-
-// The threads inside one slot's call down the chain. Thread ids rather than thread_local (see
-// features.h); claimed with interlocked operations, since the game calls the device from its loading
-// threads too. A thread finding every entry taken goes unguarded.
-struct ThreadSet
-{
-	volatile LONG ids[8];
-	int Add(DWORD id)
-	{
-		for (int i = 0; i < 8; i++)
-			if (InterlockedCompareExchange(&ids[i], (LONG)id, 0) == 0)
-				return i;
-		return -1;
-	}
-	void Remove(int i)
-	{
-		if (i >= 0)
-			InterlockedExchange(&ids[i], 0);
-	}
-	bool Has(DWORD id) const
-	{
-		for (int i = 0; i < 8; i++)
-			if ((DWORD)ids[i] == id)
-				return true;
-		return false;
-	}
-};
-
-struct SlotHook
-{
-	const char* name;
-	void* hook;          // our h_ function
-	void** orig;         // its o_ pointer: what it calls on to
-	void* up;            // chained: the thunk in the slot
-	void* down;          // chained: what o_ points to
-	void* volatile next; // chained: the other hook, which Down calls
-	void* volatile real; // chained: what o_ was before; Up's way out of a loop
-	volatile bool chained;
-	volatile LONG loopLogged;
-	ThreadSet inDown, inFallback;
-};
-static SlotHook g_slots[kDeviceSlots]; // by vtable index; hook is null for slots we don't hook
-static std::vector<int> g_hookedSlots;
+// But a hook put in the slot after ours that saved ours as its original and calls it directly (not
+// through the vtable) still reaches us: it is left in place, not chained to (ours in front of it would
+// call it, it would call ours, and so on until the stack overflows). Our hooks count their calls on
+// the game's device; a slot holding another hook is watched for a moment, and if the calls go on, that
+// hook leads to ours (StillReachesUs). One that is chained to and then calls ours directly after all
+// (a method called too rarely to tell) is caught by HOOK_ENTRY, which passes the call on to what our
+// hook called before, and the watchdog then puts that hook back in front of ours (UnchainCameBack).
 
 static void NoteChainLoop(int slot)
 {
@@ -2553,8 +2829,8 @@ struct HookLock
 	~HookLock() { LeaveCriticalSection(&g_hookLock); }
 };
 
-static IDirect3DDevice9* volatile g_watchDev; // the game's device (the last one created)
 static void** g_watchVt;                      // the vtable our hooks are in
+static std::vector<void**> g_hookedVts;       // every vtable HookDevice hooked
 static void* g_vtSnapshot[kDeviceSlots];      // its slots once hooked, to recognise a copy of it
 static int g_repairs;
 static unsigned g_lastReport;                 // what the last "hooks lost" message described
@@ -2583,19 +2859,51 @@ static bool WriteSlot(void** vt, int i, void* p)
 	return false;
 }
 
+// The game's device was created: hooks its vtable. A vtable hooked before (the game made its device
+// again; every device of the class has the same one) is left to the watchdog: a slot there holding
+// another hook may be one put in after ours that calls ours, and taking that as the original (as
+// for a new vtable) would make the two call each other.
 static void HookDevice(IDirect3DDevice9* dev)
 {
 	HookLock l;
 	InitSlots();
 	void** vt = *(void***)dev;
+	g_watchVt = vt;
+	g_repairs = 0;
+	g_lastReport = 0;
+	g_gaveUpLogged = false;
+	g_watchFastSince = GetTickCount();
+	if (std::find(g_hookedVts.begin(), g_hookedVts.end(), vt) != g_hookedVts.end())
+	{
+		// Only the original put back gets our hook back here.
+		int putBack = 0;
+		for (int i : g_hookedSlots)
+		{
+			SlotHook& s = g_slots[i];
+			if (vt[i] != (s.chained ? s.real : *s.orig))
+				continue;
+			*s.orig = vt[i];
+			MemoryBarrier();
+			s.chained = false;
+			MemoryBarrier();
+			putBack += WriteSlot(vt, i, s.hook);
+		}
+		PublishDeviceFns();
+		LogInfo("Device hooks: the vtable at %s was hooked already (%d methods put back); the watchdog checks the rest.", Where(vt).c_str(),
+			putBack);
+		return;
+	}
+	g_hookedVts.push_back(vt);
 	const std::string present = Where(vt[DEV_Present]), reset = Where(vt[DEV_Reset]);
 	int failed = 0;
 	for (int i : g_hookedSlots)
 	{
 		SlotHook& s = g_slots[i];
+		s.accepted = s.watched = nullptr;
+		s.cameBack = nullptr;
 		void* cur = vt[i];
 		if (cur == s.hook || cur == s.up)
-			continue; // already hooked (device re-created on the same class)
+			continue; // already hooked (a copy of a vtable we hooked)
 		s.chained = false;
 		*s.orig = cur;
 		MemoryBarrier(); // o_ before the slot: a call through it must find its way on
@@ -2605,34 +2913,106 @@ static void HookDevice(IDirect3DDevice9* dev)
 	PublishDeviceFns();
 	if (!ReadPtrs(vt, g_vtSnapshot, kDeviceSlots))
 		memset(g_vtSnapshot, 0, sizeof(g_vtSnapshot));
-	g_watchVt = vt;
-	g_watchDev = dev;
-	g_repairs = 0;
-	g_lastReport = 0;
-	g_gaveUpLogged = false;
-	g_watchFastSince = GetTickCount();
 	LogInfo("Device hooks: %d methods hooked in the vtable at %s%s (Present was at %s, Reset at %s).", (int)g_hookedSlots.size() - failed,
 		Where(vt).c_str(), failed ? ", some could not be written" : "", present.c_str(), reset.c_str());
+}
+
+static std::string ModuleOf(void* p)
+{
+	const std::string w = Where(p);
+	const size_t plus = w.find('+');
+	return plus == std::string::npos ? w : w.substr(0, plus);
+}
+
+// Another hook `c` in slot i (not the original, nor what we chained to): true while it is not taken
+// as lost. It is watched for kWatchMs; if our hook's calls on the game's device go on meanwhile, they
+// come through it (nothing else calls our hook), so it was put in after ours, saved ours and calls it:
+// left in the slot for good. A method called too rarely to tell is taken as lost after that time
+// (ours goes in front of it; CameBackDirectly catches it if it calls ours after all).
+enum
+{
+	kWatchMs = 250,
+	kCallsToTrust = 3, // more than calls already under way when it was put in
+};
+static bool StillReachesUs(int i, void* c, DWORD now)
+{
+	SlotHook& s = g_slots[i];
+	if (c == (s.chained ? s.next : *s.orig) || (s.chained && c == s.real) || !IsCode(c))
+		return false; // the original, or what we chained to: put back as before
+	if (s.watched != c)
+	{
+		s.watched = c;
+		s.watchedCalls = s.calls;
+		s.watchedSince = now;
+		s.watchedLost = false;
+		return true;
+	}
+	if (s.watchedLost)
+		return false;
+	if (s.calls - s.watchedCalls >= kCallsToTrust)
+	{
+		s.accepted = c;
+		s.watched = nullptr;
+		LogInfo("Device hooks: %s was hooked after ours (by %s), and that hook calls ours: left in place.", s.name, ModuleOf(c).c_str());
+		return true;
+	}
+	if (now - s.watchedSince < kWatchMs)
+		return true;
+	s.watchedLost = true;
+	return false;
+}
+
+// A hook we put ours in front of called ours directly (CameBackDirectly): it goes back in the slot
+// in front of ours, and ours calls on to what it called before. Returns whether any did.
+static bool UnchainCameBack(void** vt, void** cur)
+{
+	bool any = false;
+	for (int i : g_hookedSlots)
+	{
+		SlotHook& s = g_slots[i];
+		void* c = s.cameBack;
+		if (!c)
+			continue;
+		s.cameBack = nullptr;
+		if (!s.chained || c != s.next)
+			continue;
+		*s.orig = s.real; // first: ours calls on to the original before theirs is back in front
+		MemoryBarrier();
+		s.chained = false;
+		MemoryBarrier();
+		if (cur[i] == s.up && WriteSlot(vt, i, c))
+			cur[i] = c;
+		s.accepted = c;
+		any = true;
+		LogInfo("Device hooks: %s: the hook ours was put in front of (%s) calls ours directly; it goes back in front of ours.", s.name,
+			Where(c).c_str());
+	}
+	return any;
 }
 
 // Called by the watchdog: finds our hooks gone from the game's device and puts them back.
 static void CheckDeviceHooks()
 {
 	HookLock l;
-	IDirect3DDevice9* dev = g_watchDev;
+	IDirect3DDevice9* dev = g_gameDev;
 	void** vt = nullptr;
 	void* cur[kDeviceSlots];
 	if (!dev || !g_watchVt || !ReadPtrs(dev, (void**)&vt, 1) || !vt || !ReadPtrs(vt, cur, kDeviceSlots))
 		return; // gone, or not readable now
 	const bool moved = vt != g_watchVt;
+	if (UnchainCameBack(vt, cur))
+		PublishDeviceFns();
+	const DWORD now = GetTickCount();
 	std::vector<int> lost;
 	unsigned sig = 2166136261u; // what is wrong, so each state is reported once
 	for (int i : g_hookedSlots)
-		if (cur[i] != g_slots[i].hook && cur[i] != g_slots[i].up)
-		{
-			lost.push_back(i);
-			sig = (sig ^ (unsigned)(uintptr_t)cur[i]) * 16777619u;
-		}
+	{
+		SlotHook& s = g_slots[i];
+		if (cur[i] == s.hook || cur[i] == s.up || cur[i] == s.accepted || StillReachesUs(i, cur[i], now))
+			continue;
+		lost.push_back(i);
+		sig = (sig ^ (unsigned)(uintptr_t)cur[i]) * 16777619u;
+	}
 	if (!moved && lost.empty())
 		return;
 	sig = (sig ^ (unsigned)(uintptr_t)vt) * 16777619u;
@@ -2718,9 +3098,7 @@ static void CheckDeviceHooks()
 			*s.orig = s.down;
 			MemoryBarrier(); // o_ before the slot
 			inFront += WriteSlot(vt, i, s.up);
-			const std::string w = Where(c);
-			const size_t plus = w.find('+');
-			const std::string mod = plus == std::string::npos ? w : w.substr(0, plus);
+			const std::string mod = ModuleOf(c);
 			if (others.find(mod) == std::string::npos)
 				others += (others.empty() ? "" : ", ") + mod;
 		}
@@ -2735,7 +3113,7 @@ static void CheckDeviceHooks()
 static void LogNoPresent()
 {
 	HookLock l;
-	IDirect3DDevice9* dev = g_watchDev;
+	IDirect3DDevice9* dev = g_gameDev;
 	void** vt = nullptr;
 	void* present = nullptr;
 	if (!dev || !ReadPtrs(dev, (void**)&vt, 1) || !vt || !ReadPtrs(&vt[DEV_Present], &present, 1))
@@ -2754,7 +3132,7 @@ static void WatchDevice()
 	{
 		CheckDeviceHooks();
 		const DWORD age = GetTickCount() - g_watchFastSince;
-		if (!g_presentSeen && !noPresentLogged && g_watchDev && age > 5000)
+		if (!g_presentSeen && !noPresentLogged && g_gameDev && age > 5000)
 		{
 			noPresentLogged = true;
 			LogNoPresent();
@@ -2770,8 +3148,133 @@ static PFN_CreateDevice o_CreateDevice;
 typedef IDirect3D9*(WINAPI* PFN_Direct3DCreate9)(UINT);
 static PFN_Direct3DCreate9 o_Direct3DCreate9;
 static volatile LONG g_importCalled = 0; // the game called Direct3DCreate9 through our import hook
-static volatile LONG g_deviceSeen = 0;   // h_CreateDevice saw a device
+static volatile LONG g_deviceSeen = 0;   // h_CreateDevice saw the game's device
 static HANDLE g_deviceEvent;              // set with it: wakes the hook watch at once
+
+// ---- Which device is the game's ------------------------------------------------------------------
+//
+// CreateDevice is hooked in an IDirect3D9 vtable that every IDirect3D9 of its class shares, so the
+// hook sees every device made in the process. Overlays (Discord, Overwolf, RTSS...) make throwaway
+// devices, often on another thread in the middle of a frame, to find the device methods' addresses.
+// Such a device must not become the one the hooks and effects work on (the scene tracker would take
+// its back buffer, freed soon after, and the effects check its caps), so CreateDevice just returns it,
+// and its calls, which go through our hooks too (the device vtable is shared as well), are passed
+// straight on (HOOK_ENTRY). The game's device:
+//  - is a hardware (HAL) one;
+//  - when the game went through our import hook, is made from an IDirect3D9 that the import returned
+//    (with ReShade, dgVoodoo or DXVK as d3d9.dll, their wrapper: what the game holds). Overlays make
+//    an IDirect3D9 of their own;
+//  - when it didn't (the fallback hook), is made from code in the game exe, or for a window that
+//    looks like the game's: a top-level window of this process with a back buffer of at least
+//    320x200 (an overlay's is a message-only, hidden-and-tiny or another process's window, or none).
+// Once the game's device has presented, a new device replaces it only if made for the same window
+// (and on the same thread, when only the window tells): the game making its device again. The effects
+// then drop what they made on the old device (DropDeviceObjects) and start afresh on the new one.
+
+static IDirect3D9* volatile g_gameD3D[4]; // what the game's Direct3DCreate9 import returned (the last 4)
+static volatile LONG g_gameD3DCount = 0;
+static HWND g_gameWnd;                    // the game's device's window
+static DWORD g_gameThread;                // the thread that made it
+static volatile LONG g_ignoredDevices = 0;
+enum
+{
+	kIgnoredLogged = 10, // ignored devices logged (some overlays make one now and then)
+};
+
+static void NoteGameD3D(IDirect3D9* d3d)
+{
+	HookLock l;
+	const LONG n = g_gameD3DCount;
+	g_gameD3D[n % 4] = d3d;
+	g_gameD3DCount = n + 1;
+}
+
+static bool IsGameD3D(IDirect3D9* d3d)
+{
+	for (LONG i = 0; i < g_gameD3DCount && i < 4; i++)
+		if (g_gameD3D[i] == d3d)
+			return true;
+	return false;
+}
+
+static bool InExe(const void* p) { return (uintptr_t)p >= g_exeBase && (uintptr_t)p < g_exeEnd; }
+
+// What makes `w` unlike the game's window (nullptr: nothing). The back buffer size, if not given
+// (windowed), is the window's client area.
+static const char* WindowProblem(HWND w, const D3DPRESENT_PARAMETERS* pp, UINT* bbW, UINT* bbH)
+{
+	*bbW = pp ? pp->BackBufferWidth : 0;
+	*bbH = pp ? pp->BackBufferHeight : 0;
+	if (!w || !IsWindow(w))
+		return "no window";
+	DWORD pid = 0;
+	GetWindowThreadProcessId(w, &pid);
+	if (pid != GetCurrentProcessId())
+		return "another process's window";
+	if (GetAncestor(GetAncestor(w, GA_ROOT), GA_PARENT) != GetDesktopWindow())
+		return "a message-only window";
+	RECT r;
+	if ((!*bbW || !*bbH) && GetClientRect(w, &r))
+	{
+		*bbW = *bbW ? *bbW : (UINT)(r.right - r.left);
+		*bbH = *bbH ? *bbH : (UINT)(r.bottom - r.top);
+	}
+	if (*bbW < 320 || *bbH < 200)
+		return IsWindowVisible(w) ? "a small window" : "a small hidden window";
+	return nullptr;
+}
+
+// Why a device just made is not the game's (nullptr: it is). Under the hook lock.
+static const char* NotGameDevice(IDirect3D9* d3d, D3DDEVTYPE type, HWND w, const char* wndProblem, void* caller)
+{
+	if (type != D3DDEVTYPE_HAL)
+		return "not a hardware device";
+	const bool inUse = g_gameDev && g_gamePresented; // then only the game making it again replaces it
+	const bool sameWindow = w == g_gameWnd || !IsWindow(g_gameWnd);
+	if (g_gameD3DCount)
+	{
+		if (!IsGameD3D(d3d))
+			return "not made from the game's IDirect3D9";
+		if (inUse && wndProblem)
+			return wndProblem;
+		if (inUse && !sameWindow)
+			return "made for another window while the game's device is in use";
+		return nullptr;
+	}
+	// The import hook was bypassed.
+	if (InExe(caller))
+		return nullptr;
+	if (wndProblem)
+		return wndProblem;
+	if (inUse && (!sameWindow || GetCurrentThreadId() != g_gameThread))
+		return "made for another window or on another thread while the game's device is in use";
+	return nullptr;
+}
+
+static void LogIgnoredDevice(const char* why, D3DDEVTYPE type, HWND w, UINT bbW, UINT bbH, void* caller)
+{
+	const LONG n = InterlockedIncrement(&g_ignoredDevices);
+	if (n > kIgnoredLogged)
+		return;
+	char cls[64] = "";
+	if (w && IsWindow(w))
+		GetClassNameA(w, cls, sizeof(cls));
+	LogInfo("Direct3D device ignored (not the game's: %s): made from %s on thread %lu, type %d, window %p (%s), back buffer %ux%u.%s", why,
+		Where(caller).c_str(), GetCurrentThreadId(), (int)type, (void*)w, cls[0] ? cls : "-", bbW, bbH,
+		n == kIgnoredLogged ? " Further ignored devices are not logged." : "");
+}
+
+// The game made its device again: everything the effects and the frame dump made on the old one goes
+// (shaders, state blocks, render targets, fonts), as after a lost device, and is made again on the new one.
+static void DropDeviceObjects()
+{
+	AbortCapture("the game made a new device");
+	core::Scene_OnLostDevice();
+	core::Geo_OnDeviceDestroyed();
+	AO_OnDeviceDestroyed();
+	Fx_OnDeviceDestroyed();
+	core::ReleaseObject(g_depthPs);
+}
 
 static void LogD3D9Module();
 
@@ -2832,13 +3335,37 @@ static void LogLoadedModules(const char* when)
 static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND wnd, DWORD flags, D3DPRESENT_PARAMETERS* pp,
 	IDirect3DDevice9** out)
 {
+	void* caller = __builtin_return_address(0);
 	HRESULT hr = o_CreateDevice(d3d, adapter, type, wnd, flags, pp, out);
-	std::string params = pp ? DescribePresent(pp) : "(no params)";
 	if (FAILED(hr) || !out || !*out)
 	{
-		LogWarn("CreateDevice failed: 0x%08lX (%s)", hr, params.c_str());
+		LogWarn("CreateDevice failed: 0x%08lX (%s; called from %s)", hr, pp ? DescribePresent(pp).c_str() : "no params", Where(caller).c_str());
 		return hr;
 	}
+	const HWND w = pp && pp->hDeviceWindow ? pp->hDeviceWindow : wnd;
+	IDirect3DDevice9* old = nullptr;
+	{
+		HookLock l;
+		UINT bbW, bbH;
+		const char* wndProblem = WindowProblem(w, pp, &bbW, &bbH);
+		if (const char* why = NotGameDevice(d3d, type, w, wndProblem, caller))
+		{
+			LogIgnoredDevice(why, type, w, bbW, bbH, caller);
+			return hr;
+		}
+		old = g_gameDev;
+		g_gameDev = *out; // from here the hooks work on this one (the old one's calls are passed on)
+		g_gameWnd = w;
+		g_gameThread = GetCurrentThreadId();
+		g_gamePresented = false;
+	}
+	if (old)
+	{
+		LogInfo("The game made its Direct3D device again (%p, the last was %p): the effects make their resources again.", (void*)*out,
+			(void*)old);
+		DropDeviceObjects();
+	}
+	std::string params = pp ? DescribePresent(pp) : "(no params)";
 	if (!InterlockedExchange(&g_deviceSeen, 1) && !g_importCalled)
 		LogInfo("The game's Direct3DCreate9 didn't go through our import hook (another mod or the loader hooks it too); "
 				"the device was caught in the IDirect3D9 vtable instead.");
@@ -2916,6 +3443,7 @@ static IDirect3D9* WINAPI h_Direct3DCreate9(UINT sdk)
 	IDirect3D9* d3d = o_Direct3DCreate9(sdk);
 	if (d3d)
 	{
+		NoteGameD3D(d3d);
 		HookCreateDevice(d3d, false);
 		LogInfo("Direct3DCreate9(%u) hooked (CreateDevice at %s).", sdk, Where((void*)o_CreateDevice).c_str());
 	}

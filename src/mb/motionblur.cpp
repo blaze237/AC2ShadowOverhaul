@@ -2,10 +2,13 @@
 #include "motionblur.h"
 #include "common.h"
 #include "shaders_gen.h"
+#include "snap.h"
+#include "still.h"
 #include "core/scene.h"
 #include "core/camera.h"
 #include "core/fxpass.h"
 #include "core/gputimer.h"
+#include "core/riding.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,7 +19,7 @@ namespace mb
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static MbSettings g_set = { true, 2.0f, 0.5f, 32, 16, 0, 3.0f, 7.0f };
+static MbSettings g_set = { true, 2.0f, 0.5f, 32, 16, 0, 3.0f, 7.0f, 5.0f, 10.0f };
 
 // Reconstruction: depths within this fraction of each other blend.
 static const float kSoftDepth = 0.05f;
@@ -39,6 +42,8 @@ void Mb_SetSettings(const MbSettings& s)
 	g_set.nearStart = Clamp(s.nearStart, 0.0f, 20.0f);
 	// Raising the start pushes the end along; the end can't go below the start.
 	g_set.nearEnd = Clamp(s.nearEnd, g_set.nearStart, 40.0f);
+	g_set.horseStart = Clamp(s.horseStart, 0.0f, 20.0f);
+	g_set.horseEnd = Clamp(s.horseEnd, g_set.horseStart, 40.0f);
 }
 
 bool Mb_Init()
@@ -59,10 +64,13 @@ bool Mb_Init()
 	s.debugView = IniInt(S, "DebugView", 0);
 	s.nearStart = IniFloat(S, "NearFadeStart", 3.0f);
 	s.nearEnd = IniFloat(S, "NearFadeEnd", 7.0f);
+	s.horseStart = IniFloat(S, "HorseNearFadeStart", 5.0f);
+	s.horseEnd = IniFloat(S, "HorseNearFadeEnd", 10.0f);
 	Mb_SetSettings(s);
-	LogInfo("Motion blur: strength %.2f, shutter %.2f, max %d px (1080p), %d samples, near fade %.1f-%.1f m%s%s.", (double)g_set.strength,
-		(double)g_set.shutter, g_set.maxBlur, g_set.samples, (double)g_set.nearStart, (double)g_set.nearEnd, g_set.on ? "" : " (starting off)",
-		g_set.debugView ? ", debug view on" : "");
+	LogInfo("Motion blur: strength %.2f, shutter %.2f, max %d px (1080p), %d samples, near fade %.1f-%.1f m on foot, %.1f-%.1f m on horseback%s%s.",
+		(double)g_set.strength, (double)g_set.shutter, g_set.maxBlur, g_set.samples, (double)g_set.nearStart, (double)g_set.nearEnd,
+		(double)g_set.horseStart, (double)g_set.horseEnd, g_set.on ? "" : " (starting off)", g_set.debugView ? ", debug view on" : "");
+	core::Riding_Init();
 	return true;
 }
 
@@ -73,10 +81,13 @@ static const core::DeviceFns& D = core::Orig();
 static bool g_canRead = true; // not a pure device (the camera can be read from the constants)
 static bool g_failed = false; // can't run on this device: no shader model 3, or the shaders failed (for good)
 static core::CreateRetry g_retry("Motion blur"); // its targets / state block couldn't be made: later
-static core::RenderTarget g_prep, g_tile, g_nmax, g_copy;
+static core::RenderTarget g_prep, g_copy;          // full size
+static core::RenderTarget g_tileRows, g_tile, g_nmax; // tile size (g_tileRows: tiles across x full height)
 static UINT g_w = 0, g_h = 0, g_tilesX = 0, g_tilesY = 0, g_tileK = 0;
 static D3DFORMAT g_copyFmt = D3DFMT_UNKNOWN;
 static core::PassState g_state;
+// What the passes set: samplers 0-2, c0-c11.
+static const core::PassStateDesc kPassState = { 3, 12 };
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9 *g_psPrep, *g_psTileMax, *g_psNeighborMax, *g_psReconstruct;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -86,18 +97,47 @@ static bool g_applied = false;               // the passes ran (or were skipped)
 static IDirect3DBaseTexture9* g_bound[21];   // textures bound per sampler (0-15, then the 5 vertex samplers)
 static unsigned g_lastCamFrame = 0;          // the frame (core::Scene().frame) that last had a camera
 static bool g_lastCamKnown = false;
+static float g_lastMotion = 0;               // last frame's camera motion: its longest half-streak (still.h)
+static unsigned g_lastMotionFrame = 0;       // ... that frame
+static bool g_lastMotionKnown = false;
+static LARGE_INTEGER g_lastPresent = {};     // when the last frame was presented (0: not yet)
+static double g_frameSeconds = 0;            // how long the last frame took, Present to Present (0: unknown)
 
 // Status for the menu: -1 waiting for a scene, 0 camera still, 1 blurring.
 static int g_lastState = -1;
 
+// Horseback: whether Ezio rides (core::Riding_OnHorse, read at Present), and how far the near fade
+// has eased from the on-foot values (0) to the horseback ones (1).
+static bool g_onHorse = false;
+static float g_horseBlend = 0;
+static const float kHorseBlendSeconds = 0.5f;
+
+// The near fade in use this frame (metres).
+static void NearFade(float& start, float& end)
+{
+	const float t = g_horseBlend * g_horseBlend * (3.0f - 2.0f * g_horseBlend); // smooth step
+	start = g_set.nearStart + (g_set.horseStart - g_set.nearStart) * t;
+	end = g_set.nearEnd + (g_set.horseEnd - g_set.nearEnd) * t;
+	if (end < start)
+		end = start;
+}
+
+// The targets that depend on K.
+static void ReleaseTiles()
+{
+	g_tileRows.Release();
+	g_tile.Release();
+	g_nmax.Release();
+	g_tilesX = g_tilesY = g_tileK = 0;
+}
+
 static void ReleaseResources()
 {
 	g_prep.Release();
-	g_tile.Release();
-	g_nmax.Release();
 	g_copy.Release();
 	g_state.Release();
-	g_w = g_h = g_tilesX = g_tilesY = g_tileK = 0;
+	ReleaseTiles();
+	g_w = g_h = 0;
 }
 
 static void Fail(const char* what, HRESULT hr)
@@ -133,20 +173,27 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h, UINT K, D3DFO
 			return false;
 		}
 	}
-	if (g_prep.tex && g_w == w && g_h == h && g_tileK == K && g_copyFmt == sceneFmt)
+	// Only the tile targets depend on K: a new K (the max blur changed) leaves the full-size ones.
+	const bool fullOk = g_prep.tex && g_w == w && g_h == h && g_copyFmt == sceneFmt;
+	if (fullOk && g_tile.tex && g_tileK == K)
 		return true;
 	if (!g_retry.Due())
 		return false; // the last attempt failed: no blur until its pause is over
-	ReleaseResources();
+	if (fullOk)
+		ReleaseTiles();
+	else
+		ReleaseResources();
 	// A failure here may be a passing shortage of video memory (core::CreateRetry): release and try
 	// again later.
 	const UINT tx = (w + K - 1) / K, ty = (h + K - 1) / K;
 	const char* what = nullptr;
-	if (FAILED(hr = g_prep.Create(dev, w, h, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_tile.Create(dev, tx, ty, D3DFMT_A16B16G16R16F)) ||
-		FAILED(hr = g_nmax.Create(dev, tx, ty, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_copy.Create(dev, w, h, sceneFmt)))
+	if (!fullOk && (FAILED(hr = g_prep.Create(dev, w, h, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_copy.Create(dev, w, h, sceneFmt))))
 		what = "could not create its render targets";
-	else if (FAILED(hr = g_state.Create(dev)))
+	else if (!fullOk && FAILED(hr = g_state.Create(dev, kPassState)))
 		what = "could not create a state block";
+	else if (FAILED(hr = g_tileRows.Create(dev, tx, h, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_tile.Create(dev, tx, ty, D3DFMT_A16B16G16R16F)) ||
+		FAILED(hr = g_nmax.Create(dev, tx, ty, D3DFMT_A16B16G16R16F)))
+		what = "could not create its render targets";
 	if (what)
 	{
 		ReleaseResources();
@@ -168,51 +215,6 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h, UINT K, D3DFO
 
 static bool SameMatrix(const core::Mat4& a, const core::Mat4& b) { return memcmp(&a, &b, sizeof(a)) == 0; }
 
-// The longest half-streak (pixels) the prep pass could give anywhere on screen: its sums (shaders/
-// motionblur.hlsl, CameraVelocity x the settings x NearFade) over a grid of screen points and a range
-// of depths. The camera in AC2 never quite stands still (it sways a little, and its matrix is
-// rebuilt each frame), so an exact match of the matrices almost never happens; below half a pixel
-// the reconstruction returns every pixel unchanged (lenMax < 0.5), so the passes can be skipped.
-static float LongestHalfStreak(const core::Camera& rc, const float reproj[4][4], UINT W, UINT H, float jx, float jy)
-{
-	const float scale = 0.5f * g_set.strength * g_set.shutter;
-	const float nearEnd = g_set.nearEnd > g_set.nearStart ? g_set.nearEnd : g_set.nearStart;
-	const float z0 = g_set.nearStart > (float)rc.nearZ ? g_set.nearStart : (float)rc.nearZ;
-	float worst = 0;
-	const int kGrid = 9, kDepths = 24;
-	for (int d = 0; d < kDepths; d++)
-	{
-		// From where the fade starts (or the near plane) to the shader's far depth, 1e4 m, evenly in log.
-		const float z = (z0 > 0.01f ? z0 : 0.01f) * powf(1e4f / (z0 > 0.01f ? z0 : 0.01f), (float)d / (kDepths - 1));
-		float fade = 1;
-		if (nearEnd > g_set.nearStart)
-		{
-			float t = Clamp((z - g_set.nearStart) / (nearEnd - g_set.nearStart), 0, 1);
-			fade = t * t * (3 - 2 * t);
-		}
-		else if (z < g_set.nearStart)
-			fade = 0;
-		if (fade <= 0)
-			continue;
-		for (int gy = 0; gy < kGrid; gy++)
-			for (int gx = 0; gx < kGrid; gx++)
-			{
-				const float ndcX = -1 + 2.0f * gx / (kGrid - 1), ndcY = 1 - 2.0f * gy / (kGrid - 1);
-				const float v[4] = { (ndcX - rc.f.P02) / rc.f.P00 * z, (ndcY - rc.f.P12) / rc.f.P11 * z, z, 1 };
-				float c[4];
-				for (int r = 0; r < 4; r++)
-					c[r] = reproj[r][0] * v[0] + reproj[r][1] * v[1] + reproj[r][2] * v[2] + reproj[r][3] * v[3];
-				if (c[3] < 1e-3f)
-					return 1e9f; // behind the previous camera: assume it blurs
-				const float dx = (ndcX - jx - c[0] / c[3]) * 0.5f * W, dy = (ndcY - jy - c[1] / c[3]) * 0.5f * H;
-				const float len = sqrtf(dx * dx + dy * dy) * scale * fade;
-				if (len > worst)
-					worst = len;
-			}
-	}
-	return worst;
-}
-
 static void Apply(IDirect3DDevice9* dev)
 {
 	g_applied = true;
@@ -229,18 +231,51 @@ static void Apply(IDirect3DDevice9* dev)
 	const UINT W = sd.Width, H = sd.Height;
 	const core::Camera& rc = S.rasterCamera;
 	const float jx = S.taa.jittered ? S.taa.jitterNdc[0] : 0.0f, jy = S.taa.jittered ? S.taa.jitterNdc[1] : 0.0f;
-	// Still: the same matrices, or so little motion that no pixel would change (a quarter pixel:
-	// half the reconstruction's own cut-off, for what the grid of LongestHalfStreak misses).
-	const bool still = camValid && (SameMatrix(S.camera.viewProj, S.prevCamera.viewProj) ||
-										LongestHalfStreak(rc, reproj, W, H, jx, jy) < 0.25f);
+	// Tiles as big as the longest half-streak (the gather reaches from -v to +v).
+	const UINT K = (UINT)ClampI((int)floorf(g_set.maxBlur * 0.5f * (float)H / 1080.0f + 0.5f), 4, 64);
+	float nearStart, nearEnd;
+	NearFade(nearStart, nearEnd);
+	// Still: the same matrices, or so little motion that no pixel would change (still.h).
+	const float motion = camValid && !SameMatrix(S.camera.viewProj, S.prevCamera.viewProj)
+		? LongestHalfStreak(rc, reproj, W, H, jx, jy, g_set.strength, g_set.shutter, nearStart, nearEnd)
+		: 0.0f;
+	const bool still = camValid && motion < kStillHalfStreak;
+	// A snap (snap.h): a jump too small for the shared cut but no motion to blur. This frame isn't
+	// blurred; the next one reprojects against it and blurs as usual.
+	bool snap = false;
+	const float prevMotion = g_lastMotion;
+	if (camValid && !still)
+	{
+		double d2 = 0;
+		for (int k = 0; k < 3; k++)
+			d2 += (S.camera.eye[k] - S.prevCamera.eye[k]) * (S.camera.eye[k] - S.prevCamera.eye[k]);
+		snap = IsSnap(motion, prevMotion, g_lastMotionKnown && g_lastMotionFrame + 1 == S.frame, (float)K, sqrt(d2), g_frameSeconds);
+	}
+	if (camValid)
+	{
+		// This frame's motion, snap or not, is what the next one is compared with.
+		g_lastMotion = motion;
+		g_lastMotionFrame = S.frame;
+		g_lastMotionKnown = true;
+	}
+	if (snap)
+	{
+		g_lastState = 0;
+		static bool logged = false;
+		if (!logged)
+		{
+			logged = true;
+			LogInfo("Motion blur: a camera snap (half-streak %.0f px, last frame %.0f px): that frame isn't blurred (logged once).", (double)motion,
+				(double)prevMotion);
+		}
+		return;
+	}
 	if (!camValid || still || g_set.strength <= 0.0f)
 	{
 		g_lastState = 0;
 		if (!g_set.debugView || !camValid)
 			return; // nothing would blur
 	}
-	// Tiles as big as the longest half-streak (the gather reaches from -v to +v).
-	const UINT K = (UINT)ClampI((int)floorf(g_set.maxBlur * 0.5f * (float)H / 1080.0f + 0.5f), 4, 64);
 	if (!EnsureResources(dev, W, H, K, sd.Format))
 		return;
 	IDirect3DTexture9* zwTex = nullptr;
@@ -254,7 +289,7 @@ static void Apply(IDirect3DDevice9* dev)
 		core::SetSamplerClamp(dev, s, D3DTEXF_POINT);
 
 	// The near fade's ramp (the shader's NearFade): an end at the start is a hard step there.
-	const float nearScale = g_set.nearEnd > g_set.nearStart ? 1.0f / (g_set.nearEnd - g_set.nearStart) : 1e4f;
+	const float nearScale = nearEnd > nearStart ? 1.0f / (nearEnd - nearStart) : 1e4f;
 	const float c[11][4] = {
 		{ (float)W, (float)H, 1.0f / W, 1.0f / H },
 		{ rc.f.A, rc.f.B, rc.f.P00, rc.f.P11 },
@@ -266,7 +301,7 @@ static void Apply(IDirect3DDevice9* dev)
 		{ g_set.strength, g_set.shutter, 0.0f, (float)K },
 		{ (float)g_set.samples, kSoftDepth, (float)g_set.debugView, 0.0f },
 		{ (float)g_tilesX, (float)g_tilesY, 1.0f / g_tilesX, 1.0f / g_tilesY },
-		{ g_set.nearStart, nearScale, 0.0f, 0.0f },
+		{ nearStart, nearScale, 0.0f, 0.0f },
 	};
 	dev->SetPixelShaderConstantF(0, &c[0][0], 11);
 
@@ -276,10 +311,16 @@ static void Apply(IDirect3DDevice9* dev)
 	dev->SetPixelShader(g_psPrep);
 	core::DrawFullscreen(dev);
 
-	// Tiles.
-	core::SetTarget(dev, g_tile.surf, g_tilesX, g_tilesY);
+	// Tiles: the tile max across each tile's rows, then down them (shaders/motionblur.hlsl).
+	const float across[4] = { 1.0f, 0.0f, 1.0f / W, 1.0f / H }, down[4] = { 0.0f, 1.0f, 1.0f / g_tilesX, 1.0f / H };
+	core::SetTarget(dev, g_tileRows.surf, g_tilesX, H);
 	D.SetTexture(dev, 0, g_prep.tex);
+	dev->SetPixelShaderConstantF(11, across, 1);
 	dev->SetPixelShader(g_psTileMax);
+	core::DrawFullscreen(dev);
+	core::SetTarget(dev, g_tile.surf, g_tilesX, g_tilesY);
+	D.SetTexture(dev, 0, g_tileRows.tex);
+	dev->SetPixelShaderConstantF(11, down, 1);
 	core::DrawFullscreen(dev);
 	core::SetTarget(dev, g_nmax.surf, g_tilesX, g_tilesY);
 	D.SetTexture(dev, 0, g_tile.tex);
@@ -288,7 +329,26 @@ static void Apply(IDirect3DDevice9* dev)
 
 	// The blur, into the scene colour (colour channels only, like TAA's output).
 	D.SetTexture(dev, 0, nullptr);
-	D.StretchRect(dev, S.sceneColour, nullptr, g_copy.surf, nullptr, D3DTEXF_POINT);
+	HRESULT hr = D.StretchRect(dev, S.sceneColour, nullptr, g_copy.surf, nullptr, D3DTEXF_POINT);
+	if (FAILED(hr))
+	{
+		// No copy of this frame's scene: blurring a stale one over it would smear the last frame in.
+		static bool warned = false;
+		if (!warned)
+		{
+			warned = true;
+			LogWarn("Motion blur: could not copy the scene colour (0x%08lX); frames where that fails are left unblurred.", hr);
+		}
+		core::GpuTimer_End(core::GT_MB);
+		g_state.Restore(dev);
+		zwTex->Release();
+		return;
+	}
+	// The game has the scene colour bound on some sampler (that's what triggers this); it's the
+	// target now, so unbind it everywhere. (The state block binds it again afterwards.)
+	for (int i = 0; i < 21; i++)
+		if (g_bound[i] == static_cast<IDirect3DBaseTexture9*>(S.sceneColourTexture))
+			D.SetTexture(dev, i < 16 ? (DWORD)i : D3DDMAPSAMPLER + (DWORD)(i - 16), nullptr);
 	core::SetTarget(dev, S.sceneColour, W, H);
 	D.SetTexture(dev, 0, g_copy.tex);
 	D.SetTexture(dev, 1, g_prep.tex);
@@ -366,7 +426,16 @@ void Mb_OnPresent(IDirect3DDevice9*)
 		g_lastCamFrame = S.frame; // Scene_EndFrame (after this) moves it to prevCamera
 		g_lastCamKnown = true;
 	}
+	LARGE_INTEGER now, freq;
+	QueryPerformanceCounter(&now);
+	QueryPerformanceFrequency(&freq);
+	g_frameSeconds = g_lastPresent.QuadPart && freq.QuadPart ? (double)(now.QuadPart - g_lastPresent.QuadPart) / (double)freq.QuadPart : 0.0;
+	g_lastPresent = now;
 	g_applied = false;
+
+	g_onHorse = core::Riding_OnHorse();
+	const float step = g_frameSeconds > 0 ? (float)(g_frameSeconds / kHorseBlendSeconds) : 1.0f;
+	g_horseBlend = Clamp(g_horseBlend + (g_onHorse ? step : -step), 0.0f, 1.0f);
 }
 
 void Mb_OnLostDevice()
@@ -376,6 +445,21 @@ void Mb_OnLostDevice()
 	g_applied = false;
 	memset(g_bound, 0, sizeof(g_bound));
 	g_lastCamKnown = false;
+	g_lastMotionKnown = false;
+	g_lastPresent.QuadPart = 0; // a Reset takes a while: no frame time to go by
+	g_frameSeconds = 0;
+}
+
+void Mb_OnDeviceDestroyed()
+{
+	Mb_OnLostDevice();
+	// Made again on the new device.
+	core::ReleaseObject(g_vsFull);
+	core::ReleaseObject(g_psPrep);
+	core::ReleaseObject(g_psTileMax);
+	core::ReleaseObject(g_psNeighborMax);
+	core::ReleaseObject(g_psReconstruct);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
 }
 
 const char* Mb_Status()
@@ -392,7 +476,11 @@ const char* Mb_Status()
 		return "waiting: could not create its textures, trying again (see AC2ShadowOverhaul.log)";
 	if (g_lastState < 0)
 		return "waiting for a 3D scene";
-	return g_lastState ? "working (camera moving)" : "working (camera still: nothing to blur)";
+	if (!core::Riding_Available())
+		return g_lastState ? "working (camera moving)" : "working (camera still: nothing to blur)";
+	if (g_onHorse)
+		return g_lastState ? "working (camera moving, on horseback)" : "working (camera still, on horseback)";
+	return g_lastState ? "working (camera moving, on foot)" : "working (camera still, on foot)";
 }
 
 } // namespace mb

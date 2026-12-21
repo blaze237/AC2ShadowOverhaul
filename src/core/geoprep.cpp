@@ -19,6 +19,7 @@ static unsigned g_frame = 0;   // Scene().frame it was written in
 static bool g_written = false; // g_geo[g_cur] holds that frame's geometry
 static bool g_prevOk = false;  // g_geo[1 - g_cur] holds the frame before's
 static bool g_failed = false;
+static CreateRetry g_retry("Shared geometry prep"); // its render targets couldn't be made: later
 static unsigned g_runs = 0;
 
 static void Release()
@@ -30,7 +31,18 @@ static void Release()
 	g_haveNormals = false; // AO's targets go too
 }
 
-void Geo_OnLostDevice() { Release(); }
+void Geo_OnLostDevice()
+{
+	Release();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
+
+void Geo_OnDeviceDestroyed()
+{
+	Release();
+	ReleaseObject(g_ps); // made again on the new device
+	ReleaseObject(g_psNormals);
+}
 
 unsigned Geo_Runs() { return g_runs; }
 
@@ -77,13 +89,17 @@ IDirect3DTexture9* Geo_Ensure(IDirect3DDevice9* dev, IDirect3DTexture9* zw, UINT
 	if (!g_geo[0].tex || g_w != w || g_h != h)
 	{
 		Release();
+		if (!g_retry.Due())
+			return nullptr; // the last attempt failed: wait before trying again
 		HRESULT hr;
 		if (FAILED(hr = g_geo[0].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_geo[1].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
 		{
-			LogWarn("Shared geometry prep: could not create its render targets (0x%08lX).", hr);
+			// May be a passing shortage of video memory (core::CreateRetry): release and try again later.
 			Release();
-			return nullptr; // tried again next frame (may be a passing shortage of video memory)
+			g_retry.Failed("could not create its render targets", hr);
+			return nullptr;
 		}
+		g_retry.Succeeded();
 		g_w = w;
 		g_h = h;
 		LogInfo("Shared geometry prep: %ux%u normals and depth for %ux%u.", hw, hh, w, h);

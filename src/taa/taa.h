@@ -3,7 +3,9 @@
 // Jitter: every game vertex shader that transforms geometry adds c255.xy * w to its clip position
 // (vsjitter.cpp). c255 holds this frame's sub-pixel offset (Halton 2,3, 8 phases) while the game
 // draws into scene-sized render-target textures before the resolve (depth prepass, opaque pass,
-// sky, transparents), and 0 otherwise (shadow maps, half-res passes, post-processing, HUD).
+// sky, transparents), and 0 otherwise (shadow maps, half-res passes, post-processing, HUD). If the
+// game itself writes c255, its value goes through and its shaders that read c255 get it back at
+// their draws; the jittered ones get ours back at theirs.
 //
 // Resolve: the main pass is recognised the way AC2ShadowOverhaul's AO does it (an R32F z/w target
 // bound as render target 1 next to the scene colour). When the game first reads the scene colour
@@ -40,6 +42,11 @@ struct TaaSettings
 	float feedback, motionFeedback, sharpness, mipBias, jitterScale, clipBox, depthTolerance;
 	int debugView;
 	bool assist; // [TAA] AssistEffects: the other effects vary their noise per frame for TAA to average
+	float waterResponse; // [TAA] WaterResponse: each frame's least weight on the water (0-1)
+	float motionSharpness; // [TAA] MotionSharpness: extra weight for frames whose history is resampled between texels (0-1)
+	float motionPixels;    // [TAA] MotionPixels: camera motion (pixels a frame) that gets MotionFeedback
+	bool sharpEdgeHistory; // [TAA] SharpEdgeHistory: Catmull-Rom history fetch beside nearer things' edges too
+	float sharpenOvershoot; // [TAA] SharpenOvershoot: how far the sharpen may leave the neighbours' range (0-1)
 };
 TaaSettings Taa_GetSettings();
 void Taa_SetSettings(const TaaSettings& s);
@@ -50,6 +57,8 @@ void Taa_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev);
 
 // Vertex shaders: returns true with `out` set when the shader should be created from `out`.
 bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, struct VsJitterInfo& info);
+// Every vertex shader the game creates (rewritten or not), with the game's code: whether it reads c255.
+void Taa_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode);
 
 // Device calls (After = after the call was passed on; Before = before).
 void Taa_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* s);
@@ -57,8 +66,13 @@ void Taa_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex);
 void Taa_BeforeDraw(IDirect3DDevice9* dev);
 void Taa_BeforeCopyFrom(IDirect3DDevice9* dev, IDirect3DSurface9* src); // StretchRect / GetRenderTargetData source
 void Taa_AfterVertexConstants(IDirect3DDevice9* dev, UINT start, UINT count);
+void Taa_AfterSetVertexShader(IDirect3DVertexShader9* vs);
+// Right before the game's draw, after every effect's passes: c255 gets what the bound vertex shader
+// reads, the game's value or the jitter (taa.cpp, "c255: the game's or ours").
+void Taa_BeforeGameDraw(IDirect3DDevice9* dev);
 DWORD Taa_SamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value); // value to pass on
 void Taa_OnPresent(IDirect3DDevice9* dev);
 void Taa_OnLostDevice(); // before Reset
+void Taa_OnDeviceDestroyed(); // the game made its device again: drop everything made on the old one
 
 } // namespace taa

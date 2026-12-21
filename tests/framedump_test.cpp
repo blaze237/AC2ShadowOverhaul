@@ -111,6 +111,15 @@ static HWND WINAPI FakeGetForegroundWindow()
 	return g_wnd;
 }
 
+// The references a mock texture, surface or pixel shader has (they are counted, never freed).
+static ULONG Refs(IUnknown* p)
+{
+	if (!p)
+		return 0;
+	p->AddRef();
+	return p->Release();
+}
+
 int main()
 {
 	HMODULE asi = LoadLibraryA("scripts\\AC2ShadowOverhaul.asi");
@@ -202,6 +211,15 @@ int main()
 			printf("%s\n", t.c_str());
 	}
 
+	// The dump holds a reference to what it read back or exports at its end (so nothing the game frees
+	// in between is used), and gives every one back: counted after frame 4 (the dump starts at its
+	// Present), before frame 5's Present (where it ends) and after it.
+	ULONG refs[3][3] = {};
+	auto countRefs = [&](ULONG* r) {
+		r[0] = Refs(linDepth);
+		r[1] = Refs(depth2);
+		r[2] = Refs(shadowPs);
+	};
 	for (int frame = 0; frame < 7; frame++)
 	{
 		// The main menu (shown at start): Enter opens its first entry, the shadow menu. There Up wraps
@@ -239,8 +257,26 @@ int main()
 		dev->SetPixelShader(NULL);
 		dev->StretchRect(sceneSurf, NULL, bb, NULL, D3DTEXF_LINEAR);
 		dev->EndScene();
+		if (frame == 5)
+			countRefs(refs[1]);
 		dev->Present(NULL, NULL, NULL, NULL);
+		if (frame == 4)
+			countRefs(refs[0]);
+		if (frame == 5)
+			countRefs(refs[2]);
 		Sleep(30);
+	}
+	{
+		bool held = true, given = true;
+		for (int i = 0; i < 3; i++)
+		{
+			held = held && refs[1][i] > refs[0][i]; // the shader twice: its constants snapshot and the shadow export
+			given = given && refs[2][i] == refs[0][i];
+		}
+		printf("frame dump: holds the sampled target, depth buffer and shadow shader while capturing (refs %lu %lu %lu -> %lu %lu %lu) "
+			   "and releases them at the end (%lu %lu %lu): %s\n",
+			refs[0][0], refs[0][1], refs[0][2], refs[1][0], refs[1][1], refs[1][2], refs[2][0], refs[2][1], refs[2][2],
+			held && given ? "yes" : "NO");
 	}
 	// Frame dump: depth buffer readback compared with the R32F "T6" target, and the constant export.
 	{
@@ -422,7 +458,7 @@ int main()
 				: "NO");
 
 		// Only the targets something reads this frame are bound (and read by the composite): with
-		// the shading normals off (menu item 11, below contact shadow length: '9', Down, Down), the
+		// the shading normals off (menu item 12, below contact shadow strength: '9', Down x3), the
 		// indirect light for AO alone, the sun light for contact shadows alone; with them on, both.
 		auto binds = [&](IDirect3DSurface9*& b2, IDirect3DSurface9*& b3, int& passes) {
 			dev->BeginScene();
@@ -457,6 +493,7 @@ int main()
 		MenuPress(dev, '9'); // 0 is Back: item 10 is 9, Down
 		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_DOWN);
+		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_LEFT); // shading normals off
 		MenuPress(dev, '9');
 		MenuPress(dev, VK_LEFT); // contact shadows off
@@ -471,6 +508,7 @@ int main()
 		MenuPress(dev, '6');
 		MenuPress(dev, VK_RIGHT); // AO on
 		MenuPress(dev, '9'); // 0 is Back: item 10 is 9, Down
+		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_DOWN);
 		MenuPress(dev, VK_RIGHT); // shading normals on
@@ -555,14 +593,15 @@ int main()
 			before == 3 && after == 2 ? "yes" : "NO");
 		WritePrivateProfileStringA("SoftShadows", "FilterWidth", "3", ini); // leave the test ini as it was
 
-		// Contact hardening (off in the ini): the menu item two below "Contact shadow length" (9, Down, then
-		// Down past "Shading normals") switches the game's shader to its contact hardening variant, live.
+		// Contact hardening (off in the ini): the menu item three below "Contact shadow length" (9, Down, then
+		// Down past "Contact shadow strength" and "Shading normals") switches the game's shader to its contact hardening variant, live.
 		press('5');
 		press(VK_RIGHT); // back to width 3, the variant handed to the game
 		dev->SetPixelShader(gp);
 		dev->GetPixelShader(&cur);
 		bool plainAgain = cur == gp;
 		press('9'); // 0 is Back: item 10 is 9, Down
+		press(VK_DOWN);
 		press(VK_DOWN);
 		press(VK_DOWN);
 		press(VK_DOWN);
@@ -634,9 +673,11 @@ int main()
 		bool gone = left == 0 && psRef(origVariant) == 0 && psRef(w2Variant) == 0 && psRef(rebuilt) == 0;
 		for (IDirect3DPixelShader9* v : variants)
 			gone &= psRef(v) == 0; // `pcss` went when it was rebuilt
-		// Width 2 and the game's filter are counted above; widths 1 and 4 too (the debug menu builds them).
-		printf("soft shadows: the game releases its shader: its variants go too (%d -> %d live shaders), none twice: %s\n",
-			liveBefore, gi->psLive, gone && liveBefore - gi->psLive >= 6 && gi->psOverReleased == overBefore ? "yes" : "NO");
+		// Only the variants it was drawn with were made: the game's shader, its filter (made with it),
+		// width 2 and the rebuilt contact hardening (both made when first drawn). Widths 1 and 4 were
+		// never drawn, so never built.
+		printf("soft shadows: the game releases its shader: its variants go too (%d -> %d live shaders, 4 expected), none twice: %s\n",
+			liveBefore, gi->psLive, gone && liveBefore - gi->psLive == 4 && gi->psOverReleased == overBefore ? "yes" : "NO");
 		// A new shadow shader afterwards is rewritten and gets variants as before; releasing it frees them.
 		IDirect3DPixelShader9* gp2 = nullptr;
 		dev->CreatePixelShader(game.data(), &gp2);
@@ -652,9 +693,10 @@ int main()
 		dev->SetPixelShader(gp2);
 		liveBefore = gi->psLive;
 		left = gp2 ? gp2->Release() : 1;
-		printf("soft shadows: a shader created afterwards gets its own variants, released with it (%d -> %d live): %s\n", liveBefore,
-			gi->psLive,
-			got2 > bytes && gp2Variant && gp2Variant != gp2 && left == 0 && psRef(gp2Variant) == 0 &&
+		// Released with it: its own shader, its filter and width 2 (made when first drawn).
+		printf("soft shadows: a shader created afterwards gets its own variants, released with it (%d -> %d live, 3 expected): %s\n",
+			liveBefore, gi->psLive,
+			got2 > bytes && gp2Variant && gp2Variant != gp2 && left == 0 && psRef(gp2Variant) == 0 && liveBefore - gi->psLive == 3 &&
 					gi->psOverReleased == overBefore
 				? "yes"
 				: "NO");

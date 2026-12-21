@@ -12,6 +12,8 @@
 //   - the resolve runs right before the first draw that reads the scene colour, writes the scene
 //     colour's colour channels only, and the game's state is back afterwards
 //   - after a Reset, and after a frame that never reads its scene, the next frame isn't jittered
+//   - a game shader that reads c255 itself (a bone array reaching it) gets the game's value there at
+//     its draws, the jittered ones the jitter in between, with TAA running and before it does
 //
 // Usage: AssassinsCreedIIGame.exe [all]
 //   (default) TAA alone: ambient occlusion, contact shadows, SSGI and volumetrics Enabled=0
@@ -65,6 +67,8 @@ struct SceneOut { float4 pos : POSITION; float4 world : TEXCOORD0; };
 SceneOut Scene(float4 p : POSITION) { SceneOut o; o.pos = mul(p, g_WorldViewProj); o.world = mul(p, g_World); return o; }
 float4 Fullscreen(float4 p : POSITION) : POSITION { return p; }
 float4 Ps() : COLOR0 { return 1; }
+float4 g_Bones[4] : register(c252);
+float4 Reader(float4 p : POSITION) : POSITION { return mul(p, g_WorldViewProj) + g_Bones[3]; }
 )";
 
 static bool UsesC255(const std::vector<DWORD>& code)
@@ -118,6 +122,7 @@ struct Game
 	IDirect3DTexture9 *t8, *t4, *t2, *t6, *t9;
 	IDirect3DSurface9 *s8, *s4, *s2, *s6, *s9, *bb;
 	IDirect3DVertexShader9 *sceneVs, *fsVs;
+	IDirect3DVertexShader9* readerVs = nullptr; // when set, the main pass draws with it too, after the game sets c252-c255
 	IDirect3DPixelShader9 *ps, *postPs;
 	MockLog* log;
 	UINT W = 1920, H = 1080;
@@ -140,6 +145,7 @@ struct Game
 	struct Tags
 	{
 		size_t prepass, shadow, opaque, transparent, glow, post, hud;
+		size_t reader, between, reader2; // with readerVs: reader, scene shader, reader again
 	};
 	Tags Frame(int f, bool readScene = true)
 	{
@@ -161,6 +167,18 @@ struct Game
 		dev->SetRenderTarget(1, s6);
 		t.opaque = draw();
 		draw();
+		if (readerVs)
+		{
+			const float bones[4][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0.25f, 0.5f, 0.75f, 1.0f + f } };
+			dev->SetVertexShaderConstantF(252, bones[0], 4);
+			dev->SetVertexShader(readerVs);
+			t.reader = draw();
+			dev->SetVertexShader(sceneVs);
+			t.between = draw();
+			dev->SetVertexShader(readerVs);
+			t.reader2 = draw();
+			dev->SetVertexShader(sceneVs);
+		}
 		dev->SetRenderTarget(1, nullptr);
 		t.transparent = draw();
 		dev->SetRenderTarget(0, bb);
@@ -352,6 +370,38 @@ int Main()
 	checkFrame(t, false, "frame after Reset");
 	t = g.Frame(10);
 	checkFrame(t, true, "second frame after Reset");
+
+	printf("== a game shader that reads c255 itself\n");
+	std::vector<DWORD> readerCode = Compile(kShaders, "Reader", "vs_3_0");
+	g.dev->CreateVertexShader(readerCode.data(), &g.readerVs);
+	auto checkReader = [&](const Game::Tags& t, bool expectJitter, int f, const char* what) {
+		const MockLog& L = *g.log;
+		const float game[4] = { 0.25f, 0.5f, 0.75f, 1.0f + f };
+		CHECK(memcmp(L.draws[t.reader].c255, game, 16) == 0 && memcmp(L.draws[t.reader2].c255, game, 16) == 0,
+			"%s: the shader that reads c255 got (%g %g %g %g), not the game's value", what, L.draws[t.reader].c255[0], L.draws[t.reader].c255[1],
+			L.draws[t.reader].c255[2], L.draws[t.reader].c255[3]);
+		CHECK(memcmp(L.draws[t.between].c255, L.draws[t.opaque].c255, 16) == 0 && memcmp(L.draws[t.transparent].c255, L.draws[t.opaque].c255, 16) == 0,
+			"%s: a jittered draw after the game wrote c255 got (%g %g %g %g), not the jitter", what, L.draws[t.between].c255[0],
+			L.draws[t.between].c255[1], L.draws[t.between].c255[2], L.draws[t.between].c255[3]);
+		CHECK(Zero(L.draws[t.glow].c255) && Zero(L.draws[t.post].c255) && Zero(L.draws[t.hud].c255), "%s: c255 not 0 after the scene", what);
+		CHECK(expectJitter == !Zero(L.draws[t.opaque].c255), "%s: %s", what, expectJitter ? "not jittered" : "jittered");
+	};
+	for (int f = 11; f < 14; f++)
+	{
+		char name[48];
+		snprintf(name, sizeof(name), "frame %d with the c255 reader", f + 1);
+		t = g.Frame(f);
+		checkFrame(t, true, name);
+		checkReader(t, true, f, name);
+	}
+	CHECK(SUCCEEDED(g.dev->Reset(&pp)), "Reset failed");
+	g.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g.bb);
+	t = g.Frame(14);
+	checkFrame(t, false, "frame with the c255 reader after Reset");
+	checkReader(t, false, 14, "frame with the c255 reader after Reset");
+	t = g.Frame(15);
+	checkFrame(t, true, "second frame with the c255 reader after Reset");
+	checkReader(t, true, 15, "second frame with the c255 reader after Reset");
 
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
 	return g_failures ? 1 : 0;

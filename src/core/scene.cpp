@@ -46,6 +46,8 @@ void Scene_TaaFrame(bool historyValid, unsigned frame, bool assist)
 	S.taa.assist = assist;
 }
 
+void Scene_SetWaterMask(IDirect3DTexture9* mask) { S.waterMask = mask; }
+
 bool Scene_TaaAssist() { return S.taa.running && S.taa.assist; }
 
 float Scene_NoiseOffset()
@@ -452,6 +454,7 @@ void Scene_EndFrame()
 		S.taa.jitterNdc[k] = S.taa.jitterPx[k] = 0.0f;
 	S.sunOk = S.sunColourOk = S.fogOk = false;
 	S.passSeen = S.inOpaquePass = S.skySeen = false;
+	S.waterMask = nullptr;
 	S.sceneColour = nullptr;
 	S.sceneColourTexture = nullptr;
 	S.zw = nullptr;
@@ -464,6 +467,7 @@ void Scene_OnLostDevice()
 	g_census.n = 0;
 	g_census.cameraPass = -1;
 	S.passSeen = S.inOpaquePass = S.skySeen = false;
+	S.waterMask = nullptr;
 	S.sceneColour = nullptr;
 	S.sceneColourTexture = nullptr;
 	S.zw = nullptr;

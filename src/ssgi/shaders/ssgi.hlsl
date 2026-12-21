@@ -4,7 +4,7 @@
 //
 //  (geometry)  view-space normal + view z at half res: the prep shared with ambient occlusion
 //              (src/core/shaders/geoprep.hlsl, core/geoprep.h), computed once per frame
-//  PS_Radiance (half res)  lit colour (2x2 average, clamped), read after the ambient occlusion and
+//  PS_Radiance (half res)  lit colour (pixel 2j, clamped), read after the ambient occlusion and
 //                          contact shadows are composited, so the bounce comes from occluded light;
 //                          above intensity 1, part of last frame's bounce is taken back out of it
 //                          (see the comment there)
@@ -120,9 +120,11 @@ float4 PS_Radiance(VPOS_T vposIn : VPOS) : COLOR
 {
 	float2 j = PIXEL(vposIn);
 	float2 px = j * 2.0;
-	// Centre of the 2x2 block with bilinear filtering = its average. NaN / negative values from the
-	// game's HDR targets are dropped, very bright ones clamped (they'd make the noise flicker).
-	float3 rad = max(tex2Dlod(s_Colour, float4((px + 1.0) * c_Full.zw, 0, 0)).rgb, 0);
+	// The pixel the geometry prep took this texel's depth and normal from (2j), read at its centre so
+	// the filtering returns it alone: a 2x2 average would mix in the sky or another surface at a
+	// silhouette and send its colour out as bounce light. NaN / negative values from the game's HDR
+	// targets are dropped, very bright ones clamped (they'd make the noise flicker).
+	float3 rad = max(tex2Dlod(s_Colour, float4((px + 0.5) * c_Full.zw, 0, 0)).rgb, 0);
 	float z = tex2Dlod(s_Geo, float4(HalfUv(j), 0, 0)).w;
 	if (c_Feedback.x > 0 && z > 0)
 	{
@@ -131,10 +133,27 @@ float4 PS_Radiance(VPOS_T vposIn : VPOS) : COLOR
 		float3 g = 0;
 		if (h.z > 0)
 		{
-			// What the game's shader read here: the texel, or the last level where the texel's view z
-			// isn't this surface's (the same check as theirs, src/litshader.cpp).
+			// What the game's shader read here: the texel; where its view z isn't this surface's, the
+			// lower then the upper corner texel of the filter footprint (at their centres), then the
+			// still texel (the one under this pixel, not reprojected), and the last level where none's
+			// is (the same checks as theirs, src/litshader.cpp).
 			float2 guv = h.xy / h.z;
 			float4 t = tex2Dlod(s_Gi, float4(guv, 0, 0));
+			if (abs(t.a / (h.z * z) - 1.0) >= c_Feedback.z)
+			{
+				guv -= frac(guv * c_Half.xy - 0.5) * c_Half.zw;
+				t = tex2Dlod(s_Gi, float4(guv, 0, 0));
+			}
+			if (abs(t.a / (h.z * z) - 1.0) >= c_Feedback.z)
+			{
+				guv += c_Half.zw;
+				t = tex2Dlod(s_Gi, float4(guv, 0, 0));
+			}
+			if (abs(t.a / (h.z * z) - 1.0) >= c_Feedback.z)
+			{
+				guv = HalfUv(j);
+				t = tex2Dlod(s_Gi, float4(guv, 0, 0));
+			}
 			if (abs(t.a / (h.z * z) - 1.0) >= c_Feedback.z)
 				t = tex2Dlod(s_Gi, float4(guv, 0, c_Feedback.w));
 			g = max(t.rgb, 0);
@@ -438,13 +457,16 @@ float4 PS_Blur(VPOS_T vposIn : VPOS) : COLOR
 	// are: the noise left after n frames falls as 1 / sqrt(n), and so does the width that evens it out.
 	// x 2 for a fresh pixel, x 0.75 at 10 frames (the most a TemporalBlend of 0.1 keeps count of). It
 	// widens by taking more taps, not by spacing them further apart: the trace's noise pattern is spread
-	// over neighbouring texels, which spaced-out taps would skip. Taps with fewer frames than this pixel
-	// count for less, so fresh noise doesn't spread into settled light. (The first pass keeps the count
-	// in alpha for the second.)
+	// over neighbouring texels, which spaced-out taps would skip. One tap per texel (c_Blur is a unit
+	// step), on its centre and the same on both sides: taps 1.5 texels apart, as before, landed on texel
+	// edges every other tap, where point sampling took the texel to the right on one side and the left
+	// on the other, moving the light about a quarter texel per pass. Taps with fewer frames than this pixel count for less,
+	// so fresh noise doesn't spread into settled light. (The first pass keeps the count in alpha for the
+	// second.)
 	float count = max(centre.a, 1.0);
 	float width = clamp(2.4 * rsqrt(count), 0.75, 2.0);
-	float taps = ceil(4.0 * width); // the Gaussian (sigma 2 x width taps) down to e^-2 of its peak
-	float falloff = -0.125 / (width * width);
+	float taps = ceil(6.0 * width); // the Gaussian (sigma 3 x width texels) down to e^-2 of its peak
+	float falloff = -1.0 / (18.0 * width * width);
 	float2 stepUv = c_Blur.xy * c_Half.zw;
 	float tolerance = 1.0 / (0.04 * geo.w);
 	float3 sum = centre.rgb;

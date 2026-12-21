@@ -400,6 +400,22 @@ int main(int argc, char** argv)
 					maxSlots[N] = n;
 					printf("  [w%d max instructions so far: %d (original %d)]\n", N, n, count(code));
 				}
+				// Instruction slots (texldl and the like count 2): within ps_3_0's 512.
+				std::vector<DWORD> orig(code.begin(), code.end());
+				int slots = SoftShadows_InstructionSlots(out), added = slots - SoftShadows_InstructionSlots(orig);
+				static int maxPlainSlots[5] = {}, maxAdded[5] = {};
+				if (slots > maxPlainSlots[N] || added > maxAdded[N])
+				{
+					maxPlainSlots[N] = std::max(maxPlainSlots[N], slots);
+					maxAdded[N] = std::max(maxAdded[N], added);
+					printf("  [w%d max instruction slots so far: %d, filter adds %d]\n", N, maxPlainSlots[N], maxAdded[N]);
+				}
+				if (slots > 512)
+				{
+					line += " TOO MANY SLOTS (" + std::to_string(slots) + ")";
+					ok = false;
+					break;
+				}
 			}
 			std::string text;
 			if (!Disassemble(out, text) || text.find("error") != std::string::npos)

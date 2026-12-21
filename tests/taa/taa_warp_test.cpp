@@ -7,6 +7,8 @@
 //
 // Scene: a checkerboard ground, thin poles (some under a pixel wide), a box, a very bright (HDR)
 // panel, sky. Cases:
+//   orbit   - slow camera drift (0.3-3 px a frame): the history's repeated resampling mustn't blur
+//             it (detail kept vs the reference)
 //   still   - static camera: the result must converge close to the reference, far closer than a
 //             single sample per pixel, and stop shimmering
 //   pan     - camera turning and moving sideways: reprojection must keep the result close to the
@@ -536,11 +538,34 @@ static double Rmse(const std::vector<float>& rgba, const std::vector<float>& ref
 	return n ? sqrt(s / (3.0 * n)) : 0;
 }
 
+// Detail: mean gradient (x and y neighbours) of the display-mapped luma, away from the border. TAA
+// over a reference (a 64-sample box filter, what the jitter integrates to): below 1 is blurrier.
+static double Detail(const std::vector<float>& img, int stride)
+{
+	auto L = [&](size_t i) {
+		double l = 0.299 * img[i * stride] + 0.587 * img[i * stride + 1] + 0.114 * img[i * stride + 2];
+		return l / (1 + fabs(l));
+	};
+	double s = 0;
+	for (UINT y = 2; y + 2 < H; y++)
+		for (UINT x = 2; x + 2 < W; x++)
+		{
+			size_t i = (size_t)y * W + x;
+			s += fabs(L(i + 1) - L(i)) + fabs(L(i + W) - L(i));
+		}
+	return s / ((double)(W - 4) * (H - 4));
+}
+
 // ---- The plugin's frame loop -------------------------------------------------------------------
 
 struct Settings
 {
 	float feedback = getenv("TAA_FB") ? (float)atof(getenv("TAA_FB")) : 0.95f, motionFeedback = 0.8f, motionPixels = 16.0f, depthTol = 0.05f, sharpness = 0.0f, clip = getenv("TAA_CLIP") ? (float)atof(getenv("TAA_CLIP")) : 1.25f, hdrK = getenv("TAA_K") ? (float)atof(getenv("TAA_K")) : 0.25f;
+	// Blur reduction in motion: the current frame's extra weight where the history is resampled
+	// between texel centres (as src/taa/taa.cpp's default). TAA_MS / TAA_MP / TAA_SH override for tuning.
+	float motionSharpness = getenv("TAA_MS") ? (float)atof(getenv("TAA_MS")) : 0.3f;
+	bool sharpEdgeHistory = getenv("TAA_CR") && atoi(getenv("TAA_CR")) != 0; // [TAA] SharpEdgeHistory
+	float overshoot = 0.25f; // [TAA] SharpenOvershoot
 	bool reproject = true;
 	float distrust = getenv("TAA_DT") ? (float)atof(getenv("TAA_DT")) : 0.6f; // as src/taa.cpp
 	int debug = 0;
@@ -556,6 +581,14 @@ struct Run
 	Settings s;
 	std::vector<float> rgba, zw;
 	float light = 1.0f; // the scene's colour (not the sky) x this: a light changing (the light case)
+	// Water (the water case): the lower half of the screen shows ripples that change every frame, not
+	// in the z/w target (the sky's z/w there, as in the lagoon); with waterMask the water's mask
+	// marks them (coverage 1, the surface's depth) and waterWeight is the resolve's least weight there.
+	bool water = false, waterMask = false;
+	float waterWeight = 0.5f;
+	Target mask;
+	std::vector<float> maskData;
+	static float Ripple(UINT x, UINT y, unsigned f) { return 0.35f + 0.3f * sinf(0.9f * x + 0.5f * y + 2.1f * f); }
 
 	void Init(Pass& r, Pass& o)
 	{
@@ -566,6 +599,7 @@ struct Run
 		hist[0] = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
 		hist[1] = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
 		out = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+		mask = MakeTarget(W, H, DXGI_FORMAT_R32G32B32A32_FLOAT);
 	}
 
 	// One frame: render with the jitter of frame f, resolve, output. Returns the output image.
@@ -587,6 +621,22 @@ struct Run
 			if (zw[i] < 1.0f)
 				for (int k = 0; k < 3; k++)
 					rgba[i * 4 + k] *= light;
+		Camera cam = CameraThroughPlugin(c, seed);
+		maskData.assign((size_t)W * H * 4, 0.0f);
+		for (UINT y = H / 2; water && y < H; y++)
+			for (UINT x = 0; x < W; x++)
+			{
+				size_t i = (size_t)y * W + x;
+				const float v = Ripple(x, y, f);
+				rgba[i * 4 + 0] = 0.4f * v;
+				rgba[i * 4 + 1] = 0.8f * v;
+				rgba[i * 4 + 2] = v;
+				const float z = 5.0f + 0.1f * y; // metres
+				maskData[i * 4 + 0] = 1.0f;
+				maskData[i * 4 + 1] = z;
+				zw[i] = 1.0f;
+			}
+		g_ctx->UpdateSubresource(mask.tex, 0, nullptr, maskData.data(), W * 16, 0);
 		std::vector<uint16_t> half(rgba.size());
 		for (size_t i = 0; i < rgba.size(); i++)
 		{
@@ -604,7 +654,6 @@ struct Run
 		g_ctx->UpdateSubresource(scene.tex, 0, nullptr, half.data(), W * 8, 0);
 		g_ctx->UpdateSubresource(depth.tex, 0, nullptr, zw.data(), W * 4, 0);
 
-		Camera cam = CameraThroughPlugin(c, seed);
 		float reproj[4][4] = {};
 		bool valid = historyValid && prev.ok && cam.ok;
 		if (valid && s.reproject)
@@ -617,6 +666,8 @@ struct Run
 		const float cProj2[4] = { (float)cam.P02, (float)cam.P12, 0, 0 };
 		const float cParams[4] = { 1 - s.feedback, 1 - s.motionFeedback, s.motionPixels, s.depthTol };
 		const float cParams2[4] = { s.sharpness, s.clip, s.hdrK, s.distrust };
+		const float cWater[4] = { waterWeight, waterMask ? 1.0f : 0.0f, 0, 0 };
+		const float cParams3[4] = { s.motionSharpness, s.sharpEdgeHistory ? 1.0f : 0.0f, s.overshoot, 0 };
 		for (Pass* p : { &resolve, &output })
 		{
 			SetConst(*p, "c_Size", cSize);
@@ -629,9 +680,11 @@ struct Run
 			SetConst(*p, "c_Proj2", cProj2);
 			SetConst(*p, "c_Params", cParams);
 			SetConst(*p, "c_Params2", cParams2);
+			SetConst(*p, "c_Water", cWater);
+			SetConst(*p, "c_Params3", cParams3);
 		}
 		int prv = cur ^ 1;
-		Draw(resolve, hist[cur], { { "s_Scene", scene.srv }, { "s_History", hist[prv].srv }, { "s_Depth", depth.srv }, { "s_HistPoint", hist[prv].srv } },
+		Draw(resolve, hist[cur], { { "s_Scene", scene.srv }, { "s_History", hist[prv].srv }, { "s_Depth", depth.srv }, { "s_HistPoint", hist[prv].srv }, { "s_Water", mask.srv } },
 			"s_History");
 		Draw(output, out, { { "s_History", hist[cur].srv } }, nullptr);
 		cur = prv;
@@ -658,8 +711,9 @@ static void SavePanel(const char* name, const std::vector<float>& single, const 
 	WritePng(path, img, W * 3, H);
 }
 
-int main()
+int main(int argc, char** argv)
 {
+	const char* only = argc > 1 ? argv[1] : nullptr; // run one case: "orbit"
 	FILE* f = fopen("../../src/taa/shaders/taa.hlsl", "rb");
 	if (!f)
 		return printf("run from tests/taa\n"), 1;
@@ -696,6 +750,46 @@ int main()
 	smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 	g_dev->CreateSamplerState(&smp, &g_linear);
 
+	// --- orbit ---
+	// A third-person camera drifting slowly (turning and moving sideways at under a pixel to a few
+	// pixels a frame): every frame's history is resampled between texel centres, the compounding
+	// softness users see. Detail (gradient energy over the reference's) must stay near 1.
+	{
+		printf("== slow orbit: detail kept at 0.3, 1 and 3 px a frame, 60 frames\n");
+		BuildScene(false);
+		const double speeds[3] = { 0.3, 1.0, 3.0 };
+		for (double pxPerFrame : speeds)
+		{
+			const double yawStep = pxPerFrame / (kP00 * W * 0.5); // radians per frame for that many pixels at the centre
+			Run r;
+			r.Init(resolve, output);
+			if (getenv("TAA_MP"))
+				r.s.motionPixels = (float)atof(getenv("TAA_MP"));
+			if (getenv("TAA_SH"))
+				r.s.sharpness = (float)atof(getenv("TAA_SH"));
+			std::vector<float> o, ref, single, zw;
+			Cam c;
+			for (unsigned fr = 0; fr < 60; fr++)
+			{
+				c = MakeCam(0.3 + 0.004 * pxPerFrame * fr, 1.7, 0.0, 0.05 + yawStep * fr, 0.12);
+				o = r.Frame(c, fr, (int)fr);
+			}
+			RenderReference(c, ref);
+			RenderFrame(c, 0, 0, single, zw);
+			const double dRef = Detail(ref, 3), dTaa = Detail(o, 4), dSingle = Detail(single, 4);
+			const double eTaa = Rmse(o, ref), eSingle = Rmse(single, ref);
+			printf("  %.1f px/frame: detail TAA %.3f, one sample %.3f (of the reference's); error TAA %.4f, one sample %.4f\n", pxPerFrame,
+				dTaa / dRef, dSingle / dRef, eTaa, eSingle);
+			CHECK(eTaa < eSingle, "orbit %.1f: TAA error %.4f not below one sample %.4f", pxPerFrame, eTaa, eSingle);
+			// Without MotionSharpness (0) this was 0.87-0.94; 0.96-1.01 at the default 0.3: the history's resampling blur.
+			CHECK(dTaa > 0.95 * dRef, "orbit %.1f: TAA keeps only %.3f of the reference's detail (blurry)", pxPerFrame, dTaa / dRef);
+			if (pxPerFrame == 1.0)
+				SavePanel("orbit", single, o, ref);
+		}
+	}
+	if (only && !strcmp(only, "orbit"))
+		return printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures), g_failures ? 1 : 0;
+
 	// --- still ---
 	{
 		printf("== still camera, 32 frames\n");
@@ -728,7 +822,7 @@ int main()
 					// What the resolve reads: its history fetch at p must be last frame's history at p,
 					// its centre sample this frame's input at p. (Re-runs frame 6 in debug modes.)
 					Run probe = r;
-					probe.s.debug = 4;
+					probe.s.debug = 14;
 					std::vector<float> hPrev = h;
 					probe.Frame(c, 6, 0);
 					std::vector<float> fetched = ReadBack(probe.hist[probe.cur ^ 1]);
@@ -740,12 +834,12 @@ int main()
 					printf("  history fetch at p: %.4f; last history at p %.4f; matches last history at offset (%d, %d)\n", fetched[i * 4 + 1],
 						hPrev[i * 4 + 1], bx, by);
 					probe = r;
-					probe.s.debug = 5;
+					probe.s.debug = 15;
 					probe.Frame(c, 6, 0);
 					std::vector<float> cen = ReadBack(probe.hist[probe.cur ^ 1]);
 					printf("  centre sample at p: %.4f; input at p %.4f\n", cen[i * 4 + 1], probe.rgba[i * 4 + 1]);
 					probe = r;
-					probe.s.debug = 3;
+					probe.s.debug = 13;
 					float k = probe.s.hdrK;
 					probe.s.hdrK = 0;
 					probe.Frame(c, 6, 0);
@@ -823,7 +917,7 @@ nearTaa = Rmse(b, ref, &nearMask);
 			r.s.debug = 0;
 			SavePanel("still_debug", single, dbg, ref);
 			// Raw motion of the resolve (k = 0 so the output pass passes it through): must be ~0 here.
-			r.s.debug = 3;
+			r.s.debug = 13;
 			float k = r.s.hdrK;
 			r.s.hdrK = 0;
 			r.Frame(c, 41, 0);
@@ -843,18 +937,24 @@ nearTaa = Rmse(b, ref, &nearMask);
 			CHECK(maxM < 0.01, "still: motion should be zero (max %.6f px)", maxM);
 		}
 
-		// Sharpening: the same frame with and without it. It must change something and never leave the
-		// range of each pixel and its 4 neighbours (no halos), in the space the shader works in.
+		// Sharpening: the same frame with and without it, in the space the shader works in. With no
+		// overshoot it must never leave the range of each pixel and its 4 neighbours (no halos); with
+		// some, by at most that fraction of the range. At the defaults it must visibly change the image:
+		// the old sharpen, clamped to the range, changed it by under 1/255 on average at 0.5.
+		const float kSharpCases[3][2] = { { 1.0f, 0.0f }, { 0.5f, 0.25f }, { 2.0f, 1.0f } }; // sharpness, overshoot
+		for (const auto& sc : kSharpCases)
 		{
 			Run sharpRun = r, plainRun = r;
-			sharpRun.s.sharpness = 1.0f;
+			sharpRun.s.sharpness = sc[0];
+			sharpRun.s.overshoot = sc[1];
 			std::vector<float> plain = plainRun.Frame(c, 32, 0), sharp = sharpRun.Frame(c, 32, 0);
 			const float k = r.s.hdrK;
 			auto comp = [&](const std::vector<float>& img, size_t i, int ch) {
 				float l = 0.299f * img[i * 4] + 0.587f * img[i * 4 + 1] + 0.114f * img[i * 4 + 2];
 				return img[i * 4 + ch] / (1.0f + k * (l > 0 ? l : 0));
 			};
-			double change = 0, worst = 0;
+			double change = 0, worst = -1;
+			size_t visible = 0;
 			for (UINT y = 1; y + 1 < H; y++)
 				for (UINT x = 1; x + 1 < W; x++)
 					for (int ch = 0; ch < 3; ch++)
@@ -868,13 +968,20 @@ nearTaa = Rmse(b, ref, &nearMask);
 							hi = u > hi ? u : hi;
 						}
 						double out = v < lo ? lo - v : v > hi ? v - hi : 0;
+						// What the overshoot allows, and float16 rounding, coarser on brighter values (the HDR panel).
+						out -= sc[1] * (hi - lo) + 0.002 * (1.0 + fabs(hi));
 						worst = out > worst ? out : worst;
 						change += fabs(v - comp(plain, i, ch));
+						visible += ch == 1 && fabs(v - comp(plain, i, ch)) > 2.0 / 255;
 					}
 			change /= (double)(W - 2) * (H - 2) * 3;
-			printf("  sharpness 1: mean change %.4f, furthest outside the neighbours' range %.5f\n", change, worst);
-			CHECK(change > 0.002, "sharpening does nothing (%.5f)", change);
-			CHECK(worst < 0.002, "sharpening overshoots the neighbours' range by %.4f", worst);
+			const double visiblePct = 100.0 * visible / ((double)(W - 2) * (H - 2));
+			printf("  sharpness %.1f, overshoot %.2f: mean change %.4f (%.1f%% of pixels by > 2/255), margin left to the overshoot limit %.5f (must stay >= 0)\n",
+				sc[0], sc[1], change, visiblePct, -worst);
+			CHECK(change > 0.002, "sharpening %.1f does nothing (%.5f)", sc[0], change);
+			CHECK(worst <= 0, "sharpening %.1f overshoots the neighbours' range by %.4f more than %.2f of it allows", sc[0], worst, sc[1]);
+			if (sc[0] == 0.5f)
+				CHECK(change > 0.01 && visiblePct > 20, "sharpening at the defaults hardly shows (mean change %.4f, %.1f%% of pixels)", change, visiblePct);
 		}
 	}
 
@@ -1061,7 +1168,7 @@ nearTaa = Rmse(b, ref, &nearMask);
 			{
 				// Which history the resolve used on the figure (debug 3, run on a copy).
 				Run probe = r;
-				probe.s.debug = 3;
+				probe.s.debug = 13;
 				probe.s.hdrK = 0;
 				probe.Frame(c, fr, (int)fr);
 				std::vector<float> raw = ReadBack(probe.hist[probe.cur ^ 1]);
@@ -1129,6 +1236,60 @@ nearTaa = Rmse(b, ref, &nearMask);
 				r.Frame(c, fr, (int)fr);
 		}
 		g_follow = false;
+	}
+
+	// --- water ---
+	{
+		printf("== water: ripples that change every frame, still camera\n");
+		BuildScene(false);
+		Cam c = MakeCam(0.3, 1.7, 0.0, 0.05, 0.12);
+		// How much of each frame's ripple contrast reaches the output (1 = all of it).
+		auto measure = [&](bool useMask, float weight, double& contrast, std::vector<float>& last) {
+			Run r;
+			r.Init(resolve, output);
+			r.water = true;
+			r.waterMask = useMask;
+			r.waterWeight = weight;
+			double num = 0, den = 0;
+			for (unsigned fr = 0; fr < 24; fr++)
+			{
+				last = r.Frame(c, fr, 0);
+				if (fr < 16)
+					continue;
+				for (UINT y = H / 2 + 2; y + 2 < H; y++)
+					for (UINT x = 2; x + 2 < W; x++)
+					{
+						size_t i = (size_t)y * W + x;
+						const double in = Run::Ripple(x, y, fr) - 0.35, out = last[i * 4 + 2] - 0.35;
+						num += in * out;
+						den += in * in;
+					}
+			}
+			contrast = num / den; // the output's share of this frame's ripple
+		};
+		// (These ripples move 2.1 radians a frame: a worst case, every frame's quite unlike the last.)
+		double cOff, cOn, cHalf, cDef;
+		std::vector<float> offImg, onImg, halfImg, defImg;
+		measure(false, 0.5f, cOff, offImg);
+		measure(true, 0.5f, cHalf, halfImg);
+		measure(true, 0.75f, cDef, defImg); // [TAA] WaterResponse's default
+		measure(true, 1.0f, cOn, onImg);
+		printf("  ripple contrast kept: no mask %.2f, mask at 0.5 %.2f, at 0.75 %.2f, at 1 %.2f\n", cOff, cHalf, cDef, cOn);
+		CHECK(cOff < 0.3, "water: without the mask TAA kept %.2f of the ripples (the flattening this guards against didn't show)", cOff);
+		CHECK(cHalf > 0.45, "water: with the mask at 0.5 only %.2f of the ripples kept", cHalf);
+		CHECK(cDef > 0.7, "water: with the mask at 0.75 only %.2f of the ripples kept", cDef);
+		CHECK(cOn > 0.95, "water: with the mask at 1 only %.2f of the ripples kept", cOn);
+		// Above the water nothing changes with the mask.
+		double diff = 0;
+		for (UINT y = 0; y + 2 < H / 2; y++)
+			for (UINT x = 0; x < W; x++)
+				for (int k = 0; k < 3; k++)
+				{
+					size_t i = ((size_t)y * W + x) * 4 + k;
+					diff = fmax(diff, fabs((double)offImg[i] - halfImg[i]));
+				}
+		printf("  largest change above the water %.5f\n", diff);
+		CHECK(diff < 1e-3, "water: the mask changed the image above the water by %.4f", diff);
 	}
 
 	// --- hdr ---

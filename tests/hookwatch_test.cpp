@@ -14,7 +14,17 @@
 //   loop    - as swap, but its Present calls through the vtable: the call comes back to us, and
 //             must reach d3d9 exactly once per frame (no recursion, no second pass of ours);
 //   war     - it puts its Present back in the vtable every frame: the plugin gives up after a few
-//             repairs and the game keeps running.
+//             repairs and the game keeps running;
+//   direct  - it hooks Present and CreateTexture in the shared vtable after the plugin, saving the
+//             plugin's hooks as its originals and calling them directly: its Present is left in
+//             place (the plugin's still runs, once per frame); its CreateTexture (not called while
+//             the watchdog looks) gets the plugin's in front, and the first call that comes back
+//             directly is passed on, not recursed, and the overlay's hook goes back in front.
+// And other devices made in the process:
+//   dummy   - an overlay makes a throwaway device on another thread from an IDirect3D9 of its own,
+//             and calls a few methods on it, Reset among them: it is ignored (not taken as the game's,
+//             its Reset not seen by the effects). Then the game makes its device again: the new one
+//             is taken, and the plugin's Present runs on it (F5 again).
 // Prints yes / NO per check and exits 1 if any check failed.
 #include <windows.h>
 #include <d3d9.h>
@@ -170,6 +180,57 @@ static HRESULT __stdcall OverlayPresentThroughVtable(IDirect3DDevice9* dev, cons
 	return hr;
 }
 
+// direct: the overlay's hooks call the plugin's, saved when they were put in (CreateTexture's on the
+// heap, as a trampoline would be).
+enum { kCreateTexture = 23 };
+typedef HRESULT(__stdcall* PFN_CreateTexture)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
+static void* g_savedPresent;
+static void** g_savedCreateTexture;
+static volatile LONG g_overlayCreateTextures = 0;
+
+static HRESULT __stdcall DirectPresent(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
+{
+	InterlockedIncrement(&g_overlayPresents);
+	return ((PFN_Present)g_savedPresent)(dev, a, b, w, r);
+}
+
+static HRESULT __stdcall DirectCreateTexture(IDirect3DDevice9* dev, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
+	IDirect3DTexture9** out, HANDLE* shared)
+{
+	InterlockedIncrement(&g_overlayCreateTextures);
+	return ((PFN_CreateTexture)*g_savedCreateTexture)(dev, w, h, levels, usage, fmt, pool, out, shared);
+}
+
+// dummy: an overlay's throwaway device, made to read the vtable, on a thread and window of its own.
+static volatile LONG g_dummyMade = 0;
+static DWORD WINAPI DummyOverlay(LPVOID)
+{
+	HWND w = CreateWindowA("STATIC", "overlay dummy", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL); // not shown
+	auto create = (IDirect3D9 * (WINAPI*)(UINT)) GetProcAddress(GetModuleHandleA("d3d9.dll"), "Direct3DCreate9");
+	IDirect3D9* d3d = create ? create(D3D_SDK_VERSION) : nullptr;
+	D3DPRESENT_PARAMETERS pp = {};
+	pp.Windowed = TRUE;
+	pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+	pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+	pp.BackBufferWidth = 100;
+	pp.BackBufferHeight = 100;
+	pp.hDeviceWindow = w;
+	IDirect3DDevice9* dev = nullptr;
+	if (d3d && SUCCEEDED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev)) && dev)
+	{
+		InterlockedExchange(&g_dummyMade, 1);
+		dev->BeginScene();
+		dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+		dev->EndScene();
+		dev->Reset(&pp);
+		dev->Release();
+	}
+	if (d3d)
+		d3d->Release();
+	DestroyWindow(w);
+	return 0;
+}
+
 static void ApplyOverlay(const std::string& mode, IDirect3DDevice9* dev)
 {
 	void** vt = *(void***)dev;
@@ -187,6 +248,22 @@ static void ApplyOverlay(const std::string& mode, IDirect3DDevice9* dev)
 		void* p = (void*)OverlayPresent;
 		WriteSlots(vt, kPresent, &p, 1);
 	}
+	else if (mode == "direct")
+	{
+		g_savedPresent = vt[kPresent];
+		g_savedCreateTexture = new void*(vt[kCreateTexture]);
+		void* p = (void*)DirectPresent;
+		WriteSlots(vt, kPresent, &p, 1);
+		p = (void*)DirectCreateTexture;
+		WriteSlots(vt, kCreateTexture, &p, 1);
+	}
+}
+
+static HRESULT MakeTexture(IDirect3DDevice9* dev)
+{
+	IDirect3DTexture9* t = nullptr;
+	HRESULT hr = dev->CreateTexture(64, 64, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t, NULL);
+	return SUCCEEDED(hr) && !t ? E_FAIL : hr;
 }
 
 // Presents for `ms`, tapping F5 (the all-effects key) once along the way. The "war" overlay puts its
@@ -195,15 +272,23 @@ static int Run(IDirect3DDevice9* dev, DWORD ms, const std::string& mode = "")
 {
 	DWORD start = GetTickCount();
 	int frame = 0;
+	HANDLE dummy = NULL;
 	for (; GetTickCount() - start < ms; frame++)
 	{
 		if (mode == "war" && (*(void***)dev)[kPresent] != (void*)OverlayPresent)
 			ApplyOverlay(mode, dev);
-		g_keys[VK_F5] = frame == 20; // after the overlay modes' repair
+		if (mode == "dummy" && frame == 30)
+			dummy = CreateThread(NULL, 0, DummyOverlay, NULL, 0, NULL); // while the game draws
+		g_keys[VK_F5] = frame == 60; // after the overlay modes' repair (another hook is watched for a quarter second first)
 		dev->Present(NULL, NULL, NULL, NULL);
 		Sleep(10);
 	}
 	g_keys[VK_F5] = false;
+	if (dummy)
+	{
+		WaitForSingleObject(dummy, INFINITE);
+		CloseHandle(dummy);
+	}
 	return frame;
 }
 
@@ -230,7 +315,7 @@ int main(int argc, char** argv)
 	}
 	else
 	{
-		const bool overlay = mode == "restore" || mode == "swap" || mode == "loop" || mode == "war";
+		const bool overlay = mode == "restore" || mode == "swap" || mode == "loop" || mode == "war" || mode == "direct";
 		if (overlay)
 			CapturePristine();
 		asi = LoadAsi();
@@ -259,6 +344,40 @@ int main(int argc, char** argv)
 	const int mockPresents = mockLog ? mockLog()->presents - presentsBefore : -1;
 	const int overlayPresents = (int)(g_overlayPresents - overlayBefore);
 	printf("%d frames, %d reached the mock, %d through the overlay\n", frames, mockPresents, overlayPresents);
+	if (mode == "direct")
+	{
+		// The overlay's CreateTexture: chained to (its calls never rose while the watchdog looked),
+		// then put back in front of ours once a call came back directly (from here or from an
+		// effect's render target). No call may recurse.
+		void** vt = *(void***)dev;
+		Check("the overlay's CreateTexture got ours in front", LogHas("placed in front of another hook (") && LogHas("CreateTexture -> "));
+		Check("CreateTexture through both hooks works", SUCCEEDED(MakeTexture(dev)) && g_overlayCreateTextures >= 1);
+		Check("the overlay's CreateTexture goes back in front of ours", WaitForLog("CreateTexture: the hook ours was put in front of", 2000));
+		const LONG before = g_overlayCreateTextures;
+		Check("CreateTexture works after that, through the overlay's hook",
+			SUCCEEDED(MakeTexture(dev)) && g_overlayCreateTextures == before + 1 && vt[kCreateTexture] == (void*)DirectCreateTexture);
+		Check("the overlay's Present left in place (it calls ours)",
+			LogHas("Present was hooked after ours") && !LogHas("Present -> ") && vt[kPresent] == (void*)DirectPresent);
+		Check("the overlay's Present runs", overlayPresents > frames / 2);
+	}
+	if (mode == "dummy")
+	{
+		Check("the overlay's device was made", g_dummyMade != 0);
+		const std::string l = ReadLog();
+		Check("the overlay's device ignored", l.find("Direct3D device ignored (not the game's: not made from the game's IDirect3D9)") != std::string::npos);
+		Check("not taken as the game's device, its Reset not seen",
+			l.find("Device: adapter") == l.rfind("Device: adapter") && l.find("Device Reset") == std::string::npos);
+		// The game makes its device again (the mock never frees the old one).
+		IDirect3DDevice9* dev2 = MakeDevice(d3d);
+		const int before2 = mockLog ? mockLog()->presents : 0;
+		const int frames2 = dev2 ? Run(dev2, 1000) : 0;
+		const int mock2 = mockLog ? mockLog()->presents - before2 : -1;
+		printf("new device %p: %d frames, %d reached the mock\n", (void*)dev2, frames2, mock2);
+		Check("the game's new device taken", LogHas("The game made its Direct3D device again"));
+		Check("its vtable not hooked twice", LogHas("was hooked already") && ReadLog().find("methods hooked in the vtable") == ReadLog().rfind("methods hooked in the vtable"));
+		Check("the new device's frames reached d3d9 once each", dev2 && mock2 == frames2);
+		Check("the plugin's Present runs on the new device (F5 again)", LogHas("All-effects key: every effect back as it was"));
+	}
 
 	const std::string log = ReadLog();
 	const bool hooked = log.find("First Present seen") != std::string::npos;
@@ -289,12 +408,11 @@ int main(int argc, char** argv)
 			Check("import hook used (no bypass note)", !bypassNote && log.find("Direct3DCreate9(32) hooked") != std::string::npos);
 		const bool lost = log.find("Device hooks lost") != std::string::npos;
 		const bool repaired = log.find("Device hooks repaired") != std::string::npos;
-		const bool inFront = log.find("placed in front of another hook (") != std::string::npos &&
-							 log.find(" 0 placed in front") == std::string::npos;
+		const bool inFront = log.find("placed in front of another hook (") != std::string::npos; // "(" only when some were
 		const bool loopNote = log.find("came back through the vtable") != std::string::npos;
 		const bool gaveUp = log.find("giving up") != std::string::npos;
 		Check("every frame reached d3d9 exactly once", mockPresents == frames);
-		if (mode == "normal" || mode == "bypass")
+		if (mode == "normal" || mode == "bypass" || mode == "dummy")
 			Check("no hooks lost", !lost && !repaired);
 		else
 		{

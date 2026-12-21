@@ -517,7 +517,26 @@ Out Skinned(float4 p : POSITION, float4 idx : BLENDINDICES, float4 wt : BLENDWEI
 	return o;
 }
 
+// vs_2_x declares its inputs too: dcl's usage token (FOG = 11, DEPTH = 12) must not count as a temp.
+Out ManyInputs(float4 p : POSITION, float4 c : COLOR0, float f : FOG, float d : DEPTH)
+{
+	Out o;
+	o.pos = mul(p, g_WorldViewProj);
+	o.clip = c;
+	o.uv = float2(f, d);
+	return o;
+}
+
 float4 Fullscreen(float4 p : POSITION) : POSITION { return p; }
+
+// Full-screen and 2D passes that read a constant: a half-texel offset, a rectangle on screen. No
+// matrix, so not geometry: left alone.
+float4 FullscreenOffset(float4 p : POSITION) : POSITION { return p + g_Extra * float4(1, 1, 0, 0); }
+
+float4 Rect2D(float4 p : POSITION) : POSITION { return float4(p.xy * g_Extra.xy + g_Extra.zw, 0, 1); }
+
+// The other way round: column vectors, compiled to dp4 with the matrix rows.
+float4 ColumnMajor(float4 p : POSITION) : POSITION { return mul(g_World, p); }
 
 float4 UsesC255(float4 p : POSITION) : POSITION { return mul(p, g_WorldViewProj) + g_Bad; }
 )";
@@ -570,9 +589,29 @@ int main(int argc, char** argv)
 	TestShader("Branchy (vs_3_0)", Compile(kSynthetic, "Branchy", "vs_3_0").data(), 1, false);
 	TestShader("Skinned (vs_3_0)", Compile(kSynthetic, "Skinned", "vs_3_0").data(), 1, false);
 	TestShader("Basic (vs_2_0)", Compile(kSynthetic, "Basic", "vs_2_0").data(), 1, true);
+	TestShader("ManyInputs (vs_2_0)", Compile(kSynthetic, "ManyInputs", "vs_2_0").data(), 1, true);
 	TestShader("Subroutine (vs_3_0)", WithSubroutine().data(), 1, true);
 	TestShader("Fullscreen (vs_3_0)", Compile(kSynthetic, "Fullscreen", "vs_3_0").data(), 0, true);
+	TestShader("FullscreenOffset (vs_3_0)", Compile(kSynthetic, "FullscreenOffset", "vs_3_0").data(), 0, true);
+	TestShader("Rect2D (vs_3_0)", Compile(kSynthetic, "Rect2D", "vs_3_0").data(), 0, true);
+	TestShader("Rect2D (vs_2_0)", Compile(kSynthetic, "Rect2D", "vs_2_0").data(), 0, true);
+	TestShader("ColumnMajor (vs_3_0)", Compile(kSynthetic, "ColumnMajor", "vs_3_0").data(), 1, true);
 	TestShader("UsesC255 (vs_3_0)", Compile(kSynthetic, "UsesC255", "vs_3_0").data(), 0, true);
+
+	// Which shaders need the game's own c255 at their draws (taa.cpp): only the ones that read it.
+	struct
+	{
+		const char* entry;
+		const char* profile;
+		bool reads;
+	} const readers[] = { { "Basic", "vs_3_0", false }, { "Skinned", "vs_3_0", false }, { "ManyInputs", "vs_2_0", false },
+		{ "UsesC255", "vs_3_0", true }, { "UsesC255", "vs_2_0", true } };
+	for (const auto& r : readers)
+	{
+		bool reads = VsJitter_ReadsJitterReg(Compile(kSynthetic, r.entry, r.profile).data());
+		printf("%-28s %s c255\n", (std::string(r.entry) + " (" + r.profile + ")").c_str(), reads ? "reads" : "doesn't read");
+		CHECK(reads == r.reads, "%s (%s): %s c255", r.entry, r.profile, r.reads ? "reads" : "doesn't read");
+	}
 
 	const char* dir = argc > 1 ? argv[1] : "../../re/shaders/vs";
 	std::string pattern = std::string(dir) + "\\vs_*.cso";

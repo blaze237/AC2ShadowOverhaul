@@ -10,7 +10,10 @@ namespace core
 {
 
 static const GUID kGUID_SysKeyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
-static const BYTE kArrowsDik[] = { DIK_UP, DIK_DOWN, DIK_LEFT, DIK_RIGHT, DIK_RETURN, DIK_NUMPADENTER }; // and Enter (opens a menu)
+// Arrows, Enter (opens a menu) and the number keys, top row and numpad (select items, 0 = Back).
+static const BYTE kArrowsDik[] = { DIK_UP, DIK_DOWN, DIK_LEFT, DIK_RIGHT, DIK_RETURN, DIK_NUMPADENTER,
+	DIK_1, DIK_2, DIK_3, DIK_4, DIK_5, DIK_6, DIK_7, DIK_8, DIK_9, DIK_0,
+	DIK_NUMPAD1, DIK_NUMPAD2, DIK_NUMPAD3, DIK_NUMPAD4, DIK_NUMPAD5, DIK_NUMPAD6, DIK_NUMPAD7, DIK_NUMPAD8, DIK_NUMPAD9, DIK_NUMPAD0 };
 
 static bool Blocking() { return MenuOwner() != MENU_NONE; }
 
@@ -49,12 +52,14 @@ static HRESULT __stdcall h_GetDeviceData(IDirectInputDevice8A* d, DWORD size, LP
 	HRESULT hr = o_GetDeviceData(d, size, data, inOut, flags);
 	if (FAILED(hr) || !data || !inOut || d != g_keyboard || size < sizeof(DWORD) || !Blocking())
 		return hr;
-	// Drop the arrow key events, keeping the rest in order.
+	// Drop the menu keys' presses, keeping the rest in order. Releases still go through (dwData bit 7
+	// clear), so a key held when the menu opened doesn't stay down for the game afterwards.
 	DWORD kept = 0;
 	for (DWORD i = 0; i < *inOut; i++)
 	{
 		BYTE* e = (BYTE*)data + (size_t)i * size;
-		if (IsArrowDik(*(DWORD*)e))
+		bool press = size < 2 * sizeof(DWORD) || (((DWORD*)e)[1] & 0x80); // dwOfs, then dwData
+		if (press && IsArrowDik(*(DWORD*)e))
 			continue;
 		if (kept != i)
 			memmove((BYTE*)data + (size_t)kept * size, e, size);
@@ -82,7 +87,7 @@ static HRESULT __stdcall h_CreateDevice(IDirectInput8A* di, REFGUID guid, LPDIRE
 		void** vt = *(void***)*out;
 		HookVtbl(vt, 9, h_GetDeviceState, o_GetDeviceState); // IDirectInputDevice8::GetDeviceState
 		HookVtbl(vt, 10, h_GetDeviceData, o_GetDeviceData);  // ::GetDeviceData
-		LogInfo("Menus: the game's DirectInput keyboard found; arrow keys go to the menus only while one is open.");
+		LogInfo("Menus: the game's DirectInput keyboard found; arrow and number keys go to the menus only while one is open.");
 	}
 	return hr;
 }
@@ -102,7 +107,9 @@ static PFN_GetAsyncKeyState o_GetAsyncKeyState;
 
 static SHORT WINAPI h_GetAsyncKeyState(int vk)
 {
-	if ((vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT) && Blocking())
+	bool menuKey = vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || (vk >= '0' && vk <= '9') ||
+		(vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9);
+	if (menuKey && Blocking())
 		return 0;
 	return o_GetAsyncKeyState(vk);
 }
@@ -112,7 +119,7 @@ void InputBlock_Init()
 	o_DirectInput8Create = (PFN_DirectInput8Create)PatchImport(NULL, "dinput8.dll", "DirectInput8Create", (void*)h_DirectInput8Create);
 	o_GetAsyncKeyState = (PFN_GetAsyncKeyState)PatchImport(NULL, "user32.dll", "GetAsyncKeyState", (void*)h_GetAsyncKeyState);
 	if (!o_DirectInput8Create)
-		LogWarn("Menus: the game's DirectInput8Create import wasn't found; the arrow keys reach the game while a menu is open.");
+		LogWarn("Menus: the game's DirectInput8Create import wasn't found; the arrow and number keys reach the game while a menu is open.");
 	if (!o_GetAsyncKeyState)
 		o_GetAsyncKeyState = GetAsyncKeyState;
 }

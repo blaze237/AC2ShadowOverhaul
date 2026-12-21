@@ -44,5 +44,6 @@ unsigned Geo_Runs();
 void Geo_SetShadingNormals(IDirect3DTexture9* a, IDirect3DTexture9* b);
 bool Geo_UsedShadingNormals(); // the current frame's geometry was made with them (tests, frame dump)
 void Geo_OnLostDevice(); // before Reset: releases the textures
+void Geo_OnDeviceDestroyed(); // the game made a new device: also releases the shaders
 
 } // namespace core

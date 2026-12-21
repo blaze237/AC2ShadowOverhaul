@@ -48,7 +48,7 @@ void MenuRelease(int id); // this menu was closed (only clears ownership if it s
 class TextFont
 {
 public:
-	// Creates the font, or re-creates it when the height changes. False if D3DX can't make one;
+	// Creates the font, or re-creates it when the height or the device changes. False if D3DX can't make one;
 	// then `failLog` (if any) is logged, once, and it isn't tried again.
 	bool Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog = nullptr);
 	UINT Height() const { return m_height; }
@@ -59,6 +59,7 @@ public:
 private:
 	struct Font;
 	Font* m_font = nullptr;
+	IDirect3DDevice9* m_dev = nullptr; // the device it was made on
 	UINT m_height = 0;
 	bool m_failed = false;
 };

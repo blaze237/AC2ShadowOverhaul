@@ -1,7 +1,7 @@
 // ps_3_0 interpreter for the shader rewrite tests (adapted from AC2ShadowOverhaul tests/aoshader_test.cpp).
 // Runs straight-line code and if / else; textures return a hash of (sampler, coordinates), except the
-// GI sampler, which returns Inputs::gi at level 0 (alpha per giDepth) and Inputs::giCoarse at its last
-// level, and records where level 0 was read.
+// GI sampler, which returns Inputs::gi at level 0 (alpha per giDepth, or per texel with giTexels) and
+// Inputs::giCoarse at its last level, and records where level 0 was first read.
 #pragma once
 #include "sm3.h"
 #include "ssgi/gi.h"
@@ -26,6 +26,13 @@ struct Inputs
 	float giCoarse[4] = {}; // ... and at its last level (texldl with lod > 0)
 	int giDepth = 0;     // level 0's alpha: 0 = gi[3]; 1 = the view z the shader expects there (1 / coord.z,
 	                     // the depth check passes); 2 = three times that (it fails)
+	float giTexels[2] = {}; // if set, level 0 is that many texels across and holds a silhouette: a read at
+	int giNearLo = 0, giNearHi = -1; // the centre of a texel in columns giNearLo..giNearHi returns gi (z as
+	                     // expected), at another texel's centre giFar with three times the z, anywhere else
+	float giFar[4] = {}; // (a blend of texels) giFar with twice the z
+	bool giStillMatch = false; // without giTexels, a level 0 read at the still texel ((floor(vPos / 2)
+	float giStill[4] = {};     // + 0.5) * c215.zw) returns giStill with the z expected if set, else
+	                           // giFar with three times it (with giTexels it is a texel like the others)
 	size_t injectAt = 0; // after the instruction at this token index, add the value of source token
 	DWORD injectAlb = 0; // injectAlb (as read by the instruction at captureAt) x gi to its result
 	size_t captureAt = 0; // (before _sat)
@@ -37,7 +44,7 @@ struct Outputs
 	bool written[4];
 	bool killed;
 	int giReads;
-	float giUv[2]; // coordinates of the last GI read (level 0)
+	float giUv[2]; // coordinates of the first GI read (level 0)
 	float giZ;     // its coord.z (the depth-checked rewrite: 1 / the view z the texel should hold)
 	int giCoarseReads;
 };
@@ -234,11 +241,32 @@ static bool Run(const std::vector<DWORD>& code, Inputs in, Outputs& o, std::stri
 				o.giCoarseReads++;
 			else if (smp == GI_SAMPLER)
 			{
-				o.giReads++;
-				o.giUv[0] = a[0];
-				o.giUv[1] = a[1];
-				o.giZ = a[2];
-				if (in.giDepth)
+				if (o.giReads++ == 0)
+				{
+					o.giUv[0] = a[0];
+					o.giUv[1] = a[1];
+					o.giZ = a[2];
+				}
+				const float su = (floorf(in.misc[0][0] * 0.5f) + 0.5f) * in.c[GI_TEXEL_CONST][2];
+				const float sv = (floorf(in.misc[0][1] * 0.5f) + 0.5f) * in.c[GI_TEXEL_CONST][3];
+				const bool still = in.giTexels[0] <= 0 && fabsf(a[0] - su) <= 1e-5f * (1.0f + fabsf(su)) && fabsf(a[1] - sv) <= 1e-5f * (1.0f + fabsf(sv));
+				if (still)
+				{
+					for (int k = 0; k < 3; k++)
+						res[k] = in.giStillMatch ? in.giStill[k] : in.giFar[k];
+					res[3] = (in.giStillMatch ? 1.0f : 3.0f) / a[2];
+				}
+				else if (in.giTexels[0] > 0)
+				{
+					// Texel centres where a * size - 0.5 is a whole number (as D3D9 maps them).
+					float tx = a[0] * in.giTexels[0] - 0.5f, ty = a[1] * in.giTexels[1] - 0.5f;
+					bool centre = fabsf(tx - roundf(tx)) < 1e-3f && fabsf(ty - roundf(ty)) < 1e-3f;
+					bool nearTexel = centre && roundf(tx) >= in.giNearLo && roundf(tx) <= in.giNearHi;
+					for (int k = 0; k < 3; k++)
+						res[k] = nearTexel ? in.gi[k] : in.giFar[k];
+					res[3] = (nearTexel ? 1.0f : centre ? 3.0f : 2.0f) / a[2];
+				}
+				else if (in.giDepth)
 					res[3] = (in.giDepth == 1 ? 1.0f : 3.0f) / a[2];
 			}
 			if (smp == in.lmSampler && in.noLightmapColour)

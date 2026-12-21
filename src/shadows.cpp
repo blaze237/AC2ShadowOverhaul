@@ -334,7 +334,8 @@ static void ReportDroppedListEntries()
 		"Some distant objects/shadows were not drawn; lower the distance scales if this keeps appearing.", d[2], d[3], d[0], d[1]);
 }
 
-static void PatchRenderLists(HMODULE patternModule)
+// Returns whether the overflow guard went in: without it, longer distances overrun the lists.
+static bool PatchRenderLists(HMODULE patternModule)
 {
 	uintptr_t a = FindUniquePattern("render list append (main)",
 		"8D 04 40 8D 04 47 8D 0C 40 8D 14 CA 8D 42 04 8B C8 B8 01 00 00 00 F0 0F C1 01 40 8B 0A", patternModule);
@@ -377,7 +378,7 @@ static void PatchRenderLists(HMODULE patternModule)
 	}
 	else
 	{
-		LogWarn("Render list overflow guard skipped (signatures not found). Large distance scales may crash.");
+		LogWarn("Render list overflow guard skipped (signatures not found).");
 	}
 
 	// Capacities pushed by the list container constructor (0x16B6560): sun cascades
@@ -400,6 +401,7 @@ static void PatchRenderLists(HMODULE patternModule)
 		LogInfo("Shadow caster lists enlarged to %u entries per cascade.", kShadowListCapacity);
 	else
 		LogWarn("Shadow caster list enlargement skipped (signature not found).");
+	return ok;
 }
 
 // ---- Live tuning (debug menu) ------------------------------------------------------------------
@@ -452,7 +454,16 @@ void Shadows_Init(HMODULE patternModule, bool forceInstall)
 		return;
 	}
 
-	PatchRenderLists(patternModule);
+	if (!PatchRenderLists(patternModule))
+	{
+		// The game's render lists have no bounds check: longer distances without the guard crash
+		// (0x1602B43), so the distances stay vanilla.
+		LogWarn("Shadow distance patches skipped: the render list overflow guard could not be installed, so longer distances would "
+			"crash the game. Shadow and detail distances stay at the game's own.");
+		g_ShadowDistanceScale = g_ShadowSplitScale = g_ShadowCasterScale = g_DetailDrawScale = 1.0f;
+		g_cfgDistance = g_cfgSplit = g_cfgCaster = g_cfgDraw = 1.0f;
+		return;
+	}
 
 	// Cascade builder: the four split loads, the depth range loads, then the two movs we replace.
 	uintptr_t cascades = FindUniquePattern("cascade splits",

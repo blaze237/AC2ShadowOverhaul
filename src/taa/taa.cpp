@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <map>
+#include <unordered_map>
 
 namespace taa
 {
@@ -23,14 +24,31 @@ static volatile bool g_on = true;
 static float g_feedback = 0.95f;      // history weight when still
 static float g_motionFeedback = 0.8f; // history weight in fast motion
 static float g_motionPixels = 16.0f;  // motion (pixels per frame) counted as fast
+// [TAA] MotionSharpness: under camera motion the history is fetched between texel centres every
+// frame, and each such resample softens it a little; carried over many frames that compounds into
+// the blur TAA is known for. This raises the new frame's weight by how far between texel centres
+// the fetch lands (taa.hlsl), up to 0.5 at 1; a still camera is unaffected. 0 = as before.
+static float g_motionSharpness = 0.3f;
+// [TAA] SharpEdgeHistory: beside the edge of something nearer, fetch the history with
+// Catmull-Rom like everywhere else instead of bilinearly (taa.hlsl, candidate A). Sharper there,
+// slightly less accurate in the tests; off by default.
+static bool g_sharpEdgeHistory = false;
 static float g_depthTolerance = 0.05f;
-static float g_sharpness = 0.25f;
+static float g_sharpness = 0.5f;
+// [TAA] SharpenOvershoot: how far past the range of a pixel and its 4 neighbours the sharpen may go,
+// as a fraction of that range (taa.hlsl PS_Output). 0 = never (no halos, but the sharpen hardly
+// shows); higher = punchier, with faint halos.
+static float g_sharpenOvershoot = 0.25f;
 static float g_clipGamma = 1.25f;
 static float g_mipBias = -0.5f;
 static float g_jitterScale = 1.0f;
 static int g_debugView = 0;
+// [TAA] WaterResponse: on the water (where the water's mask says it was drawn, core/scene.h) each
+// frame weighs at least this much. The waves change every frame, so the usual long average flattens
+// their bends of the reflection; 1 = no averaging on water.
+static float g_waterResponse = 0.75f;
 // [TAA] AssistEffects: while TAA runs, the other effects lean on its averaging (core/scene.h
-// Scene_TaaAssist): the fog varies its ray-march noise per frame. (AO, contact shadows and SSGI used to
+// Scene_TaaAssist): the fog varies its ray-march noise per frame, and the water its reflection trace's. (AO, contact shadows and SSGI used to
 // as well, and blurred less: dropped, see ao.cpp's top.) The jitter-correct reconstruction doesn't depend on it:
 // that is a matter of correctness, not taste.
 static bool g_assist = true;
@@ -59,6 +77,11 @@ TaaSettings Taa_GetSettings()
 	t.depthTolerance = g_depthTolerance;
 	t.debugView = g_debugView;
 	t.assist = g_assist;
+	t.waterResponse = g_waterResponse;
+	t.motionSharpness = g_motionSharpness;
+	t.motionPixels = g_motionPixels;
+	t.sharpEdgeHistory = g_sharpEdgeHistory;
+	t.sharpenOvershoot = g_sharpenOvershoot;
 	return t;
 }
 
@@ -74,8 +97,13 @@ void Taa_SetSettings(const TaaSettings& t)
 	g_jitterScale = Clamp(t.jitterScale, 0.0f, 2.0f);
 	g_clipGamma = Clamp(t.clipBox, 0.5f, 4.0f);
 	g_depthTolerance = Clamp(t.depthTolerance, 0.001f, 1.0f);
-	g_debugView = t.debugView < 0 ? 0 : t.debugView > 2 ? 2 : t.debugView;
+	g_debugView = t.debugView < 0 ? 0 : t.debugView > 3 ? 3 : t.debugView;
 	g_assist = t.assist;
+	g_waterResponse = Clamp(t.waterResponse, 0.0f, 1.0f);
+	g_motionSharpness = Clamp(t.motionSharpness, 0.0f, 1.0f);
+	g_motionPixels = Clamp(t.motionPixels, 1.0f, 64.0f);
+	g_sharpEdgeHistory = t.sharpEdgeHistory;
+	g_sharpenOvershoot = Clamp(t.sharpenOvershoot, 0.0f, 1.0f);
 }
 
 static CRITICAL_SECTION& VsLock(); // (below)
@@ -93,17 +121,24 @@ bool Taa_Init()
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
 	g_feedback = Clamp(IniFloat(S, "Feedback", 0.95f), 0.0f, 0.98f);
 	g_motionFeedback = Clamp(IniFloat(S, "MotionFeedback", 0.8f), 0.0f, 0.98f);
-	g_sharpness = Clamp(IniFloat(S, "Sharpness", 0.25f), 0.0f, 2.0f);
+	g_sharpness = Clamp(IniFloat(S, "Sharpness", 0.5f), 0.0f, 2.0f);
+	g_sharpenOvershoot = Clamp(IniFloat(S, "SharpenOvershoot", 0.25f), 0.0f, 1.0f);
+	g_motionSharpness = Clamp(IniFloat(S, "MotionSharpness", 0.3f), 0.0f, 1.0f);
+	g_sharpEdgeHistory = IniInt(S, "SharpEdgeHistory", 0) != 0;
+	g_motionPixels = Clamp(IniFloat(S, "MotionPixels", 16.0f), 1.0f, 64.0f);
 	g_mipBias = Clamp(IniFloat(S, "MipBias", -0.5f), -2.0f, 1.0f);
 	g_jitterScale = Clamp(IniFloat(S, "JitterScale", 1.0f), 0.0f, 2.0f);
 	g_clipGamma = Clamp(IniFloat(S, "ClipBox", 1.25f), 0.5f, 4.0f);
 	g_depthTolerance = Clamp(IniFloat(S, "DepthTolerance", 0.05f), 0.001f, 1.0f);
 	g_debugView = IniInt(S, "DebugView", 0);
+	if (g_debugView < 0 || g_debugView > 3)
+		g_debugView = 0; // the menu names only views 0-3
+	g_waterResponse = Clamp(IniFloat(S, "WaterResponse", 0.75f), 0.0f, 1.0f);
 	g_assist = IniInt(S, "AssistEffects", 1) != 0;
-	LogInfo("TAA: feedback %.2f (moving %.2f), sharpness %.2f, mip bias %.2f, jitter %.2f, clip box %.2f, depth tolerance %.3f%s%s%s.",
-		(double)g_feedback, (double)g_motionFeedback, (double)g_sharpness, (double)g_mipBias, (double)g_jitterScale, (double)g_clipGamma,
-		(double)g_depthTolerance, g_on ? "" : " (starting off)", g_debugView ? ", debug view on" : "",
-		g_assist ? ", averaging the fog" : ", fog as without TAA");
+	LogInfo("TAA: feedback %.2f (moving %.2f at %.0f px), motion sharpness %.2f, sharpness %.2f (overshoot %.2f), mip bias %.2f, jitter %.2f, clip box %.2f, depth tolerance %.3f, water response %.2f%s%s%s%s.",
+		(double)g_feedback, (double)g_motionFeedback, (double)g_motionPixels, (double)g_motionSharpness, (double)g_sharpness, (double)g_sharpenOvershoot, (double)g_mipBias, (double)g_jitterScale, (double)g_clipGamma,
+		(double)g_depthTolerance, (double)g_waterResponse, g_on ? "" : " (starting off)", g_debugView ? ", debug view on" : "",
+		g_assist ? ", averaging the fog" : ", fog as without TAA", g_sharpEdgeHistory ? ", sharp edge history" : "");
 	return true;
 }
 
@@ -169,6 +204,8 @@ static core::RenderTarget g_hist[2];
 static int g_histIndex = 0; // the one written next
 static UINT g_histW, g_histH;
 static core::PassState g_state;
+// What the passes set (Resolve): samplers 0-4, c0-c11.
+static const core::PassStateDesc kPassState = { 5, 12 };
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9 *g_psResolve, *g_psOutput;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -182,15 +219,17 @@ static IDirect3DTexture9* g_sceneTex;
 static IDirect3DSurface9* g_depthSurf;
 static UINT g_sceneW, g_sceneH;        // size of the last scene seen (render targets of this size get jitter)
 static IDirect3DBaseTexture9* g_bound[21]; // textures bound per sampler (0-15, then the 5 vertex samplers)
-static DWORD g_sceneBound = 0;         // samplers where the scene colour is bound
+static DWORD g_sceneBound = 0;         // samplers where the scene colour is bound now
+static DWORD g_sceneRead = 0;          // ... and bound there since the main pass began (what the resolve waits for:
+                                       // a binding left from the last frame's post-processing isn't a read)
 
 // Across frames.
 static bool g_historyValid = false;    // the last frame produced a history this frame can use
 static bool g_jitterFrame = false;     // this frame is rendered with jitter
 static float g_jitterPx[2];            // this frame's jitter in pixels (scene moved by this, y down)
 static unsigned g_frame = 0;
-static float g_c255[4];                // what we last put into c255
-static bool g_c255Known = false;
+static float g_c255[4];                // what c255 should hold for the jittered shaders (the jitter or 0)
+static bool g_c255Known = false;       // c255 holds g_c255 (never while the game's value is in it)
 static bool g_jitterOn = false;        // c255 currently holds the jitter (and the mip bias is applied)
 static DWORD g_gameBias[16];           // the game's own D3DSAMP_MIPMAPLODBIAS per sampler
 
@@ -224,7 +263,7 @@ void Taa_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev)
 	if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || caps.VertexShaderVersion < D3DVS_VERSION(3, 0))
 		Fail("the GPU lacks shader model 3", 0);
 	else if (caps.MaxPixelShader30InstructionSlots < 1024)
-		Fail("the GPU's pixel shaders are too short for the resolve (it needs about 640 instruction slots)", 0);
+		Fail("the GPU's pixel shaders are too short for the resolve (it needs about 790 instruction slots)", 0);
 	else if (!filter)
 		LogWarn("TAA: the GPU can't filter float16 textures; the history will look blocky in motion.");
 }
@@ -255,7 +294,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	for (int i = 0; i < 2 && !what; i++)
 		if (FAILED(hr = g_hist[i].Create(dev, w, h, D3DFMT_A16B16G16R16F)))
 			what = "could not create its history targets";
-	if (!what && FAILED(hr = g_state.Create(dev)))
+	if (!what && FAILED(hr = g_state.Create(dev, kPassState)))
 		what = "could not create a state block";
 	if (what)
 	{
@@ -284,11 +323,123 @@ static float Halton(unsigned i, unsigned base)
 	return r;
 }
 
+// ---- c255: the game's or ours ------------------------------------------------------------------
+//
+// c255 is free in every vertex shader of AC2's frame dump, but a game shader elsewhere may read it (a
+// bone or instance array reaching it). Such shaders are left unjittered (vsjitter.cpp) and must see
+// the game's value there, while the jittered ones must see ours. So c255 changes hands: the game's
+// writes go through untouched and c255 holds the game's value from then on; before a draw whose
+// vertex shader wants the other value, it gets it (Taa_BeforeGameDraw). Until the game first writes
+// c255 that never happens, and a draw costs one compare. Our passes save and restore c255 with the
+// rest of the game's state (core::PassState), so they don't change whose value is in it.
+static bool g_gameWroteC255 = false; // the game has written c255 since the last Reset: draws check whose value it holds
+static bool g_gameOwnsC255 = false;  // c255 holds the game's value (then not g_c255: g_c255Known is false)
+static float g_gameC255[4];          // the game's value, while c255 holds ours
+// Every vertex shader the game made through the hooks: does it read the game's c255?
+static SRWLOCK g_vsReadsLock = SRWLOCK_INIT;
+static std::unordered_map<IDirect3DVertexShader9*, bool> g_vsReads;
+static IDirect3DVertexShader9* g_curVs; // the game's bound vertex shader
+static int g_curVsReads = -1;          // ... reads the game's c255 (-1: not looked up yet)
+
+// Called on the game's loading threads too.
+void Taa_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode)
+{
+	if (!vs || !g_enabled)
+		return;
+	bool reads = VsJitter_ReadsJitterReg(gameCode);
+	AcquireSRWLockExclusive(&g_vsReadsLock);
+	g_vsReads[vs] = reads; // the address may have belonged to a released shader
+	ReleaseSRWLockExclusive(&g_vsReadsLock);
+}
+
+static bool ReadsGameC255(IDirect3DVertexShader9* vs)
+{
+	if (!vs)
+		return false; // fixed function
+	AcquireSRWLockShared(&g_vsReadsLock);
+	auto it = g_vsReads.find(vs);
+	int known = it == g_vsReads.end() ? -1 : it->second ? 1 : 0;
+	ReleaseSRWLockShared(&g_vsReadsLock);
+	if (known >= 0)
+		return known != 0;
+	// Made before the hooks were in place, so never rewritten: its code is the game's.
+	bool reads = false;
+	UINT size = 0;
+	if (SUCCEEDED(vs->GetFunction(nullptr, &size)) && size >= 4)
+	{
+		std::vector<DWORD> code(size / 4 + 1, 0x0000FFFF);
+		reads = SUCCEEDED(vs->GetFunction(code.data(), &size)) && VsJitter_ReadsJitterReg(code.data());
+	}
+	AcquireSRWLockExclusive(&g_vsReadsLock);
+	g_vsReads[vs] = reads;
+	ReleaseSRWLockExclusive(&g_vsReadsLock);
+	return reads;
+}
+
+void Taa_AfterSetVertexShader(IDirect3DVertexShader9* vs)
+{
+	g_curVs = vs;
+	g_curVsReads = -1; // looked up at a draw, and only once the game has written c255
+}
+
+void Taa_AfterVertexConstants(IDirect3DDevice9*, UINT start, UINT count)
+{
+	if (start > (UINT)kJitterReg || start + count <= (UINT)kJitterReg)
+		return;
+	g_gameOwnsC255 = true; // it went through: ours goes back in before the next jittered draw
+	g_c255Known = false;
+	if (!g_gameWroteC255)
+	{
+		g_gameWroteC255 = true;
+		static bool logged = false;
+		if (!logged)
+		{
+			logged = true;
+			LogInfo("TAA: the game writes vertex shader constant c255 (c%u-c%u); its shaders that read it get its value, the "
+					"jittered ones the jitter (logged once).",
+				start, start + count - 1);
+		}
+	}
+}
+
+void Taa_BeforeGameDraw(IDirect3DDevice9* dev)
+{
+	if (!g_gameWroteC255)
+		return;
+	if (g_curVsReads < 0)
+		g_curVsReads = ReadsGameC255(g_curVs) ? 1 : 0;
+	if ((g_curVsReads != 0) == g_gameOwnsC255)
+		return;
+	if (g_curVsReads)
+	{
+		D.SetVertexShaderConstantF(dev, kJitterReg, g_gameC255, 1);
+		g_gameOwnsC255 = true;
+		g_c255Known = false;
+		return;
+	}
+	// The game's value is still in c255 (nothing of ours wrote it since): keep it for its shaders.
+	if (FAILED(dev->GetVertexShaderConstantF(kJitterReg, g_gameC255, 1)))
+	{
+		memset(g_gameC255, 0, sizeof(g_gameC255)); // a pure device: they get 0
+		static bool warned = false;
+		if (!warned)
+		{
+			warned = true;
+			LogWarn("TAA: c255 can't be read back (pure device); the game's shaders that read it get 0 after a jittered draw (logged once).");
+		}
+	}
+	D.SetVertexShaderConstantF(dev, kJitterReg, g_c255, 1);
+	g_gameOwnsC255 = false;
+	g_c255Known = true;
+}
+
 static void SetC255(IDirect3DDevice9* dev, const float v[4])
 {
 	if (g_c255Known && memcmp(v, g_c255, sizeof(g_c255)) == 0)
 		return;
 	memcpy(g_c255, v, sizeof(g_c255));
+	if (g_gameOwnsC255)
+		return; // the game's value stays until a draw with a jittered shader (Taa_BeforeGameDraw)
 	g_c255Known = true;
 	D.SetVertexShaderConstantF(dev, kJitterReg, v, 1);
 }
@@ -354,17 +505,6 @@ DWORD Taa_SamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
 	return value;
 }
 
-void Taa_AfterVertexConstants(IDirect3DDevice9* dev, UINT start, UINT count)
-{
-	if (g_c255Known && start <= (UINT)kJitterReg && start + count > (UINT)kJitterReg)
-	{
-		g_c255Known = false; // the game wrote over it: put ours back
-		float v[4];
-		memcpy(v, g_c255, sizeof(v));
-		SetC255(dev, v);
-	}
-}
-
 // ---- Frame tracking ----------------------------------------------------------------------------
 
 static int SamplerSlot(DWORD stage)
@@ -383,9 +523,15 @@ void Taa_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 		return;
 	g_bound[slot] = tex;
 	if (g_sceneTex && tex == static_cast<IDirect3DBaseTexture9*>(g_sceneTex))
+	{
 		g_sceneBound |= 1u << slot;
+		g_sceneRead |= 1u << slot;
+	}
 	else
+	{
 		g_sceneBound &= ~(1u << slot);
+		g_sceneRead &= ~(1u << slot);
+	}
 }
 
 // The game's z/w target bound as render target 1 next to a scene colour target of the same size.
@@ -437,6 +583,7 @@ void Taa_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfa
 	for (int i = 0; i < 21; i++)
 		if (g_bound[i] == static_cast<IDirect3DBaseTexture9*>(tex))
 			g_sceneBound |= 1u << i;
+	g_sceneRead = 0; // only bindings from here on read this frame's scene
 	if (w != g_sceneW || h != g_sceneH)
 	{
 		D3DSURFACE_DESC c = {};
@@ -445,6 +592,9 @@ void Taa_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfa
 		g_sceneW = w;
 		g_sceneH = h;
 		g_historyValid = false;
+		// The depth prepass already drew this frame unjittered (its targets weren't the old size): no
+		// jitter until the next frame, or the two passes disagree.
+		g_jitterFrame = false;
 		UpdateJitter(dev);
 	}
 	// The other effects run between here and the resolve: tell them TAA resolves this frame.
@@ -458,7 +608,7 @@ void Taa_BeforeDraw(IDirect3DDevice9* dev)
 	if (!g_inScene || g_resolved)
 		return;
 	const core::SceneState& scene = core::Scene();
-	if (g_sceneBound && scene.rt0 != g_sceneSurf)
+	if (g_sceneRead && scene.rt0 != g_sceneSurf)
 		Resolve(dev);
 	else if (!g_camOk && scene.rt0 == g_sceneSurf && scene.rt1 == g_depthSurf)
 		g_camOk = scene.camera.ok; // set by the first draw into the scene targets with the camera matrices
@@ -494,7 +644,7 @@ void Taa_OnPresent(IDirect3DDevice9* dev)
 	g_sceneSurf = nullptr;
 	g_sceneTex = nullptr;
 	g_depthSurf = nullptr;
-	g_sceneBound = 0;
+	g_sceneBound = g_sceneRead = 0;
 	g_camOk = false;
 	UpdateJitter(dev); // the back buffer is bound now: off until the next scene target
 }
@@ -524,14 +674,31 @@ void Taa_OnLostDevice()
 	g_sceneSurf = nullptr;
 	g_sceneTex = nullptr;
 	g_depthSurf = nullptr;
-	g_sceneBound = 0;
+	g_sceneBound = g_sceneRead = 0;
 	memset(g_bound, 0, sizeof(g_bound));
 	g_jitterFrame = false;
 	g_jitterOn = false;
-	g_c255Known = false; // Reset sets all constants to 0
+	g_c255Known = false; // Reset sets all constants to 0 and unbinds the shaders
+	g_gameWroteC255 = g_gameOwnsC255 = false;
+	memset(g_gameC255, 0, sizeof(g_gameC255));
+	g_curVs = nullptr;
+	g_curVsReads = -1;
 	memset(g_gameBias, 0, sizeof(g_gameBias));
 	g_camOk = g_prevCam.ok = false;
 	g_sceneW = g_sceneH = 0;
+}
+
+void Taa_OnDeviceDestroyed()
+{
+	Taa_OnLostDevice();
+	// Made again on the new device; the game makes its vertex shaders again too.
+	core::ReleaseObject(g_vsFull);
+	core::ReleaseObject(g_psResolve);
+	core::ReleaseObject(g_psOutput);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
+	AcquireSRWLockExclusive(&g_vsReadsLock);
+	g_vsReads.clear();
+	ReleaseSRWLockExclusive(&g_vsReadsLock);
 }
 
 // ---- The passes --------------------------------------------------------------------------------
@@ -564,7 +731,7 @@ static void Resolve(IDirect3DDevice9* dev)
 	g_state.Save(dev);
 	core::GpuTimer_Begin(dev, core::GT_TAA);
 	g_state.BeginPasses(dev, g_decl, g_vsFull);
-	for (DWORD s = 0; s < 4; s++)
+	for (DWORD s = 0; s < 5; s++)
 	{
 		core::SetSamplerClamp(dev, s, s == 1 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
 		D.SetSamplerState(dev, s, D3DSAMP_MIPMAPLODBIAS, 0); // not through the hook (it adds our mip bias)
@@ -576,7 +743,9 @@ static void Resolve(IDirect3DDevice9* dev)
 	const int cur = g_histIndex, prev = cur ^ 1;
 	const float W = (float)g_sceneW, H = (float)g_sceneH;
 	const float jx = g_jitterFrame ? g_jitterPx[0] : 0.0f, jy = g_jitterFrame ? g_jitterPx[1] : 0.0f;
-	const float c[10][4] = {
+	// The water's mask, if the water drew into it this frame (core/scene.h).
+	IDirect3DTexture9* waterMask = core::Scene().waterMask;
+	const float c[12][4] = {
 		{ W, H, 1.0f / W, 1.0f / H },
 		{ jx, jy, valid ? 1.0f : 0.0f, (float)g_debugView },
 		{ reproj[0][0], reproj[0][1], reproj[0][2], reproj[0][3] },
@@ -587,8 +756,10 @@ static void Resolve(IDirect3DDevice9* dev)
 		{ (float)cam.P02, (float)cam.P12, 0, 0 },
 		{ 1.0f - g_feedback, 1.0f - g_motionFeedback, g_motionPixels, g_depthTolerance },
 		{ g_sharpness, g_clipGamma, kHdrCompression, kDistrust },
+		{ g_waterResponse, waterMask ? 1.0f : 0.0f, 0, 0 },
+		{ g_motionSharpness, g_sharpEdgeHistory ? 1.0f : 0.0f, g_sharpenOvershoot, 0 },
 	};
-	dev->SetPixelShaderConstantF(0, &c[0][0], 10);
+	dev->SetPixelShaderConstantF(0, &c[0][0], 12);
 
 	// Resolve: scene + previous history -> new history.
 	core::SetTarget(dev, g_hist[cur].surf, g_sceneW, g_sceneH);
@@ -596,6 +767,7 @@ static void Resolve(IDirect3DDevice9* dev)
 	D.SetTexture(dev, 1, g_hist[prev].tex);
 	D.SetTexture(dev, 2, depthTex);
 	D.SetTexture(dev, 3, g_hist[prev].tex);
+	D.SetTexture(dev, 4, waterMask);
 	dev->SetPixelShader(g_psResolve);
 	core::DrawFullscreen(dev);
 
@@ -605,6 +777,12 @@ static void Resolve(IDirect3DDevice9* dev)
 	D.SetTexture(dev, 1, g_hist[cur].tex);
 	D.SetTexture(dev, 2, nullptr);
 	D.SetTexture(dev, 3, nullptr);
+	D.SetTexture(dev, 4, nullptr);
+	// Nor anywhere else the game left the scene colour bound: it's the target now. (The state block
+	// binds it again afterwards.)
+	for (int i = 4; i < 21; i++)
+		if (g_sceneBound & (1u << i))
+			D.SetTexture(dev, i < 16 ? (DWORD)i : D3DDMAPSAMPLER + (DWORD)(i - 16), nullptr);
 	D.SetSamplerState(dev, 1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
 	D.SetSamplerState(dev, 1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
 	dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
@@ -615,7 +793,8 @@ static void Resolve(IDirect3DDevice9* dev)
 	g_state.Restore(dev);
 	if (depthTex)
 		depthTex->Release();
-	// The state block put back c255 and the sampler biases as they were when captured.
+	// The state block put back c255 (the game's value or ours, as before) and the sampler biases as
+	// they were when captured.
 	g_c255Known = false;
 	g_jitterOn = true;
 	UpdateJitter(dev);

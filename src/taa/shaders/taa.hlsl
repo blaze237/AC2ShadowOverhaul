@@ -13,6 +13,12 @@
 // corresponds to NDC (2p / size - 1, 1 - 2p / size). "Jitter o" means the rendered image is the
 // unjittered image moved by o pixels (x right, y down): pixel q shows the scene at q - o.
 //
+// Water: the water's mask (core/scene.h SceneState::waterMask) marks where the game's water was
+// drawn: r = coverage, g = r times the surface's view depth. The waves change every frame, so the
+// usual long average flattens their bends of the reflection: on water this frame weighs at least
+// c_Water.x. The water isn't in the z/w target either, so its surface depth from the mask stands in
+// for the z/w there (what's under it otherwise: the canal bed, or the sky in the lagoon).
+//
 // History texture: rgb = colour, compressed (c / (1 + k luma)) so very bright pixels can't dominate
 // the blend or ring in the bicubic fetch; a = the pixel's linear depth (metres), to detect surfaces
 // that were hidden in the previous frame.
@@ -27,11 +33,14 @@ float4 c_Proj    : register(c6); // A, B (z/w = A + B / z), P00, P11
 float4 c_Proj2   : register(c7); // P02, P12 (off-centre projection), 0, 0
 float4 c_Params  : register(c8); // current weight when still, current weight in fast motion, motion (px) for that, depth tolerance
 float4 c_Params2 : register(c9); // sharpness, clip box size (standard deviations), HDR compression k, distrust threshold
+float4 c_Water   : register(c10); // this frame's least weight on water (0-1), the water mask is bound (0/1), 0, 0
+float4 c_Params3 : register(c11); // motion sharpness (0-1), candidate A fetched Catmull-Rom (0/1), sharpen overshoot (0-1), 0
 
 sampler2D s_Scene     : register(s0); // the game's scene colour (point)
 sampler2D s_History   : register(s1); // previous history (bilinear) / the new history in the output pass (point)
 sampler2D s_Depth     : register(s2); // the game's z/w (point)
 sampler2D s_HistPoint : register(s3); // previous history (point): depth in alpha
+sampler2D s_Water     : register(s4); // the water's mask (point): coverage, coverage * view depth
 
 // tests/taa_warp_test.cpp runs these shaders on D3D11 (WARP), where the pixel position is the
 // pixel centre (x + 0.5) rather than D3D9's integer VPOS.
@@ -140,11 +149,18 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 	// This frame around p: 9 colours (YCoCg) and depths.
 	float3 col[9];
 	float zw[9];
+	float water = 0;
 	[unroll] for (int k = 0; k < 9; k++)
 	{
 		float2 uv = PixUV(p + float2(k % 3 - 1, k / 3 - 1));
 		col[k] = ToYCoCg(Compress(Sane(tex2Dlod(s_Scene, float4(uv, 0, 0)).rgb)));
 		zw[k] = tex2Dlod(s_Depth, float4(uv, 0, 0)).x;
+		// The water's surface where it covers most of the pixel (z/w = A + B / z).
+		float2 wm = tex2Dlod(s_Water, float4(uv, 0, 0)).rg * c_Water.y;
+		if (wm.x > 0.5 && wm.y > 0.0)
+			zw[k] = c_Proj.x + c_Proj.y * wm.x / wm.y;
+		if (k == 4)
+			water = saturate(wm.x);
 	}
 	float3 centre = col[4];
 	float zHere = LinearZ(zw[4]);
@@ -205,18 +221,23 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 		HistoryDepthMatches(pxA, herePrev.z, herePrev.z);
 	bool okC = valid && HistoryDepthMatches(p, zLo, zHi);
 	float3 histB = ToYCoCg(Sane(SampleHistory(pxB)));
-	float3 histA = ToYCoCg(Sane(tex2Dlod(s_History, float4(PixUV(pxA), 0, 0)).rgb));
+	// A is bilinear by default ([TAA] SharpEdgeHistory=0): in the WARP tests Catmull-Rom kept 2-3%
+	// more detail beside the edges of nearer things but came out 1-2% further from the reference.
+	float3 histA = c_Params3.y > 0 ? SampleHistory(pxA) : tex2Dlod(s_History, float4(PixUV(pxA), 0, 0)).rgb;
+	histA = ToYCoCg(Sane(histA));
 	float3 histC = ToYCoCg(Sane(tex2Dlod(s_HistPoint, float4(PixUV(p), 0, 0)).rgb));
 	float dB = okB ? length(histB - filtered) : 1e6;
 	float dA = okA ? length(histA - filtered) : 1e6;
 	float dC = okC ? length(histC - filtered) : 1e6;
 	float3 hist = histB;
 	float2 motion = motionB;
+	float2 histPx = pxB;
 	float dCam = dB;
 	if (dA < dB)
 	{
 		hist = histA;
 		motion = motionA;
+		histPx = pxA;
 		dCam = dA;
 	}
 	float which = dCam < 1e6 ? 1 : 0; // debug: 1 = camera motion (B or A), 2 = moved with the camera (C), 0 = none
@@ -240,6 +261,14 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 		float distrust = saturate((length(hist - filtered) / contrast - c_Params2.w) / (1.0 - c_Params2.w)) * saturate(speed * 2.0);
 		hist = ClipToBox(hist, boxLo, boxHi);
 		float alpha = lerp(c_Params.x, c_Params.y, saturate(speed / c_Params.z));
+		// Every resample between texel centres softens the history a little, and the history carries
+		// many frames' worth: under slow, steady camera motion that compounds into a visible blur. The
+		// further between texel centres this fetch lands, the more this frame counts (none on a
+		// still camera, whose history lands on the centres).
+		float2 between = abs(frac(histPx + 0.5) - 0.5) * 2.0; // 0 at a texel centre, 1 midway, per axis
+		float resampleBlur = which == 1 ? 1.0 - (1.0 - between.x) * (1.0 - between.y) : 0.0;
+		alpha = lerp(alpha, max(alpha, 0.5), c_Params3.x * resampleBlur);
+		alpha = lerp(alpha, max(alpha, c_Water.x), water);
 		result = lerp(lerp(hist, centre, alpha), filtered, distrust);
 	}
 	else
@@ -250,19 +279,26 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 		rgb = Compress(which == 1 ? float3(0, 0.6, 0) : which == 2 ? float3(0, 0.2, 1.0) : float3(1.0, 0, 0)) * 0.5 + rgb * 0.5;
 	else if (c_Jitter.w == 2)
 		rgb = Compress(float3(saturate(abs(motion) / 32.0), 0));
+	else if (c_Jitter.w == 3)
+		rgb = Compress(float3(0, water, water)) * 0.5 + rgb * 0.5; // the water mask: cyan
 #ifdef TAA_D3D11
-	else if (c_Jitter.w == 3) // tests: raw values
+	else if (c_Jitter.w == 13) // tests: raw values
 		rgb = float3(motion, which);
-	else if (c_Jitter.w == 4)
+	else if (c_Jitter.w == 14)
 		rgb = SampleHistory(p);
-	else if (c_Jitter.w == 5)
+	else if (c_Jitter.w == 15)
 		rgb = FromYCoCg(centre);
 #endif
 	return float4(rgb, zHere);
 }
 
 // Writes the new history into the scene colour (colour channels only: the game's alpha is kept),
-// with a sharpen limited to the neighbours' range so it can't ring.
+// sharpened (c_Params2.x). An unsharp mask on luma (no colour fringes), contrast-adaptive like AMD's
+// CAS: the gain is 2 x sharpness x sqrt(darkest / brightest luma of the 5 pixels), so it is full on
+// textures and gentle across strong edges, up to CAS's strongest at sharpness 2. The result may
+// leave the range of the pixel and its 4 neighbours by at most c_Params3.z times that range: 0 =
+// never (no halos at all, but little visible effect: a sharpen mostly makes a detail brighter or
+// darker than its surroundings), higher = punchier, with faint halos.
 float4 PS_Output(VPOS_T vpos : VPOS) : COLOR0
 {
 	float2 p = PIXEL(vpos);
@@ -275,7 +311,14 @@ float4 PS_Output(VPOS_T vpos : VPOS) : COLOR0
 		float3 e = tex2Dlod(s_History, float4(PixUV(p + float2(1, 0)), 0, 0)).rgb;
 		float3 w = tex2Dlod(s_History, float4(PixUV(p + float2(-1, 0)), 0, 0)).rgb;
 		float3 lo = min(c, min(min(n, so), min(e, w))), hi = max(c, max(max(n, so), max(e, w)));
-		c = clamp(c + (c - 0.25 * (n + so + e + w)) * s, lo, hi);
+		float lc = Luma(c), ln = Luma(n), ls = Luma(so), le = Luma(e), lw = Luma(w);
+		float lmin = max(min(lc, min(min(ln, ls), min(le, lw))), 0.0), lmax = max(lc, max(max(ln, ls), max(le, lw)));
+		// lmin / lmax: 1 on flat or gently varying areas, towards 0 across a strong edge.
+		float gain = 2.0 * s * sqrt(saturate(lmin / max(lmax, 1e-5)));
+		float3 margin = c_Params3.z * (hi - lo);
+		c = clamp(c + (lc - 0.25 * (ln + ls + le + lw)) * gain, lo - margin, hi + margin);
+		// Stays a valid compressed colour: not negative, and below what Expand can undo (1 / k).
+		c = clamp(c, 0.0, max(hi, 0.95 / c_Params2.z));
 	}
 	return float4(Expand(c), 1.0);
 }

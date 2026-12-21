@@ -11,7 +11,8 @@ namespace
 {
 enum
 {
-	OP_NOP = 0x00, OP_MOV = 0x01, OP_MAD = 0x04, OP_CALL = 0x19, OP_CALLNZ = 0x1A, OP_LOOP = 0x1B, OP_RET = 0x1C, OP_ENDLOOP = 0x1D,
+	OP_NOP = 0x00, OP_MOV = 0x01, OP_MAD = 0x04, OP_MUL = 0x05, OP_DP3 = 0x08, OP_DP4 = 0x09, OP_M4X4 = 0x14, OP_M3X2 = 0x18,
+	OP_CALL = 0x19, OP_CALLNZ = 0x1A, OP_LOOP = 0x1B, OP_RET = 0x1C, OP_ENDLOOP = 0x1D,
 	OP_LABEL = 0x1E, OP_DCL = 0x1F, OP_REP = 0x26, OP_ENDREP = 0x27, OP_IF = 0x28, OP_IFC = 0x29, OP_ELSE = 0x2A, OP_ENDIF = 0x2B,
 	OP_BREAK = 0x2C, OP_BREAKC = 0x2D, OP_DEFB = 0x2F, OP_DEFI = 0x30, OP_DEF = 0x51, OP_BREAKP = 0x60, OP_COMMENT = 0xFFFE,
 };
@@ -62,7 +63,69 @@ bool HasDst(const Inst& in)
 
 bool IsConstType(int t) { return t == REG_CONST || t == REG_CONST2 || t == REG_CONST3 || t == REG_CONST4; }
 
+// Splits vs_2_0+ bytecode into instructions (their lengths are in the tokens from 2.0 on); endPos =
+// the end token's index. False without an end token.
+bool Split(const DWORD* code, std::vector<Inst>& insts, size_t& endPos)
+{
+	for (size_t i = 1;;)
+	{
+		if (i >= kMaxTokens)
+			return false;
+		DWORD tok = code[i];
+		if (tok == kEnd)
+		{
+			endPos = i;
+			return true;
+		}
+		Inst in;
+		in.pos = i;
+		in.op = (int)(tok & 0xFFFF);
+		in.len = in.op == OP_COMMENT ? ((tok >> 16) & 0x7FFF) : ((tok >> 24) & 0xF);
+		insts.push_back(in);
+		i += 1 + in.len;
+	}
+}
+
 } // namespace
+
+bool VsJitter_ReadsJitterReg(const DWORD* code)
+{
+	if (!code || (code[0] & 0xFFFF0000) != 0xFFFE0000)
+		return false;
+	std::vector<Inst> insts;
+	size_t endPos = 0;
+	if (((code[0] >> 8) & 0xFF) < 2 || !Split(code, insts, endPos))
+		return true; // can't tell
+	core::ConstantTable table;
+	const bool haveCtab = core::ReadConstantTable(code, table, kMaxTokens);
+	for (const core::ShaderConstant& v : table.constants)
+		if (v.set == core::RS_FLOAT4 && v.reg <= kJitterReg && v.reg + v.count > kJitterReg)
+			return true;
+	bool defined = false, read = false;
+	for (const Inst& in : insts)
+	{
+		if (in.op == OP_COMMENT || in.op == OP_DCL)
+			continue;
+		if (in.op == OP_DEF || in.op == OP_DEFI || in.op == OP_DEFB)
+		{
+			if (in.len >= 1 && RegType(code[in.pos + 1]) == REG_CONST && RegNum(code[in.pos + 1]) == kJitterReg)
+				defined = true;
+			continue;
+		}
+		for (size_t p = 1; p <= in.len; p++)
+		{
+			DWORD t = code[in.pos + p];
+			if (!(t & 0x80000000u))
+				continue;
+			int type = RegType(t);
+			if (type == REG_CONST && RegNum(t) == kJitterReg)
+				read = true;
+			if (IsConstType(type) && Relative(t) && !haveCtab)
+				read = true; // an array that may reach it, and no table to say how far
+		}
+	}
+	return read && !defined; // a def'd c255 is the shader's own, whatever the device holds
+}
 
 bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason)
 {
@@ -77,23 +140,8 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 	// Split into instructions.
 	std::vector<Inst> insts;
 	size_t endPos = 0;
-	for (size_t i = 1;;)
-	{
-		if (i >= kMaxTokens)
-			return reason = "no end token", false;
-		DWORD tok = code[i];
-		if (tok == kEnd)
-		{
-			endPos = i;
-			break;
-		}
-		Inst in;
-		in.pos = i;
-		in.op = (int)(tok & 0xFFFF);
-		in.len = in.op == OP_COMMENT ? ((tok >> 16) & 0x7FFF) : ((tok >> 24) & 0xF);
-		insts.push_back(in);
-		i += 1 + in.len;
-	}
+	if (!Split(code, insts, endPos))
+		return reason = "no end token", false;
 
 	// Constant table: the float registers it names.
 	core::ConstantTable table;
@@ -117,13 +165,18 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 	{
 		if (in.op == OP_COMMENT)
 			continue;
-		if (in.op == OP_DCL && in.len >= 2 && major >= 3)
+		if (in.op == OP_DCL)
 		{
-			DWORD usage = code[in.pos + 1], reg = code[in.pos + 2];
-			if (RegType(reg) == REG_OUTPUT && (usage & 0x1F) == 0 /* D3DDECLUSAGE_POSITION */ && ((usage >> 16) & 0xF) == 0)
+			// In every version: its usage token isn't a register (read as one it looks like a temp,
+			// r5 for TEXCOORD, r11 for FOG). Only vs_3_0 declares its outputs.
+			if (in.len >= 2 && major >= 3)
 			{
-				info.posType = REG_OUTPUT;
-				info.posReg = RegNum(reg);
+				DWORD usage = code[in.pos + 1], reg = code[in.pos + 2];
+				if (RegType(reg) == REG_OUTPUT && (usage & 0x1F) == 0 /* D3DDECLUSAGE_POSITION */ && ((usage >> 16) & 0xF) == 0)
+				{
+					info.posType = REG_OUTPUT;
+					info.posReg = RegNum(reg);
+				}
 			}
 			continue;
 		}
@@ -168,39 +221,81 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 	info.temp = temp;
 
 	// Does the position depend on a shader constant (anything the game sets, as opposed to def)?
+	// And does it go through a matrix transform? A full-screen or 2D pass may scale or offset its
+	// input by a constant (a half-texel offset, a viewport rectangle) without being geometry, and
+	// jittering it would shift the whole pass. A transform is a dp3/dp4/mNxM with a game constant,
+	// an indexed constant array (skinning), or HLSL's row-vector mul: one input component replicated
+	// (v.x, v.y...) times a constant row into a multi-component result.
 	// Flow-insensitive: a temp is tainted if any write to it reads a tainted value; two passes
 	// settle values carried around loops.
-	bool taint[32] = {}, posTainted = false, posWritten = false;
+	bool taint[32] = {}, xform[32] = {}, posTainted = false, posXform = false, posWritten = false;
 	for (int pass = 0; pass < 2; pass++)
 		for (const Inst& in : insts)
 		{
 			if (!HasDst(in))
 				continue;
-			bool t = false;
-			for (size_t p = 2; p <= in.len; p++)
+			// The sources, without the address register token that follows a relative one.
+			DWORD src[8];
+			int n = 0;
+			for (size_t p = 2; p <= in.len && n < 8; p++)
 			{
 				DWORD s = code[in.pos + p];
 				if (!(s & 0x80000000u))
 					continue;
-				int type = RegType(s);
-				if (IsConstType(type) && (Relative(s) || RegNum(s) >= 256 || !defined[RegNum(s)]))
+				src[n++] = s;
+				if (Relative(s))
+					p++;
+			}
+			bool t = false, x = false, constSide = false, replicated = false;
+			for (int k = 0; k < n; k++)
+			{
+				DWORD s = src[k];
+				int type = RegType(s), num = RegNum(s);
+				bool gameConst = IsConstType(type) && (Relative(s) || num >= 256 || !defined[num]);
+				if (gameConst)
 					t = true;
-				if (type == REG_TEMP && RegNum(s) < 32 && taint[RegNum(s)])
+				if (IsConstType(type) && Relative(s))
+					x = true; // an indexed constant array: bone or instance matrices
+				if (type == REG_TEMP && num < 32 && taint[num])
 					t = true;
+				if (type == REG_TEMP && num < 32 && xform[num])
+					x = true;
+				if (k < 2)
+				{
+					if (gameConst || (type == REG_TEMP && num < 32 && taint[num]))
+						constSide = true;
+					const int swz = (int)((s >> 16) & 0xFF);
+					if ((type == REG_INPUT || type == REG_TEMP) && (swz == 0x00 || swz == 0x55 || swz == 0xAA || swz == 0xFF))
+						replicated = true;
+				}
 			}
 			DWORD d = code[in.pos + 1];
-			if (RegType(d) == REG_TEMP && RegNum(d) < 32 && t)
-				taint[RegNum(d)] = true;
+			const int mask = (int)((d >> 16) & 0xF);
+			const bool multi = (mask & (mask - 1)) != 0;
+			if (t && ((in.op >= OP_DP3 && in.op <= OP_DP4) || (in.op >= OP_M4X4 && in.op <= OP_M3X2)))
+				x = true;
+			if ((in.op == OP_MUL || in.op == OP_MAD) && constSide && replicated && multi)
+				x = true;
+			if (RegType(d) == REG_TEMP && RegNum(d) < 32)
+			{
+				if (t)
+					taint[RegNum(d)] = true;
+				if (x)
+					xform[RegNum(d)] = true;
+			}
 			if (RegType(d) == info.posType && RegNum(d) == info.posReg)
 			{
 				posWritten = true;
 				posTainted = posTainted || t;
+				posXform = posXform || x;
 			}
 		}
 	if (!posWritten)
 		return reason = "position never written", false;
 	if (!posTainted)
 		return reason = "position does not depend on the game's constants (full-screen pass)", false;
+	if (!posXform)
+		return reason = "position only scaled or offset by constants, no matrix transform (full-screen or 2D pass)", false;
 
 	// End of main: the first label starts the subroutines; main then ends with a ret.
 	size_t mainEnd = endPos; // token index to insert before

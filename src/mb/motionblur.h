@@ -7,7 +7,9 @@
 // colour along it. Only the camera's motion blurs: the game has no motion vectors for its
 // characters. A figure the camera follows moves with the camera, so it shouldn't blur at all, but
 // the reprojection takes it for part of the still world: the blur fades out over the first few
-// metres of depth (the near fade), where Ezio and those beside him are.
+// metres of depth (the near fade), where Ezio and those beside him are. On horseback the camera sits
+// further back and the horse fills more of the near metres, so riding has its own near fade
+// (core/riding.h tells the two apart); the fade eases from one to the other over half a second.
 //
 // It runs on its own; with TAA it blurs TAA's resolved image (TAA's history stays sharp). Nothing
 // runs while the camera stands still. The menu is opened from the main menu (mb/menu.cpp).
@@ -37,6 +39,9 @@ struct MbSettings
 	// nearer than nearStart, all of it from nearEnd on, a smooth step between.
 	float nearStart;
 	float nearEnd;  // at least nearStart (equal: a hard step; both 0: no fade)
+	// The same on horseback.
+	float horseStart;
+	float horseEnd; // at least horseStart
 };
 MbSettings Mb_GetSettings();
 void Mb_SetSettings(const MbSettings& s); // clamps
@@ -48,5 +53,6 @@ void Mb_BeforeDraw(IDirect3DDevice9* dev);                              // the s
 void Mb_BeforeCopyFrom(IDirect3DDevice9* dev, IDirect3DSurface9* src); // StretchRect / GetRenderTargetData source
 void Mb_OnPresent(IDirect3DDevice9* dev);
 void Mb_OnLostDevice(); // before Reset
+void Mb_OnDeviceDestroyed(); // the game made a new device: also releases our shaders
 
 } // namespace mb

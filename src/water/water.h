@@ -21,6 +21,8 @@
 //    game's shadow map and cloud shadows; foam where the water meets walls and steps; the game's fog.
 // Everything the swap changes is put back after the draw (a recorded state block), so the game's
 // next draws see the state they expect.
+// While TAA runs, the swapped draws also mark TAA's water mask (render target 1; core/scene.h
+// SceneState::waterMask), so TAA averages fewer frames there and the moving waves don't go flat.
 //
 // It needs the game's z/w target and scene colour, so not with the game's MSAA, and readable
 // constants (not a pure device). The menu is opened from the main menu (water/menu.cpp).
@@ -50,9 +52,15 @@ struct WaterSettings
 	float saturation;   // of the water's colour (0 = grey, 1 = the game's, up to 4)
 	float brightness;   // of the water's colour (0.01-4, 1 = the game's)
 	float ssr;          // screen-space reflections over the game's planar one: 0 = off, else strength (0..1)
-	float distortionFade; // metres: the waves' bend of refraction and reflections fades to none by here
+	bool distortionFades; // false: the waves' bend never fades with distance
+	float distortionFade; // metres: the waves' bend of refraction and reflections fades to none by here (when distortionFades)
 	float reflectionStrength; // the reflection's share (Fresnel) times this (0-2)
 	float waveFresnel;    // 0: the Fresnel of the calm surface everywhere; 1: of each wave's slope (patches at grazing angles)
+	// waveFresnel is the value at 0 m; with waveFresnelCurve > 0 it changes to waveFresnelFar by
+	// waveFresnelDistance (and stays there beyond), along (distance / waveFresnelDistance)^curve.
+	float waveFresnelFar;      // 0-1
+	float waveFresnelDistance; // metres
+	float waveFresnelCurve;    // 0: off (waveFresnel everywhere); 1 linear; more stays near waveFresnel longer (0.25-8)
 	int debugView;      // 0 off, 1 normals, 2 depths and foam, 3 under the surface, 4 reflection + glints, 5 SSR hits
 };
 
@@ -84,5 +92,6 @@ void Water_BeforeDraw(IDirect3DDevice9* dev); // a water draw: the wave tiles, t
 void Water_AfterDraw(IDirect3DDevice9* dev);  // puts back what the swap changed
 void Water_OnPresent(IDirect3DDevice9* dev);
 void Water_OnLostDevice(); // before Reset
+void Water_OnDeviceDestroyed(); // the game made a new device: also releases our shaders
 
 } // namespace water

@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static volatile LONG g_crashCount = 0;
 static uintptr_t g_gameBase = 0, g_gameEnd = 0;
 
 static void DescribeAddress(uintptr_t a, char* out, size_t n)
@@ -77,23 +76,40 @@ void LogMemoryState(const char* when)
 		(unsigned)(largestFree >> 20), (unsigned)(ms.ullAvailPhys >> 20));
 }
 
-// Return addresses on the stack (heuristic: any dword pointing into executable code).
-static void LogStack(uintptr_t esp)
+// The stack between esp and the top of the thread's stack: how far from esp it can be read,
+// going by the page protections (never past top), so the walk can't fault on a guard page or
+// past the end of the stack.
+static uintptr_t ReadableEnd(uintptr_t from, uintptr_t top)
 {
+	uintptr_t a = from;
+	MEMORY_BASIC_INFORMATION mbi;
+	while (a < top && VirtualQuery((void*)a, &mbi, sizeof(mbi)))
+	{
+		const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+			PAGE_EXECUTE_WRITECOPY;
+		if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & readable))
+			break;
+		uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+		if (next <= a)
+			break;
+		a = next;
+	}
+	return a < top ? a : top;
+}
+
+// Return addresses on the stack (heuristic: any dword pointing into executable code). top is
+// the top (StackBase) of the thread's stack; only readable memory between esp and top is read.
+static void LogStack(uintptr_t esp, uintptr_t top)
+{
+	if (!esp || esp >= top)
+		return;
+	esp &= ~(uintptr_t)3;
+	const uintptr_t end = ReadableEnd(esp, top - esp > 4096 ? esp + 4096 : top);
 	char line[1024];
 	int len = 0, found = 0;
-	const uintptr_t* sp = (const uintptr_t*)esp;
-	for (int i = 0; i < 1024 && found < 24; i++)
+	for (uintptr_t p = esp; p + sizeof(uintptr_t) <= end && found < 24; p += sizeof(uintptr_t))
 	{
-		uintptr_t v;
-		__try
-		{
-			v = sp[i];
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
-			break;
-		}
+		uintptr_t v = *(const uintptr_t*)p;
 		if (v < 0x10000 || !IsCode(v))
 			continue;
 		char d[160];
@@ -109,7 +125,130 @@ static void LogStack(uintptr_t esp)
 		LogWarn("  stack:%s", line);
 }
 
-static LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* e)
+static uintptr_t CurrentStackTop()
+{
+	return (uintptr_t)((NT_TIB*)NtCurrentTeb())->StackBase;
+}
+
+// A fault, copied out of the exception so it can be written up by the reporter thread.
+struct Fault
+{
+	DWORD code, tid, tick, nparams;
+	ULONG_PTR info[2];
+	uintptr_t addr;
+	DWORD eax, ebx, ecx, edx, esi, edi, ebp, esp;
+	uintptr_t stackTop; // the faulting thread's StackBase; 0: don't walk its stack
+	const char* kind;
+};
+
+static void Capture(Fault& f, EXCEPTION_POINTERS* e, const char* kind)
+{
+	const EXCEPTION_RECORD* r = e->ExceptionRecord;
+	const CONTEXT* c = e->ContextRecord;
+	f.code = r->ExceptionCode;
+	f.tid = GetCurrentThreadId();
+	f.tick = GetTickCount();
+	f.nparams = r->NumberParameters;
+	f.info[0] = r->NumberParameters >= 1 ? r->ExceptionInformation[0] : 0;
+	f.info[1] = r->NumberParameters >= 2 ? r->ExceptionInformation[1] : 0;
+	f.addr = (uintptr_t)r->ExceptionAddress;
+	f.eax = c->Eax, f.ebx = c->Ebx, f.ecx = c->Ecx, f.edx = c->Edx;
+	f.esi = c->Esi, f.edi = c->Edi, f.ebp = c->Ebp, f.esp = c->Esp;
+	f.stackTop = CurrentStackTop();
+	f.kind = kind;
+}
+
+static const char* CodeName(DWORD code)
+{
+	switch (code)
+	{
+	case EXCEPTION_ACCESS_VIOLATION: return "access violation";
+	case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
+	case EXCEPTION_PRIV_INSTRUCTION: return "privileged instruction";
+	case EXCEPTION_INT_DIVIDE_BY_ZERO: return "divide by zero";
+	case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
+	case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "array bounds exceeded";
+	case EXCEPTION_IN_PAGE_ERROR: return "in-page error";
+	case 0xE06D7363: return "C++ exception";
+	default: return "exception";
+	}
+}
+
+static void WriteReport(const Fault& f)
+{
+	char where[160];
+	DescribeAddress(f.addr, where, sizeof(where));
+	if (f.code == EXCEPTION_ACCESS_VIOLATION && f.nparams >= 2)
+		LogWarn("EXCEPTION 0x%08lX (access violation, %s %08X) at %s, thread %lu: %s", f.code,
+			f.info[0] == 0 ? "reading" : f.info[0] == 1 ? "writing" : "executing", (unsigned)f.info[1], where, f.tid, f.kind);
+	else
+		LogWarn("EXCEPTION 0x%08lX (%s) at %s, thread %lu: %s", f.code, CodeName(f.code), where, f.tid, f.kind);
+	LogWarn("  eax=%08lX ebx=%08lX ecx=%08lX edx=%08lX esi=%08lX edi=%08lX ebp=%08lX esp=%08lX", f.eax, f.ebx, f.ecx, f.edx, f.esi,
+		f.edi, f.ebp, f.esp);
+	if (f.stackTop)
+		LogStack(f.esp, f.stackTop);
+	LogMemoryState("at exception");
+}
+
+// Crash reports are written by a thread of our own, started with the log: the crashing thread
+// only copies the fault out and waits for it. Formatting on the crashing thread could fault
+// again, and after a stack overflow there is too little stack left to do it at all.
+static Fault g_report;
+static volatile LONG g_reportBusy = 0, g_reportCount = 0;
+static HANDLE g_reportReq, g_reportDone;
+static DWORD g_reporterTid = 0;
+static DWORD g_reportedTid = 0, g_reportedCode = 0; // the last fault reported, so it isn't reported twice
+static uintptr_t g_reportedAddr = 0;
+
+static DWORD WINAPI ReporterThread(void*)
+{
+	for (;;)
+	{
+		WaitForSingleObject(g_reportReq, INFINITE);
+		WriteReport(g_report);
+		SetEvent(g_reportDone);
+		InterlockedExchange(&g_reportBusy, 0);
+	}
+	return 0;
+}
+
+// From the crashing thread: kept to a few calls and no big locals. e: capture it from the
+// exception; otherwise f is an earlier capture.
+static void RequestReport(EXCEPTION_POINTERS* e, const Fault* f, const char* kind)
+{
+	// Never from the reporter itself (a fault while writing a report must not wait for itself
+	// or start another one).
+	if (!g_reportReq || GetCurrentThreadId() == g_reporterTid)
+		return;
+	if (e && GetCurrentThreadId() == g_reportedTid && (uintptr_t)e->ExceptionRecord->ExceptionAddress == g_reportedAddr &&
+		e->ExceptionRecord->ExceptionCode == g_reportedCode)
+		return; // a stack overflow reported first-chance, now reaching the crash filter
+	if (InterlockedCompareExchange(&g_reportBusy, 1, 0) != 0)
+		return; // another thread's crash is being written up
+	if (InterlockedIncrement(&g_reportCount) > 4)
+	{
+		InterlockedExchange(&g_reportBusy, 0);
+		return;
+	}
+	if (e)
+		Capture(g_report, e, kind);
+	else
+		g_report = *f;
+	g_reportedTid = g_report.tid, g_reportedAddr = g_report.addr, g_reportedCode = g_report.code;
+	ResetEvent(g_reportDone); // in case an earlier report finished after its wait timed out
+	SetEvent(g_reportReq);
+	// Bounded: if the reporter is stuck (e.g. on a lock the crashing thread holds), go on crashing.
+	WaitForSingleObject(g_reportDone, 3000);
+}
+
+// First-chance faults are common and mostly harmless (the game and overlays probe memory and
+// handle the fault themselves), so this only notes the latest one; nothing is logged. The full
+// report comes from the crash filter below, or, if the game ends the process from a handler of
+// its own without reaching that filter, from the exit hooks (as "last fault before exit").
+static Fault g_lastFault;
+static volatile LONG g_lastBusy = 0, g_lastValid = 0;
+
+static LONG CALLBACK FaultNote(EXCEPTION_POINTERS* e)
 {
 	DWORD code = e->ExceptionRecord->ExceptionCode;
 	switch (code)
@@ -121,36 +260,47 @@ static LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* e)
 	case EXCEPTION_STACK_OVERFLOW:
 	case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
 	case EXCEPTION_IN_PAGE_ERROR:
-	case 0xE06D7363: // C++ exception (std::bad_alloc etc.)
 		break;
 	default:
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
-	// First-chance: the game and overlays (e.g. UPlay's MessageBus.dll) throw and handle C++
-	// exceptions routinely, so those get a small budget of their own and can't use up the
-	// budget for real faults.
-	static volatile LONG cppCount = 0;
-	if (!LogEnabled() || InterlockedIncrement(code == 0xE06D7363 ? &cppCount : &g_crashCount) > (code == 0xE06D7363 ? 2 : 10))
+	if (GetCurrentThreadId() == g_reporterTid)
 		return EXCEPTION_CONTINUE_SEARCH;
-
-	CONTEXT* c = e->ContextRecord;
-	char where[160];
-	DescribeAddress((uintptr_t)e->ExceptionRecord->ExceptionAddress, where, sizeof(where));
-	if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
+	if (InterlockedCompareExchange(&g_lastBusy, 1, 0) == 0)
 	{
-		ULONG_PTR op = e->ExceptionRecord->ExceptionInformation[0];
-		LogWarn("EXCEPTION 0x%08lX (access violation, %s %08X) at %s", code, op == 0 ? "reading" : op == 1 ? "writing" : "executing",
-			(unsigned)e->ExceptionRecord->ExceptionInformation[1], where);
+		Capture(g_lastFault, e, "last fault before exit (may have been handled)");
+		g_lastFault.stackTop = 0; // the stack has moved on by the time this is written up
+		InterlockedExchange(&g_lastValid, 1);
+		InterlockedExchange(&g_lastBusy, 0);
 	}
-	else
+	// A stack overflow is reported now: the crash filter runs on what's left of the stack after
+	// Windows' own unhandled-exception code, and may not get to run at all.
+	if (code == EXCEPTION_STACK_OVERFLOW)
 	{
-		LogWarn("EXCEPTION 0x%08lX at %s%s", code, where, code == 0xE06D7363 ? " (C++ exception; usually handled, harmless)" : "");
+		InterlockedExchange(&g_lastValid, 0);
+		RequestReport(e, nullptr, "stack overflow (first chance; almost always fatal)");
 	}
-	LogWarn("  eax=%08lX ebx=%08lX ecx=%08lX edx=%08lX esi=%08lX edi=%08lX ebp=%08lX esp=%08lX", c->Eax, c->Ebx, c->Ecx, c->Edx,
-		c->Esi, c->Edi, c->Ebp, c->Esp);
-	LogStack(c->Esp);
-	LogMemoryState("at exception");
 	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The crash filter: Windows calls it only for an exception nothing else handled, i.e. a crash.
+// The game's own calls to SetUnhandledExceptionFilter are hooked so a filter it installs later
+// (e.g. a crash reporter) is chained behind this one instead of replacing it.
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* e)
+{
+	InterlockedExchange(&g_lastValid, 0);
+	RequestReport(e, nullptr, "unhandled (crash)");
+	return g_prevFilter ? g_prevFilter(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter_Hook(LPTOP_LEVEL_EXCEPTION_FILTER filter)
+{
+	LPTOP_LEVEL_EXCEPTION_FILTER old = g_prevFilter;
+	if (filter != CrashFilter)
+		g_prevFilter = filter;
+	return old;
 }
 
 // Logs the address space use whenever it moves by 64 MB, so a climb towards the 4 GB limit
@@ -189,8 +339,17 @@ static void LogExit(const char* what, uintptr_t ret, unsigned code)
 	LogWarn("%s(%u / 0x%X) called from %s", what, code, code, d);
 	uintptr_t here;
 	__asm mov here, esp
-	LogStack(here);
+	LogStack(here, CurrentStackTop());
 	LogMemoryState(what);
+	// A crash the game caught itself (its own handler ending the process without reaching the
+	// crash filter): the fault noted just before is most likely it.
+	if (InterlockedExchange(&g_lastValid, 0) && GetTickCount() - g_lastFault.tick < 10000 &&
+		InterlockedCompareExchange(&g_lastBusy, 1, 0) == 0)
+	{
+		Fault f = g_lastFault;
+		InterlockedExchange(&g_lastBusy, 0);
+		RequestReport(nullptr, &f, f.kind);
+	}
 }
 
 static void(WINAPI* g_origExitProcess)(UINT);
@@ -244,7 +403,6 @@ void CrashLog_Init()
 	auto dos = (IMAGE_DOS_HEADER*)g_gameBase;
 	auto nt = (IMAGE_NT_HEADERS*)(g_gameBase + dos->e_lfanew);
 	g_gameEnd = g_gameBase + nt->OptionalHeader.SizeOfImage;
-	AddVectoredExceptionHandler(1, CrashHandler);
 	LogMemoryState("startup");
 	MEMORYSTATUSEX ms = { sizeof(ms) };
 	GlobalMemoryStatusEx(&ms);
@@ -264,5 +422,18 @@ void CrashLog_Init()
 		HANDLE t = CreateThread(NULL, 0, MemoryWatchThread, NULL, 0, NULL);
 		if (t)
 			CloseHandle(t);
+
+		// Crash reports (see RequestReport). The crash filter does the reporting: a first-chance
+		// handler would also see every fault the game or an overlay handles itself.
+		g_reportReq = CreateEventA(NULL, FALSE, FALSE, NULL);
+		g_reportDone = CreateEventA(NULL, FALSE, FALSE, NULL);
+		t = g_reportReq && g_reportDone ? CreateThread(NULL, 0, ReporterThread, NULL, 0, &g_reporterTid) : NULL;
+		if (t)
+			CloseHandle(t);
+		else
+			g_reportReq = NULL; // no reporter: RequestReport does nothing
+		AddVectoredExceptionHandler(1, FaultNote);
+		g_prevFilter = SetUnhandledExceptionFilter(CrashFilter);
+		PatchImport(NULL, "KERNEL32.dll", "SetUnhandledExceptionFilter", (void*)SetUnhandledExceptionFilter_Hook);
 	}
 }

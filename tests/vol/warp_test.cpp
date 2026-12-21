@@ -16,6 +16,10 @@
 // Checks (printed PASS / FAIL): no NaNs; transmittance matches the analytic value for a uniform
 // fog; shadowed fog has less in-scatter than unshadowed and shows the shafts' stripes; the sky gets
 // screen-space shafts near the sun and none far from it; the composite is scene * T + light.
+// The march is cut short (steps by the ray's length, rising rays ending above the fog, stopping
+// once opaque; the CPU reference does the same): it takes at most 60% of the steps and is no further
+// from the converged fog than as many steps spent evenly on every ray (also in thick low fog, where
+// the early stop and the end above the fog come in).
 // Writes warp_<view>_*.png to look at.
 //
 // TAA:
@@ -783,22 +787,35 @@ static std::vector<float> FogRgb(const std::vector<float>& fog, bool transmittan
 // sunlight visibility traced against the actual boxes instead of looked up in the shadow atlas.
 // Differences come only from the atlas's texel size and the shader's float precision.
 
-static void Reference(UINT lx, UINT ly, const Settings& s, float out[4])
+// fullSteps > 0: that many steps over the whole ray, as the shader marched (with s.steps) before it
+// cut rays short (see below), for measuring what that costs. iterations: the steps marched.
+static void Reference(UINT lx, UINT ly, const Settings& s, float out[4], float fullSteps = 0, int* iterations = nullptr)
 {
+	const bool fullMarch = fullSteps > 0;
 	float fx = fminf((float)(lx * DIV + DIV / 2), (float)W - 1), fy = fminf((float)(ly * DIV + DIV / 2), (float)H - 1);
 	V3 dir = PixelDir(fx, fy), n;
 	float t;
 	float dist = Trace(g_eye, dir, t, n) ? t : s.maxDist;
 	float tEnd = fminf(dist, s.maxDist);
+	// As the shader: a rising ray ends where the fog is a thousandth of its base density (noise
+	// included), the step count follows the square root of the ray's length (at least 8), and the
+	// march stops once under 1% of the light behind gets through.
+	if (!fullMarch && dir.z > 0 && s.falloff > 0)
+	{
+		float zTop = s.base + logf(1000.0f * (1.0f + s.noiseAmount)) / s.falloff;
+		tEnd = fminf(tEnd, fmaxf((zTop - g_eye.z) / dir.z, 0.0f));
+	}
+	float steps = fullMarch ? fullSteps : tEnd > 0 ? fminf(fmaxf(ceilf(s.steps * sqrtf(tEnd / s.maxDist)), 8.0f), s.steps) : 0.0f;
 	float jitter = (float)fmod(52.9829189 * fmod(0.06711056 * lx + 0.00583715 * ly, 1.0), 1.0);
 	jitter = jitter + s.noise - floorf(jitter + s.noise);
 	float c = Dot(dir, g_sun), g = s.g;
 	float phase = (1 - g * g) / powf(fmaxf(1 + g * g - 2 * g * c, 1e-4f), 1.5f);
 	float T = 1;
 	V3 S = { 0, 0, 0 };
-	for (int i = 0; i < (int)s.steps; i++)
+	int i = 0;
+	for (; i < (int)steps; i++)
 	{
-		float x0 = i / s.steps, x1 = (i + 1) / s.steps;
+		float x0 = i / steps, x1 = (i + 1) / steps;
 		float t0 = tEnd * x0 * x0, t1 = tEnd * x1 * x1, ts = t0 + (t1 - t0) * jitter;
 		V3 P = g_eye + dir * ts;
 		float density = s.density * expf(-s.falloff * fmaxf(P.z - s.base, 0.0f));
@@ -822,7 +839,14 @@ static void Reference(UINT lx, UINT ly, const Settings& s, float out[4])
 		float st = expf(-density * (t1 - t0));
 		S = S + L * (T * (1 - st));
 		T *= st;
+		if (!fullMarch && T < 0.01f)
+		{
+			i++;
+			break;
+		}
 	}
+	if (iterations)
+		*iterations = i;
 	out[0] = S.x;
 	out[1] = S.y;
 	out[2] = S.z;
@@ -854,12 +878,61 @@ static void CheckAgainstReference(const Outputs& o, const Settings& s, const cha
 	Check(worstT < 0.01f, what, worstT, 0.01);
 }
 
+// The march cut short (steps by the ray's length, rising rays ending above the fog, stopping once
+// opaque) against marching all the steps over every ray, as the shader did before: the steps per
+// pixel over the whole view, and the in-scatter's error against the converged integral (2000 steps),
+// mean |error| / mean level over a sample of pixels. One frame's unblurred march is noisy either way
+// (the blur and TAA smooth it; after the blur these views' error is a fraction of a percent either
+// way, measured when the steps were cut): the short march is noisier than all the steps, but no more
+// so than spending the same number of steps evenly on every ray.
+static void CheckShortMarch(const Settings& s, const char* view)
+{
+	double iterations = 0;
+	for (UINT ly = 0; ly < LH; ly++)
+		for (UINT lx = 0; lx < LW; lx++)
+		{
+			float ref[4];
+			int it = 0;
+			Reference(lx, ly, s, ref, 0, &it);
+			iterations += it;
+		}
+	const double average = iterations / ((double)LW * LH);
+	double errShort = 0, errFull = 0, errSame = 0, level = 0;
+	for (UINT ly = 0; ly < LH; ly++)
+		for (UINT lx = 0; lx < LW; lx++)
+		{
+			if ((lx * 7 + ly * 13) % 97 != 0)
+				continue;
+			float shortRef[4], fullRef[4], sameRef[4], truth[4];
+			Reference(lx, ly, s, shortRef);
+			Reference(lx, ly, s, fullRef, s.steps);
+			Reference(lx, ly, s, sameRef, (float)ceil(average));
+			Reference(lx, ly, s, truth, 2000);
+			errShort += fabsf(shortRef[1] - truth[1]);
+			errFull += fabsf(fullRef[1] - truth[1]);
+			errSame += fabsf(sameRef[1] - truth[1]);
+			level += truth[1];
+		}
+	errShort /= level, errFull /= level, errSame /= level;
+	printf("%s: %.1f steps per pixel on average (all: %.0f); in-scatter error against the converged march: short %.4f, all the steps %.4f, "
+		   "%.0f steps on every ray %.4f\n",
+		view, average, (double)s.steps, errShort, errFull, ceil(average), errSame);
+	char what[160];
+	snprintf(what, sizeof(what), "%s: the march cut short takes at most 60%% of the steps (steps per pixel, all)", view);
+	Check(average < 0.6 * s.steps, what, average, s.steps);
+	snprintf(what, sizeof(what), "%s: ... and is no further from the converged fog than as many steps on every ray (error, theirs)", view);
+	Check(errShort < 1.05 * errSame && errShort < 0.1, what, errShort, errSame);
+}
+
 // Hashes of the street view's march, fog and composite, then the beams view's, with the noise
 // offset at 0, recorded from the shaders before the offset was added (src/vol/shaders/volumetrics.hlsl
-// of commit 7a64ec5): without TAA nothing may change, not one bit. (Recorded on WARP; a different
+// of commit 7a64ec5; the composite hashes re-recorded when the upsample started matching the march's pixel
+// and taking the nearest depth where no tap matches; all six re-recorded when the march started cutting rays
+// short - steps by the ray's length, rising rays ending above the fog, stopping once opaque - which
+// changes the march's samples): without TAA nothing may change, not one bit. (Recorded on WARP; a different
 // WARP version could round differently, in which case the shaders of that commit give the new numbers.)
-static const uint64_t kToday[6] = { 0xD230F5FE078380B3ull, 0x85A7B7098B73E03Dull, 0x32409D31E90E8CD1ull, 0x41C86D2BAFC8E453ull,
-	0xBC8C1D65F6B16501ull, 0x96915E45B808CEE9ull };
+static const uint64_t kToday[6] = { 0x9CC82BC3EB7FB4A5ull, 0x908E88C941475737ull, 0x347FD6AE8DA82362ull, 0x56E006BA879FB3CDull,
+	0x5D6694122DD5C052ull, 0xCE0C0BA56F4C8371ull };
 
 int main(int argc, char** argv)
 {
@@ -990,6 +1063,18 @@ int main(int argc, char** argv)
 	Settings s;
 	Outputs lit = RunView(s);
 	CheckAgainstReference(lit, s, "street");
+	CheckShortMarch(s, "street");
+	{
+		// Thick fog hugging the ground: rays turn opaque within the view (the march stops early) and
+		// rising rays leave the fog well short of the distance limit (they end there).
+		Settings th = s;
+		th.density = 0.03f;
+		th.falloff = 0.1f;
+		Outputs thick = RunView(th, true);
+		Check(!AnyNan(thick.march) && !AnyNan(thick.composite), "street, thick low fog: no NaN / Inf");
+		CheckAgainstReference(thick, th, "street, thick low fog");
+		CheckShortMarch(th, "street, thick low fog");
+	}
 	Settings ns = s;
 	ns.shadows = false;
 	Outputs unshadowed = RunView(ns);
@@ -1062,6 +1147,7 @@ int main(int argc, char** argv)
 	SetCamera(75.0f, 12.0f);
 	Outputs sun = RunView(s);
 	CheckAgainstReference(sun, s, "sun");
+	CheckShortMarch(s, "sun");
 	Settings so = s;
 	so.view = 3;
 	Outputs sunOnly = RunView(so);
@@ -1182,6 +1268,7 @@ int main(int argc, char** argv)
 	Settings d = s;
 	d.density = 0.0012f;
 	Outputs beams = RunView(d);
+	CheckShortMarch(d, "beams");
 	WritePngRgb("warp_beams_scene.png", beams.scene, W, H);
 	WritePngRgb("warp_beams_composite.png", beams.composite, W, H);
 	WritePngRgb("warp_beams_fog.png", FogRgb(beams.fog, false), LW, LH, 3.0f);

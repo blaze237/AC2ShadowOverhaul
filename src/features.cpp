@@ -326,6 +326,21 @@ void Fx_OnLostDevice()
 		water::Water_OnLostDevice();
 }
 
+void Fx_OnDeviceDestroyed()
+{
+	Fx_OnLostDevice(); // the menus' fonts are made again for the new device (core::TextFont)
+	if (g_gi)
+		ssgi::GI_OnDeviceDestroyed();
+	if (g_vol)
+		vol::Vol_OnDeviceDestroyed();
+	if (g_mb)
+		mb::Mb_OnDeviceDestroyed();
+	if (g_water)
+		water::Water_OnDeviceDestroyed();
+	if (g_taa)
+		taa::Taa_OnDeviceDestroyed();
+}
+
 void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp)
 {
 	NotePresentParams(pp);
@@ -460,6 +475,8 @@ void Fx_BeforeDraw(IDirect3DDevice9* dev)
 		mb::Mb_BeforeDraw(dev); // after TAA's resolve
 	if (g_water)
 		water::Water_BeforeDraw(dev); // last: the volumetrics may apply at this draw, and the scene copy must hold them
+	if (g_taa)
+		taa::Taa_BeforeGameDraw(dev); // after every pass: c255 as the game's draw needs it
 }
 
 void Fx_AfterDraw(IDirect3DDevice9* dev)
@@ -474,6 +491,8 @@ void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs)
 {
 	if (g_vol)
 		vol::Vol_AfterSetVertexShader(vs);
+	if (g_taa)
+		taa::Taa_AfterSetVertexShader(vs);
 }
 
 void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps)
@@ -498,6 +517,8 @@ void Fx_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode)
 {
 	if (vs && gameCode && g_vol)
 		vol::Vol_OnCreateVertexShader(vs, gameCode);
+	if (vs && gameCode && g_taa)
+		taa::Taa_OnCreateVertexShader(vs, gameCode);
 }
 
 static LONG g_giRewritten = 0, g_giSkipped = 0;

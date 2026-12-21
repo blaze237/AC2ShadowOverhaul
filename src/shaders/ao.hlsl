@@ -78,13 +78,35 @@ float4 VS_Fullscreen(float4 p : POSITION) : POSITION
 // steeply at glancing angles. An occluder found further along the ray shadows less, so the
 // shadow fades out towards `length` instead of ending in a hard edge.
 // Returns the light that gets through (1 = unshadowed).
+//
+// The bias, the lift and the facing test describe the surface the depth buffer holds, so they use
+// the normal from the depth (as core/shaders/geoprep.hlsl's DepthNormal: 4 more depth fetches)
+// rather than the shading normal GTAO gets from the prep: a normal map can tilt that one far
+// enough towards the camera (up to about 78 degrees off) that the bias shrinks and the ray finds
+// the surface itself (speckle, dark lines in low sun), or near the terminator starts the ray inside
+// it (the pixel goes fully dark). The prep's target has no free channel to carry both normals.
 
-float ContactShadow(float3 P, float3 N, float z, float noise)
+float3 DepthNormal(float2 px, float3 P)
+{
+	float3 pl = ViewPos(px - float2(1, 0), FetchZ(px - float2(1, 0)));
+	float3 pr = ViewPos(px + float2(1, 0), FetchZ(px + float2(1, 0)));
+	float3 pu = ViewPos(px - float2(0, 1), FetchZ(px - float2(0, 1)));
+	float3 pd = ViewPos(px + float2(0, 1), FetchZ(px + float2(0, 1)));
+	float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
+	float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
+	float3 N = normalize(cross(dx, dy));
+	return dot(N, P) > 0 ? -N : N;
+}
+
+float ContactShadow(float2 px, float3 P, float z, float noise)
 {
 	float len = c_Sun.w;
 	float3 L = c_Sun.xyz;
-	if (len <= 0 || dot(N, L) <= 0.02)
-		return 1; // off, or facing away from the sun (the game's own lighting already darkens it)
+	if (len <= 0)
+		return 1; // off
+	float3 N = DepthNormal(px, P);
+	if (dot(N, L) <= 0.02)
+		return 1; // facing away from the sun (the game's own lighting already darkens it)
 	float NdotV = saturate(dot(N, normalize(-P)));
 	float pixel = 2.0 * z * c_Full.w / c_Proj.w;  // metres per pixel at this distance
 	float slope = pixel / max(NdotV, 0.08);        // depth step per pixel on this surface
@@ -143,7 +165,7 @@ float4 PS_GTAO(VPOS_T vposIn : VPOS) : COLOR
 	float3 V = normalize(-P);
 
 	// The normal from the shared geometry prep (the same full-res pixel 2 x vpos, the same
-	// reconstruction this pass used to do itself). The position stays from the full-precision z/w
+	// reconstruction this pass used to do itself; for GTAO only, the contact shadows take the depth's). The position stays from the full-precision z/w
 	// target: the prep's half-float z is off by up to 1/2048 of the distance, which next to the
 	// full-precision depths of the samples would tilt the horizons on distant surfaces.
 	float3 N = tex2Dlod(s_Geo, float4((vpos + 0.5) * c_Half.zw, 0, 0)).xyz;
@@ -154,7 +176,7 @@ float4 PS_GTAO(VPOS_T vposIn : VPOS) : COLOR
 	float noiseA = frac(frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715)))) + c_Proj2.z);
 	float noiseB = frac(frac(52.9829189 * frac(dot(vpos + float2(17.0, 31.0), float2(0.06711056, 0.00583715)))) + c_Proj2.w);
 
-	float contact = ContactShadow(P, N, z, noiseB);
+	float contact = ContactShadow(px, P, z, noiseB);
 
 	float radiusPx = min(c_Params.x * c_Params.y / z, c_Params.z);
 	if (c_Params2.x <= 0 || radiusPx < 2.0)
@@ -288,15 +310,32 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 	float3 a11 = tex2Dlod(s_AO, float4(uv0 + c_Half.zw, 0, 0)).xyz;
 	float4 w = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y) + 0.01;
 	float4 dz = abs(float4(a00.y, a10.y, a01.y, a11.y) - z) / (0.05 * z);
-	w *= saturate(1.0 - dz) + 0.001;
-	float ao = dot(w, float4(a00.x, a10.x, a01.x, a11.x)) / dot(w, 1);
-	float contact = saturate(dot(w, float4(a00.z, a10.z, a01.z, a11.z)) / dot(w, 1));
+	float4 match = saturate(1.0 - dz);
+	float ao, contact;
+	[branch] if (dot(match, 1) > 0)
+	{
+		w *= match + 0.001;
+		ao = dot(w, float4(a00.x, a10.x, a01.x, a11.x)) / dot(w, 1);
+		contact = saturate(dot(w, float4(a00.z, a10.z, a01.z, a11.z)) / dot(w, 1));
+	}
+	else
+	{
+		// None of the four is at this pixel's depth (a thin object, a pole or a rope, that only this
+		// pixel and not the texel's pixel 2i hit): take the nearest in depth rather than averaging
+		// the background around it, which would draw a dark outline.
+		float dmin = min(min(dz.x, dz.y), min(dz.z, dz.w));
+		float3 a = dz.x == dmin ? a00 : (dz.y == dmin ? a10 : (dz.z == dmin ? a01 : a11));
+		ao = a.x;
+		contact = saturate(a.z);
+	}
 	ao = pow(saturate(ao), c_Params2.x);
 	if (view > 2.5)
 		return float4(contact, contact, contact, 1);
 	if (view > 0.5)
 		return float4(ao, ao, ao, 1);
-	return float4(indirect * (1.0 - ao) + sun * (1.0 - contact), 0);
+	// A little less than all of it at most: the targets and the scene colour are rounded to half
+	// floats separately, and taking off more than the scene got would leave it below zero.
+	return float4((indirect * (1.0 - ao) + sun * (1.0 - contact)) * 0.998, 0);
 }
 
 // ---- Frame dump: copy a depth texture (INTZ) into a colour target so it can be read back -------

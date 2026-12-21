@@ -14,7 +14,7 @@
 //   PS_Prep            per pixel: the camera's motion (reprojection from the z/w target), as the
 //                      final half-velocity in pixels (faded out near the camera, see NearFade), and
 //                      the linear depth
-//   PS_TileMax         the longest velocity in each K x K tile
+//   PS_TileMax         the longest velocity in each K x K tile (twice: across K pixels, then down K rows)
 //   PS_NeighborMax     ... and in its 3 x 3 tile neighbourhood (how far blur can reach into a pixel)
 //   PS_Reconstruct     samples along the neighbourhood's velocity, weighted by depth and by each
 //                      sample's own velocity, into the scene colour
@@ -30,6 +30,7 @@ float4 c_Blur   : register(c7); // strength, shutter, 0, K (tile size = longest 
 float4 c_Params : register(c8); // samples, soft depth extent (relative), debug view, 0
 float4 c_Tiles  : register(c9); // tiles across, tiles down, 1 / tiles across, 1 / tiles down
 float4 c_Near   : register(c10); // near fade: no blur nearer than x (m), 1 / (full blur depth - x), 0, 0
+float4 c_TileDir : register(c11); // tile max: direction (1, 0 across; 0, 1 down), 1 / its source's size
 
 sampler2D s_0 : register(s0);
 sampler2D s_1 : register(s1);
@@ -101,31 +102,35 @@ float4 PS_Prep(VPOS_T vpos : VPOS) : COLOR0
 }
 
 // ---- Tiles ---------------------------------------------------------------------------------------
-// s_0 = prep (point). One output pixel per K x K tile (K = c_Blur.w, at most 64).
+// The longest velocity in each K x K tile (K = c_Blur.w, at most 64), in two runs of the same shader:
+// across (c_TileDir = (1, 0, 1 / width, 1 / height)): s_0 = prep, out (tiles across) x height, the
+//   longest of the K pixels in each tile's stretch of the row;
+// then down (c_TileDir = (0, 1, 1 / tiles across, 1 / height)): s_0 = the first run, out tiles across
+//   x tiles down, the longest of the K rows in each tile.
+// 2K reads per tile instead of K x K (at 4K with the longest blur, 4096 one after the other: near
+// shader model 3's limit of executed instructions). Pixels past the screen's edge read the last
+// row or column, as one pass would; equal lengths keep the first found (rows top to bottom, each
+// left to right), so it's the same tile, bit for bit.
 
 float4 PS_TileMax(VPOS_T vpos : VPOS) : COLOR0
 {
 	float2 t = PIXEL(vpos);
 	float K = c_Blur.w;
-	float2 base = t * K;
+	float2 dir = c_TileDir.xy;
+	float2 base = t * (1.0 + dir * (K - 1.0)); // the tile's first pixel along dir, t across it
 	float2 best = 0;
 	float bestLen = 0;
-	[loop] for (int y = 0; y < 64; y++)
+	[loop] for (int i = 0; i < 64; i++)
 	{
-		if (y >= K)
+		if (i >= K)
 			break;
-		[loop] for (int x = 0; x < 64; x++)
+		float2 px = min(base + dir * i, c_Size.xy - 1.0);
+		float2 v = Fetch(s_0, (px + 0.5) * c_TileDir.zw).xy;
+		float l = dot(v, v);
+		if (l > bestLen)
 		{
-			if (x >= K)
-				break;
-			float2 px = min(base + float2(x, y), c_Size.xy - 1.0);
-			float2 v = Fetch(s_0, PixUV(px)).xy;
-			float l = dot(v, v);
-			if (l > bestLen)
-			{
-				bestLen = l;
-				best = v;
-			}
+			bestLen = l;
+			best = v;
 		}
 	}
 	return float4(best, 0, 0);

@@ -42,20 +42,39 @@ enum { kJitterRegister = 255 };
 // IID_IDirect3DTexture9, for GetContainer (a surface's texture), without linking dxguid.
 inline const GUID kIID_Texture9 = { 0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 } };
 
+// What an effect's passes change beyond what every pass does, for PassState's state block. Every
+// block holds BeginPasses' render states and the blend states (SRCBLEND, DESTBLEND, BLENDOP), both
+// shaders, the viewport, c255 and the texture on every sampler (0-15, the displacement map and the
+// vertex samplers: TAA and motion blur unbind the scene colour wherever the game left it bound).
+// Anything a pass sets that isn't in its block stays changed for the game afterwards: keep these in
+// step with the passes.
+struct PassStateDesc
+{
+	DWORD samplers = 0;    // every sampler state of samplers 0 to samplers - 1
+	UINT psConstants = 0;  // pixel shader float constants c0 to c(psConstants - 1)
+	const D3DRENDERSTATETYPE* renderStates = nullptr; // more render states
+	UINT renderStateCount = 0;
+};
+
 // The game's state around an effect's passes.
 class PassState
 {
 public:
-	HRESULT Create(IDirect3DDevice9* dev); // the state block (D3DPOOL_DEFAULT: released before a Reset)
+	// The state block, recorded from `desc` (D3DPOOL_DEFAULT: released before a Reset). Recorded
+	// rather than D3DSBT_ALL, which captures and applies every render, sampler and texture stage
+	// state, transform and all 480 float constants: several times a frame that cost CPU time.
+	HRESULT Create(IDirect3DDevice9* dev, const PassStateDesc& desc);
 	void Release();
 	bool Ready() const { return m_block != nullptr; }
 
-	// Saves everything the passes touch. The state block holds render and sampler states, shaders,
-	// constants, textures and the viewport; render targets, the depth buffer and the vertex input
-	// are saved by hand (state blocks don't hold them). The game draws instanced geometry (foliage),
-	// and our DrawPrimitiveUP calls reset stream 0 and must run with instancing off: a stale stream
-	// or frequency on the game's next instanced draw shows up as long stretched triangles. So the
-	// streams and their frequencies are saved too, and instancing is switched off here.
+	// Saves everything the passes touch. The state block holds the render and sampler states,
+	// shaders, constants, textures and viewport the passes set (PassStateDesc); render targets, the
+	// depth buffer and the vertex input are saved by hand (state blocks don't hold render targets
+	// or depth; the vertex input isn't recorded in the block). The game draws instanced geometry
+	// (foliage), and our DrawPrimitiveUP calls reset stream 0 and must run with instancing off: a
+	// stale stream or frequency on the game's next instanced draw shows up as long stretched
+	// triangles. So the streams and their frequencies are saved too, and instancing is switched off
+	// here.
 	void Save(IDirect3DDevice9* dev);
 	// Fullscreen pass setup: no depth buffer, render targets 1-3 unbound, `decl` and `vs`, and the
 	// render states every pass wants (no depth / stencil / alpha test, no blending or culling, all
@@ -79,6 +98,7 @@ private:
 };
 
 // The vertex declaration of the fullscreen triangle (float4 position), for every effect's passes.
+// One per device: a new device gets its own (the last one's is released).
 IDirect3DVertexDeclaration9* FullscreenDecl(IDirect3DDevice9* dev);
 // A triangle covering the target (the vertex shaders pass the position through).
 void DrawFullscreen(IDirect3DDevice9* dev);
@@ -97,6 +117,15 @@ struct RenderTarget
 	HRESULT Create(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, UINT levels = 1); // surf: level 0
 	void Release();
 };
+
+// Releases a device object an effect made and forgets it (the effects' shaders when the game's
+// device is replaced by a new one: their *_OnDeviceDestroyed).
+template <class T> inline void ReleaseObject(T*& p)
+{
+	if (p)
+		p->Release();
+	p = nullptr;
+}
 
 // Creating render targets or a state block can fail for a while and then work again: video memory
 // runs short after an alt-tab or a resolution change, and the game is a 32-bit process. So an effect

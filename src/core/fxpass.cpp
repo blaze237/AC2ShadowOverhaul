@@ -12,10 +12,66 @@ const DeviceFns& Orig() { return g_fns; }
 
 // ---- PassState -----------------------------------------------------------------------------------
 
-HRESULT PassState::Create(IDirect3DDevice9* dev)
+// The render states BeginPasses sets, with its values.
+static const DWORD kPassRenderStates[][2] = {
+	{ D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
+	{ D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE },
+	{ D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_COLORWRITEENABLE, 0xF }, { D3DRS_SRGBWRITEENABLE, FALSE },
+	{ D3DRS_FOGENABLE, FALSE }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FILLMODE, D3DFILL_SOLID },
+	{ D3DRS_TWOSIDEDSTENCILMODE, FALSE }, { D3DRS_POINTSPRITEENABLE, FALSE },
+};
+// The blend states the composites set (with ALPHABLENDENABLE and COLORWRITEENABLE above).
+static const D3DRENDERSTATETYPE kBlendStates[] = { D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP };
+
+HRESULT PassState::Create(IDirect3DDevice9* dev, const PassStateDesc& desc)
 {
 	Release();
-	return dev->CreateStateBlock(D3DSBT_ALL, &m_block);
+	// Recording: the Set calls between BeginStateBlock and EndStateBlock go into the block, not to the
+	// device, so the values don't matter (each Save captures the current ones). The hooked functions
+	// are called below the hooks. A full block is captured around it all the same and applied after,
+	// so a wrapper (an overlay, a d3d9 proxy) that got recording wrong couldn't leave the game's state
+	// changed: this runs only when the effect makes its resources.
+	IDirect3DStateBlock9* guard = nullptr;
+	if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &guard)))
+		guard = nullptr;
+	HRESULT hr = dev->BeginStateBlock();
+	if (SUCCEEDED(hr))
+	{
+		static const float zero[224][4] = {}; // as many as there are pixel shader constants
+		for (const auto& r : kPassRenderStates)
+			dev->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
+		for (D3DRENDERSTATETYPE r : kBlendStates)
+			dev->SetRenderState(r, 0);
+		for (UINT i = 0; i < desc.renderStateCount; i++)
+			dev->SetRenderState(desc.renderStates[i], 0);
+		// Every sampler's texture (cheap, and the scene colour may be unbound from any of them).
+		for (DWORD s = 0; s < 16; s++)
+			g_fns.SetTexture(dev, s, nullptr);
+		for (DWORD s = D3DDMAPSAMPLER; s <= D3DVERTEXTEXTURESAMPLER3; s++)
+			g_fns.SetTexture(dev, s, nullptr);
+		// Every sampler state of the samplers the passes set (D3DSAMP_DMAPOFFSET is the displacement
+		// map's only).
+		for (DWORD s = 0; s < desc.samplers && s < 16; s++)
+			for (DWORD t = D3DSAMP_ADDRESSU; t <= D3DSAMP_ELEMENTINDEX; t++)
+				g_fns.SetSamplerState(dev, s, (D3DSAMPLERSTATETYPE)t, 0);
+		g_fns.SetVertexShader(dev, nullptr);
+		g_fns.SetPixelShader(dev, nullptr);
+		g_fns.SetVertexShaderConstantF(dev, kJitterRegister, zero[0], 1);
+		if (desc.psConstants)
+			dev->SetPixelShaderConstantF(0, zero[0], desc.psConstants < 224 ? desc.psConstants : 224);
+		// Every SetRenderTarget resets it.
+		D3DVIEWPORT9 vp = { 0, 0, 1, 1, 0.0f, 1.0f };
+		g_fns.SetViewport(dev, &vp);
+		hr = dev->EndStateBlock(&m_block);
+		if (SUCCEEDED(hr) && !m_block)
+			hr = E_FAIL;
+	}
+	if (guard)
+	{
+		guard->Apply();
+		guard->Release();
+	}
+	return hr;
 }
 
 void PassState::Release()
@@ -53,14 +109,7 @@ void PassState::Save(IDirect3DDevice9* dev)
 
 void PassState::BeginPasses(IDirect3DDevice9* dev, IDirect3DVertexDeclaration9* decl, IDirect3DVertexShader9* vs)
 {
-	const DWORD rs[][2] = {
-		{ D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
-		{ D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE },
-		{ D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_COLORWRITEENABLE, 0xF }, { D3DRS_SRGBWRITEENABLE, FALSE },
-		{ D3DRS_FOGENABLE, FALSE }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FILLMODE, D3DFILL_SOLID },
-		{ D3DRS_TWOSIDEDSTENCILMODE, FALSE }, { D3DRS_POINTSPRITEENABLE, FALSE },
-	};
-	for (const auto& r : rs)
+	for (const auto& r : kPassRenderStates)
 		dev->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
 	g_fns.SetDepthStencilSurface(dev, nullptr);
 	for (DWORD i = 1; i < 4; i++)
@@ -113,11 +162,14 @@ void PassState::Restore(IDirect3DDevice9* dev)
 
 IDirect3DVertexDeclaration9* FullscreenDecl(IDirect3DDevice9* dev)
 {
-	// Declarations aren't in D3DPOOL_DEFAULT: one per device, kept across resets.
+	// Declarations aren't in D3DPOOL_DEFAULT: one per device, kept across resets. A new device (the
+	// game made its device again) gets its own; the old one's goes, as it keeps that device alive
+	// (so the address can't have come back as the new one's).
 	static IDirect3DDevice9* s_dev = nullptr;
 	static IDirect3DVertexDeclaration9* s_decl = nullptr;
 	if (s_decl && s_dev == dev)
 		return s_decl;
+	ReleaseObject(s_decl);
 	const D3DVERTEXELEMENT9 decl[] = { { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 }, D3DDECL_END() };
 	IDirect3DVertexDeclaration9* d = nullptr;
 	if (FAILED(dev->CreateVertexDeclaration(decl, &d)) || !d)

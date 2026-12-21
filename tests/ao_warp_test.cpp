@@ -422,7 +422,9 @@ static void R2(unsigned frame, float out[2])
 // Hashes of the targets with the noise offsets at 0, recorded from the shaders before the offsets
 // were added (src/shaders/ao.hlsl and src/core/shaders/geoprep.hlsl of commit 7a64ec5): without TAA
 // nothing may change, not one bit. (Recorded on WARP; a different WARP version could round
-// differently, in which case the shaders of that commit give the new numbers.)
+// differently, in which case the shaders of that commit give the new numbers.) Since updated for
+// two deliberate changes: the contact shadows take the depth's normal (GTAO's b, so the blurred AO
+// and composite too), and the composite removes 0.998 of the light.
 // Half-float rounding of a value (round to nearest even), as a target stores it.
 static float ToHalf(float v)
 {
@@ -450,8 +452,8 @@ static void OctEncode(const float n[3], float& a, float& b)
 	b = py + 2;
 }
 
-static const uint64_t kTodayGeo = 0x9F106A3B0750CED6ull, kTodayGtao = 0xA04D21D48D7613D5ull, kTodayAo = 0x8AD77C5CD594AE52ull,
-					  kTodayComposite = 0x2471F8EB7678CC5Aull;
+static const uint64_t kTodayGeo = 0x9F106A3B0750CED6ull, kTodayGtao = 0xC7F8BA6EB2E549BFull, kTodayAo = 0xD88B7E9E5DC1C10Bull,
+					  kTodayComposite = 0xBA8D752B4C2426A7ull;
 
 int main(int argc, char** argv)
 {
@@ -1143,6 +1145,30 @@ int main(int argc, char** argv)
 			   "facing the camera after the bend at %d of %d: %s\n",
 			worst, close[1] + close[2], close[0], bentOk, bentTotal, okUsed ? "yes" : "NO");
 		printf("  view z unchanged everywhere: %s\n", okZ ? "yes" : "NO");
+		{
+			// The contact shadows take the depth's normal, not the prep's (a normal map's can be far off
+			// the surface the ray starts from): GTAO with the shading normals must give the same contact
+			// shadows bit for bit, while its AO does change.
+			Target tA = MakeTarget(dev, HW, HH, DXGI_FORMAT_R16G16B16A16_FLOAT), tB = MakeTarget(dev, HW, HH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+			ID3D11ShaderResourceView* sPlain[5] = { tDepth.srv, nullptr, nullptr, nullptr, tGeo.srv };
+			ID3D11ShaderResourceView* sShading[5] = { tDepth.srv, nullptr, nullptr, nullptr, tGeoN.srv };
+			pass(gtaoCode, gtao, tA, HW, HH, sPlain, across, false);
+			pass(gtaoCode, gtao, tB, HW, HH, sShading, across, false);
+			std::vector<float> a = ReadHalf(dev, ctx, tA, HW, HH), b = ReadHalf(dev, ctx, tB, HW, HH);
+			int csSame = 0, csShadowed = 0, aoDiff = 0;
+			for (size_t t = 0; t < a.size(); t += 4)
+			{
+				csSame += memcmp(&a[t + 2], &b[t + 2], 4) == 0;
+				csShadowed += a[t + 2] < 1.0f;
+				aoDiff += a[t] != b[t];
+			}
+			bool okCs = csSame == (int)(a.size() / 4) && csShadowed > 100 && aoDiff > 1000;
+			fails += !okCs;
+			printf("  contact shadows the same with the shading normals at %d of %d texels (%d shadowed), AO changed at %d: %s\n", csSame,
+				(int)(a.size() / 4), csShadowed, aoDiff, okCs ? "yes" : "NO");
+			tA.tex->Release();
+			tB.tex->Release();
+		}
 		(void)counts;
 		tNa.tex->Release();
 		tNb.tex->Release();

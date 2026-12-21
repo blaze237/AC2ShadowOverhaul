@@ -27,6 +27,7 @@ enum
 	ITEM_AO_STRENGTH,
 	ITEM_CS_ON,
 	ITEM_CS_LENGTH,
+	ITEM_CS_STRENGTH,
 	ITEM_NORMALS,
 	ITEM_CH_ON,
 	ITEM_CH_SCALE,
@@ -47,6 +48,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "AO strength", "AmbientOcclusion", "Strength", true },
 	{ "Contact shadows", "ContactShadows", "StartEnabled", true },
 	{ "Contact shadow length", "ContactShadows", "Length", true },
+	{ "Contact shadow strength", "ContactShadows", "Strength", true },
 	{ "Shading normals", "AmbientOcclusion", "ShadingNormals", true },
 	{ "Contact hardening", "SoftShadows", "ContactHardening", true },
 	{ "Hardening penumbra", "SoftShadows", "PenumbraScale", true },
@@ -150,6 +152,9 @@ protected:
 		case ITEM_CS_LENGTH:
 			snprintf(buf, n, "%.2f", CS_Length());
 			break;
+		case ITEM_CS_STRENGTH:
+			snprintf(buf, n, "%.2f", CS_Strength());
+			break;
 		case ITEM_NORMALS:
 			snprintf(buf, n, "%d", AO_ShadingNormals() ? 1 : 0);
 			break;
@@ -212,6 +217,9 @@ protected:
 			break;
 		case ITEM_CS_LENGTH:
 			snprintf(buf, n, "%.2f m", CS_Length());
+			break;
+		case ITEM_CS_STRENGTH:
+			snprintf(buf, n, "%.2f", CS_Strength());
 			break;
 		case ITEM_NORMALS:
 			// For AO, contact shadows and SSGI: n/a only with all three off in the ini.
@@ -288,6 +296,9 @@ protected:
 			// 0.05 m steps up to half a metre, 0.25 m above
 			CS_SetLength(CS_Length() + ((dir > 0 ? CS_Length() < 0.499f : CS_Length() < 0.501f) ? 0.05f : 0.25f) * dir);
 			return true;
+		case ITEM_CS_STRENGTH:
+			CS_SetStrength(CS_Strength() + 0.1f * dir);
+			return true;
 		case ITEM_NORMALS:
 			if (!AO_Outputs())
 				return false;
@@ -341,7 +352,7 @@ bool Tuning_Init()
 		return false;
 	if (IniInt("Menu", "StartVisible", 0) != 0)
 		g_menu.Show();
-	SoftShadows_SetBuildAllWidths(true);
+	SoftShadows_SetMenuVariants(true);
 	return true;
 }
 

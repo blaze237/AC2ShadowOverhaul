@@ -22,7 +22,7 @@ namespace water
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 300.0f, 1.0f, 0.3f, 0 };
+static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, false, 300.0f, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
 // The settings in use now (the current location's, with the shared on/off and debug view), and each
 // location's.
 static WaterSettings g_set = kDefaults;
@@ -93,9 +93,13 @@ static void Store(WaterSettings& out, const WaterSettings& s)
 	out.saturation = Clamp(s.saturation, 0.0f, 4.0f);
 	out.brightness = Clamp(s.brightness, 0.01f, 4.0f);
 	out.ssr = Clamp(s.ssr, 0.0f, 1.0f);
+	out.distortionFades = s.distortionFades;
 	out.distortionFade = Clamp(s.distortionFade, 25.0f, 3000.0f);
 	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 2.0f);
 	out.waveFresnel = Clamp(s.waveFresnel, 0.0f, 1.0f);
+	out.waveFresnelFar = Clamp(s.waveFresnelFar, 0.0f, 1.0f);
+	out.waveFresnelDistance = Clamp(s.waveFresnelDistance, 10.0f, 3000.0f);
+	out.waveFresnelCurve = s.waveFresnelCurve < 0.125f ? 0.0f : Clamp(s.waveFresnelCurve, 0.25f, 8.0f); // 0: off
 	out.debugView = ClampI(s.debugView, 0, kDebugViews - 1);
 }
 
@@ -135,9 +139,13 @@ static void ReadSettings(const char* S, WaterSettings& s)
 	s.saturation = IniFloat(S, "Saturation", s.saturation);
 	s.brightness = IniFloat(S, "Brightness", s.brightness);
 	s.ssr = IniFloat(S, "ScreenSpaceReflections", s.ssr);
+	s.distortionFades = IniInt(S, "DistortionFades", s.distortionFades ? 1 : 0) != 0;
 	s.distortionFade = IniFloat(S, "DistortionFadeDistance", s.distortionFade);
 	s.reflectionStrength = IniFloat(S, "ReflectionStrength", s.reflectionStrength);
 	s.waveFresnel = IniFloat(S, "WaveFresnel", s.waveFresnel);
+	s.waveFresnelFar = IniFloat(S, "WaveFresnelFar", s.waveFresnelFar);
+	s.waveFresnelDistance = IniFloat(S, "WaveFresnelDistance", s.waveFresnelDistance);
+	s.waveFresnelCurve = IniFloat(S, "WaveFresnelCurve", s.waveFresnelCurve);
 }
 
 bool Water_Init()
@@ -162,11 +170,13 @@ bool Water_Init()
 		Store(g_loc[l], s);
 		const WaterSettings& v = g_loc[l];
 		LogInfo("Water, %s: waves size %.2f, strength %.2f, speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
-				"distortion %.2f, glints %.2f, shore foam %.2f, night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, distortion fades by %.0f m, reflection strength %.2f, wave Fresnel %.2f.",
+				"distortion %.2f, glints %.2f, shore foam %.2f, night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, distortion %s%.0f m, reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
 			core::LocationName(l), (double)v.waveSize, (double)v.waveStrength, (double)v.waveSpeed, (double)v.windDirection, (double)v.clarity,
 			(double)v.refraction, (double)v.reflectionDistortion, (double)v.sunGlints, (double)v.shoreFoam, (double)v.nightBrightness, (double)v.nightReflections,
-			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr, (double)v.distortionFade,
-			(double)v.reflectionStrength, (double)v.waveFresnel);
+			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr,
+			v.distortionFades ? "fades by " : "never fades, fade distance ", (double)v.distortionFade,
+			(double)v.reflectionStrength, (double)v.waveFresnel, (double)v.waveFresnelFar, (double)v.waveFresnelDistance,
+			(double)v.waveFresnelCurve);
 	}
 	g_set = g_loc[core::LOC_OTHER];
 	g_curLoc = core::LOC_OTHER;
@@ -263,11 +273,11 @@ static const SamplerSpec kSamplers[] = {
 };
 static const int kShadowSamplers = 2; // the last two
 
-// Our constants (PS_Water's c200-c210) and samplers.
+// Our constants (PS_Water's c200-c211) and samplers.
 enum
 {
 	kOurConstReg = 200,
-	kOurConstCount = 10,
+	kOurConstCount = 12,
 	kSamplerScene = 1,
 	kSamplerWaveA = 2,
 	kSamplerWaveB = 3,
@@ -482,9 +492,20 @@ static bool g_aniso = false; // anisotropic filtering for the wave tiles
 static DWORD g_maxAniso = 1;
 static core::CreateRetry g_retry("Water");
 static core::RenderTarget g_waveA, g_waveB, g_copy;
+// TAA's water mask (core/scene.h SceneState::waterMask): bound as render target 1 at the swapped
+// water draws while TAA runs, so TAA knows where the water is (the waves change every frame: averaged
+// like the rest they go flat). In the scene colour's format (render targets bound together must
+// have the same bit depth), and only a float one (it holds metres). Needs MRT with blending.
+static core::RenderTarget g_mask;
+static bool g_mrt = false;            // the GPU blends into several render targets at once
+static unsigned g_maskFrame = ~0u;    // the frame the mask was cleared for
+static bool g_maskBound = false;      // this draw writes the mask: unbind it after
+static IDirect3DSurface9* g_oldRt1;   // what render target 1 was before (referenced)
 static UINT g_w = 0, g_h = 0;
 static D3DFORMAT g_copyFmt = D3DFMT_UNKNOWN;
 static core::PassState g_passState;
+// What the wave tiles' passes set (MakeTiles): c0 and the waves from c8, no samplers.
+static const core::PassStateDesc kPassState = { 0, 8 + kWaves };
 static IDirect3DStateBlock9* g_drawState; // records what the swap changes; captured before, applied after
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9* g_psWaves;
@@ -521,6 +542,8 @@ static void ReleaseTargets()
 	g_waveA.Release();
 	g_waveB.Release();
 	g_copy.Release();
+	g_mask.Release();
+	g_maskFrame = ~0u;
 	g_passState.Release();
 	if (g_drawState)
 		g_drawState->Release();
@@ -554,6 +577,9 @@ void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
 	}
 	g_aniso = (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) != 0 && caps.MaxAnisotropy > 1;
 	g_maxAniso = caps.MaxAnisotropy < 8 ? caps.MaxAnisotropy : 8;
+	g_mrt = caps.NumSimultaneousRTs >= 2 && (caps.PrimitiveMiscCaps & D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING) != 0;
+	if (!g_mrt)
+		LogInfo("Water: the GPU can't blend into two render targets at once: no water mask for TAA (TAA averages the water like the rest).");
 	// The wave tiles are filtered FP16 render targets with mipmaps.
 	IDirect3D9* d3d = nullptr;
 	D3DDEVICE_CREATION_PARAMETERS cp = {};
@@ -590,7 +616,7 @@ static HRESULT RecordDrawState(IDirect3DDevice9* dev)
 			D.SetSamplerState(dev, s, t, 0);
 	}
 	static const D3DRENDERSTATETYPE kRs[] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
-		D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZWRITEENABLE };
+		D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_COLORWRITEENABLE1 };
 	for (D3DRENDERSTATETYPE r : kRs)
 		dev->SetRenderState(r, 0);
 	return dev->EndStateBlock(&g_drawState);
@@ -629,7 +655,7 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT sce
 	if (FAILED(hr = g_waveA.Create(dev, kTileSize, kTileSize, D3DFMT_A16B16G16R16F, kTileLevels)) ||
 		FAILED(hr = g_waveB.Create(dev, kTileSize, kTileSize, D3DFMT_A16B16G16R16F, kTileLevels)) || FAILED(hr = g_copy.Create(dev, w, h, sceneFmt)))
 		what = "could not create its render targets";
-	else if (FAILED(hr = g_passState.Create(dev)))
+	else if (FAILED(hr = g_passState.Create(dev, kPassState)))
 		what = "could not create a state block";
 	else if (FAILED(hr = RecordDrawState(dev)) || !g_drawState)
 		what = "could not record its draw state";
@@ -640,10 +666,14 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT sce
 		return false;
 	}
 	g_retry.Succeeded();
+	// The mask is optional: without it TAA averages the water like everything else.
+	if (g_mrt && (sceneFmt == D3DFMT_A16B16G16R16F || sceneFmt == D3DFMT_A32B32G32R32F) && FAILED(hr = g_mask.Create(dev, w, h, sceneFmt)))
+		LogWarn("Water: could not create the water mask for TAA (0x%08lX); TAA averages the water like the rest.", hr);
 	g_w = w;
 	g_h = h;
 	g_copyFmt = sceneFmt;
 	g_wavesFrame = ~0u;
+	g_copyValid = false; // the new copy holds nothing yet
 	LogInfo("Water: targets created for %ux%u (wave tiles %u px with mipmaps, %s filtered).", w, h, (unsigned)kTileSize,
 		g_aniso ? "anisotropically" : "trilinear");
 	return true;
@@ -805,6 +835,9 @@ static void Swap(IDirect3DDevice9* dev)
 	}
 	// Night (0-1, Night()): the water's own light and its reflection lifted by the settings.
 	const float night = Night(dev);
+	// TAA's water mask for this draw: while TAA runs (it reads the mask), not in the "which water draw"
+	// view (a shader without the mask output).
+	const bool maskOn = g_mask.tex && core::Scene().taa.running && g_set.debugView != kDebugViewDraws;
 	// Screen-space reflections: traced up to 2 km (or off the screen); a hit is up to 0.3 m (and 2% of the depth, and the step) behind
 	// what the depth buffer shows.
 	const float c[kOurConstCount][4] = {
@@ -812,12 +845,19 @@ static void Swap(IDirect3DDevice9* dev)
 		{ cosf(a), sinf(a), kSwellWeight, g_set.waveStrength },
 		{ 1.0f / g_set.clarity, g_set.refraction, g_set.reflectionDistortion, g_set.sunGlints },
 		{ 0.12f * s, 0.35f * s, g_set.shoreFoam, (float)g_set.debugView },
-		{ 0.0004f, 0.0003f, 40.0f, 1.0f / g_set.distortionFade },
+		{ 0.0004f, 0.0003f, 40.0f, g_set.distortionFades ? 1.0f / g_set.distortionFade : 0.0f },
 		{ 2.4f / hue[0], 1.0f / hue[1], 1.15f / hue[2], g_set.waveFresnel },
 		{ tint[0], tint[1], tint[2], core::Location_WaterLevel() },
 		{ 1.0f + g_set.nightBrightness * night, 1.0f + g_set.nightReflections * night, night, g_set.reflectionStrength },
 		{ g_set.ssr, 2000.0f, 0.3f, 0.02f },
 		{ refl2[0], refl2[1], refl2[2], refl2[3] },
+		// Where the screen-space reflections' steps start (a fraction of a step, per pixel): moved on every
+		// frame while TAA averages them, the same every frame without it.
+		// Not on the water while TAA's water mask keeps its averaging short there: the noise would show.
+		{ maskOn ? 0.0f : core::Scene_NoiseOffset(), 0.0f, 0.0f, 0.0f },
+		// The wave Fresnel with distance (c_Absorb.w the near value): far minus near (0 with the curve off), 1 / distance, curve.
+		{ g_set.waveFresnelCurve > 0.0f ? g_set.waveFresnelFar - g_set.waveFresnel : 0.0f, 1.0f / g_set.waveFresnelDistance,
+			g_set.waveFresnelCurve > 0.0f ? g_set.waveFresnelCurve : 1.0f, 0.0f },
 	};
 	dev->SetPixelShaderConstantF(kOurConstReg, c[0], kOurConstCount);
 
@@ -842,19 +882,31 @@ static void Swap(IDirect3DDevice9* dev)
 	dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 	dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
 	dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-	// No depth writes. The game's water writes depth, so where two water meshes overlap (a lagoon's
-	// far plane under its detailed near pieces, crossing them at a slight angle, each bobbed by its
-	// vertex shader out of step with the other) the one in front wins pixel by pixel, and the winner
-	// changes as they bob: one surface poking up and down through the other. The game's water shades
-	// both alike so that never shows; PS_Water's don't quite match. Without depth, each water draw
-	// covers the ones before (the near pieces come after the far plane). Nothing after the water
-	// reads its depth: what's drawn later is tested against the opaque scene only, and the depth
-	// that effects read is the z/w target (no water).
-	dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+	// Depth writes are left as the game set them (on): the water's depth hides what the game draws
+	// after it under the surface (seen as black holes under a boat and a bridge with them off,
+	// 2026-12-17). Turning them off had been tried against Venice's overlapping water meshes
+	// pulsing through each other; that pulsing was fixed otherwise, and Venice is fine with them on.
 	// Debug views 1-4 are in the shaders without SSR only (the SSR ones are at the instruction limit).
 	const bool ssr = g_set.ssr > 0.0f && (g_set.debugView == 0 || g_set.debugView == 5);
 	D.SetPixelShader(dev, g_psWater[g_cur.layout][ssr ? 1 : 0]);
 	g_swapped = true;
+	if (maskOn)
+	{
+		const unsigned frame = core::Scene().frame;
+		if (g_maskFrame != frame)
+		{
+			D.ColorFill(dev, g_mask.surf, nullptr, 0);
+			g_maskFrame = frame;
+		}
+		// Render target 1 is unbound at the game's water draws (the 2026-12-10 dump), but put back
+		// whatever it was. Not through the hooks: the scene tracker and TAA mustn't see it.
+		g_oldRt1 = nullptr;
+		dev->GetRenderTarget(1, &g_oldRt1);
+		D.SetRenderTarget(dev, 1, g_mask.surf);
+		dev->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
+		g_maskBound = true;
+		core::Scene_SetWaterMask(g_mask.tex);
+	}
 	if (g_set.debugView == kDebugViewDraws)
 	{
 		static const float kDrawColours[8][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 1, 1, 0, 1 }, { 1, 0, 1, 1 }, { 0, 1, 1, 1 },
@@ -887,7 +939,9 @@ void Water_BeforeDraw(IDirect3DDevice9* dev)
 	if (!g_curIsWater)
 	{
 		// Something else drawn into the scene: the copy no longer shows what's under the next water.
-		if (g_copyValid && S.rt0 == S.sceneColour)
+		// Only before the first water draw, though: a copy taken after that would hold the water
+		// already drawn, and later pieces would refract it (doubled reflection, darker water, seams).
+		if (g_copyValid && S.rt0 == S.sceneColour && g_drawsThisFrame == 0)
 			g_copyValid = false;
 		return;
 	}
@@ -941,11 +995,18 @@ void Water_BeforeDraw(IDirect3DDevice9* dev)
 
 void Water_AfterDraw(IDirect3DDevice9* dev)
 {
-	(void)dev;
 	if (!g_swapped)
 		return;
 	g_swapped = false;
 	g_drawState->Apply();
+	if (g_maskBound)
+	{
+		g_maskBound = false;
+		D.SetRenderTarget(dev, 1, g_oldRt1);
+		if (g_oldRt1)
+			g_oldRt1->Release();
+		g_oldRt1 = nullptr;
+	}
 }
 
 void Water_OnPresent(IDirect3DDevice9*)
@@ -972,6 +1033,22 @@ void Water_OnLostDevice()
 	g_copyValid = false;
 	g_swapped = false;
 	g_wavesFrame = ~0u;
+	g_maskBound = false;
+	core::ReleaseObject(g_oldRt1);
+}
+
+void Water_OnDeviceDestroyed()
+{
+	Water_OnLostDevice(); // the draw state block too
+	// Made again on the new device.
+	core::ReleaseObject(g_vsFull);
+	core::ReleaseObject(g_psWaves);
+	core::ReleaseObject(g_psDraw);
+	for (auto& layout : g_psWater)
+		for (IDirect3DPixelShader9*& ps : layout)
+			core::ReleaseObject(ps);
+	g_decl = nullptr; // not ours (core::FullscreenDecl)
+	g_curIsWater = false;
 }
 
 const char* Water_Status()

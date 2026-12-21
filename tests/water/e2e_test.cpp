@@ -300,13 +300,13 @@ int main(int argc, char** argv)
 			for (int k = 0; k < 4; k++)
 				constsOk &= w.psConst[i][k] == 100.0f * i + k;
 		CHECK(constsOk, "%s: the game's constants changed for the water draw", what);
-		CHECK(w.zWrite == FALSE, "%s: PS_Water writes depth (overlapping water meshes would fight over it)", what);
+		CHECK(w.zWrite == TRUE, "%s: PS_Water doesn't write depth (what's drawn after the water would show through it)", what);
 		if (t.water2)
 		{
 			const MockDraw& w2 = L.draws[t.water2];
 			CHECK(IsWaterPs(w2) && w2.tex[1] == w.tex[1], "%s: the second water draw isn't PS_Water with the same copy", what);
 			CHECK(t.water2 == t.water + 1, "%s: the second water draw made new passes (copy or tiles) before it", what);
-			CHECK(w2.zWrite == FALSE, "%s: the second water draw writes depth", what);
+			CHECK(w2.zWrite == TRUE, "%s: the second water draw doesn't write depth", what);
 		}
 		const MockDraw& a = L.draws[t.after];
 		CHECK(a.ps != w.ps && !IsWaterPs(a), "%s: the next game draw still has PS_Water", what);

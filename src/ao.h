@@ -59,6 +59,8 @@ bool CS_Active();
 void CS_SetOn(bool on);
 float CS_Length();    // metres
 void CS_SetLength(float metres);
+float CS_Strength();  // share of the sun light removed at the contact (0-1)
+void CS_SetStrength(float s);
 
 // Shader rewrite, the AO outputs alone (Lit_RewritePS in litshader.h does them together with the
 // SSGI bounce light). Returns false (code untouched) for shaders that don't write oC1, or that can't
@@ -96,4 +98,5 @@ bool AO_InPass();                             // our target is bound (the opaque
 bool AO_BeforeOther(IDirect3DDevice9* dev);   // Clear, StretchRect, ColorFill, EndScene...
 bool AO_BeforePresent(IDirect3DDevice9* dev); // also ends the frame
 void AO_OnLostDevice();                       // before Reset: releases our render targets
+void AO_OnDeviceDestroyed();                  // the game made a new device: also releases our shaders
 std::string AO_FrameInfo();                   // the constants of the last AO pass, for the frame dump

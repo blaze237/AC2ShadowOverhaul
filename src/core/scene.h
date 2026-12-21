@@ -136,12 +136,20 @@ struct SceneState
 	float sunDir[3] = {};     // unit vector towards the sun
 	float sunColour[3] = {};  // (negative components clamped to 0)
 	float fogColour[4] = {};
+
+	// The water's mask for TAA (water/water.cpp writes it, taa/taa.cpp reads it; null when no water
+	// was drawn into it this frame). A scene-sized render-target texture: r = how much the water
+	// covers the pixel (0-1, its blend alpha), g = r times the water surface's view depth (metres),
+	// so g / r is the surface's depth. The water isn't in the z/w target, and TAA must know where it
+	// is: the waves change every frame, so averaging many frames there flattens them.
+	IDirect3DTexture9* waterMask = nullptr; // not referenced
 };
 const SceneState& Scene();
 bool Scene_MsaaRecently(); // MSAA seen on the main pass in the last 120 frames
 bool Scene_CameraCut();    // this frame's camera jumped from the last frame's (see IsCameraCut)
 
-// The fog may lean on TAA this frame: it runs and [TAA] AssistEffects is on. Only the fog does: TAA
+// The fog and the water's reflection trace may lean on TAA this frame: it runs and [TAA] AssistEffects
+// is on. Only they do: TAA
 // has no motion vectors, so on characters it rejects its history, and per-frame noise in AO, contact
 // shadows or SSGI showed through there as noise and swimming (see ao.cpp's top).
 bool Scene_TaaAssist();
@@ -169,5 +177,10 @@ void Scene_SetPureDevice(bool pure); // at device creation (features.cpp Fx_OnDe
 void Scene_TaaJitter(bool on, const float ndc[2], const float px[2]);
 // TAA recognised this frame's main pass and will resolve it.
 void Scene_TaaFrame(bool historyValid, unsigned frame, bool assist);
+
+// ---- Water reports (water.cpp only) ---------------------------------------------------------------
+
+// The water drew into its TAA mask this frame (SceneState::waterMask); cleared at Present.
+void Scene_SetWaterMask(IDirect3DTexture9* mask);
 
 } // namespace core

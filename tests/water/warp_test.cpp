@@ -26,7 +26,10 @@
 //               in front of it, which the planar reflection (one sky colour) lacks; where the
 //               reflection is the sky the planar one is left unchanged; with waves, finite;
 //               a low camera and the far wall 300 m away: SSR finds the far wall over a third of
-//               the water; drawn without depth, it leaves it to the planar reflection
+//               the water (as many pixels as even steps, WATER_SSR_EVEN, find); drawn without depth,
+//               it leaves it to the planar reflection; a rail thinner than a step: the even steps
+//               skip it, the noisy ones find it in every frame and over 8 frames
+//               (TAA's offsets) in most of its pixels
 //   close up  - about 1.4 mm per pixel: the rendered wave normals against the waves summed on the CPU
 //               (the tiles' texel facets, the cause of the dimpled look close up, were 4.6% then)
 // Writes water_warp_<case>.png (top: the scene without water, bottom: with it); the close up also
@@ -237,9 +240,10 @@ TestOut VS_TestWater(float3 p : POSITION)
 float4 VS_Full(float4 p : POSITION) : SV_Position { return p; }
 )";
 
-static ID3DBlob* Compile(const char* entry, const char* profile)
+// even: with WATER_SSR_EVEN, the screen-space reflections' steps the same for every pixel (no noise).
+static ID3DBlob* Compile(const char* entry, const char* profile, bool even = false)
 {
-	const D3D_SHADER_MACRO defs[] = { { "WATER_D3D11", "1" }, { nullptr, nullptr } };
+	const D3D_SHADER_MACRO defs[] = { { "WATER_D3D11", "1" }, { even ? "WATER_SSR_EVEN" : nullptr, "1" }, { nullptr, nullptr } };
 	ID3DBlob *code = nullptr, *err = nullptr;
 	HRESULT hr = g_compile(g_src.data(), g_src.size(), "water.hlsl", defs, nullptr, entry, profile,
 		D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
@@ -255,9 +259,9 @@ struct Pass
 	std::vector<std::pair<std::string, UINT>> vars, textures, samplers;
 };
 
-static bool MakePass(Pass& p, const char* entry)
+static bool MakePass(Pass& p, const char* entry, bool even = false)
 {
-	ID3DBlob* code = Compile(entry, "ps_4_0");
+	ID3DBlob* code = Compile(entry, "ps_4_0", even);
 	if (!code)
 		return false;
 	g_dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &p.ps);
@@ -345,7 +349,7 @@ static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D
 static ID3D11VertexShader* g_vsFull;
 static ID3D11InputLayout* g_layoutFull;
 static ID3D11Buffer* g_vbFull;
-static Pass g_waves, g_water, g_waterSsr;
+static Pass g_waves, g_water, g_waterSsr, g_waterSsrEven;
 
 // As water.cpp's DrawTile: every mip level drawn by PS_Waves from the waves filtered for it.
 static void DrawWaves(const Target& out, const Tile& t, double time)
@@ -535,6 +539,7 @@ static float g_bedDepth = 20.0f, g_bedEnd = 1e30f; // the lagoon's bed: how deep
 static bool g_underSet = false; // below the horizon with nothing there: this colour instead of the sky (the
 static V3 g_under = {};
 static float g_domeBottom = 0; // ...up to this sine of the elevation (the sky dome may end above eye level)         // game's lagoon shows the sky dome's bottom or the cleared target there)
+static float g_railH = 0; // > 0: a thin rail across the canal at y = 15, from 0.6 m up, this tall (green)
 static bool g_riseSet = false; // the far water a second plane from y = g_riseY, g_riseZ m up at the far edge
 static float g_riseY = 0, g_riseZ = 0;
 
@@ -581,6 +586,14 @@ static Hit CastScene(V3 o, V3 d)
 				Try(h, t, course ? V3{ 0.55f, 0.48f, 0.40f } : V3{ 0.45f, 0.40f, 0.34f });
 			}
 		}
+	// The rail: only its face towards the camera (the depth buffer sees no more).
+	if (g_railH > 0 && d.y > 1e-6f)
+	{
+		float t = (15.0f - o.y) / d.y;
+		V3 p = o + d * t;
+		if (fabsf(p.x) <= 4 && p.z >= 0.6f && p.z <= 0.6f + g_railH)
+			Try(h, t, V3{ 0.1f, 0.9f, 0.2f });
+	}
 	// The far wall.
 	if (g_farWall && d.y > 1e-6f)
 		Try(h, (g_farY - o.y) / d.y, g_farY > 30 ? V3{ 0.9f, 0.5f, 0.1f } : V3{ 0.6f, 0.6f, 0.65f } /* orange when far: told apart from the sky */);
@@ -638,6 +651,8 @@ struct Settings
 	float nightRefl = 0;  // night reflections
 	float tint[3] = { 1, 1, 1 };
 	float ssr = 0;        // > 0: PS_WaterSSR at that strength
+	bool ssrEven = false; // ... with its steps the same for every pixel (WATER_SSR_EVEN)
+	float frameOffset = 0; // c_Frame.x: the SSR noise's per-frame offset (water.cpp: core::Scene_NoiseOffset)
 	float fade = 300;     // the distortion fade distance (m)
 	float waveFresnel = 1; // the reference below is physical
 	float reflStrength = 1;
@@ -730,7 +745,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	}
 
 	// The game's constants (the dump's values where they matter), then ours (water.cpp's Swap).
-	Pass& p = s.ssr > 0 ? g_waterSsr : g_water;
+	Pass& p = s.ssr > 0 ? (s.ssrEven ? g_waterSsrEven : g_waterSsr) : g_water;
 	std::fill(p.cb.begin(), p.cb.end(), 0);
 	Set4(p, "g_ReverseProjectionParams", -1.0f / g_p00, -1.0f / g_p11, -kA, -kB);
 	const float view[3][4] = { { g_right.x, g_right.y, g_right.z, -Dot(g_right, g_eye) }, { g_up.x, g_up.y, g_up.z, -Dot(g_up, g_eye) },
@@ -782,6 +797,8 @@ static Frame Render(const Settings& s, double time = 1.0)
 	}
 	Set4(p, "c_Ssr", s.ssr, 2000.0f, 0.3f, 0.02f);
 	Set4(p, "c_Refl2", 1, 1, 1, 0); // one reflection colour
+	Set4(p, "c_Frame", s.frameOffset, 0, 0, 0);
+	Set4(p, "c_Fresnel", 0, 1.0f / 200.0f, 1, 0); // the wave Fresnel the same at every distance
 	ID3D11Buffer* cbPs = Upload(p.cb.data(), p.cb.size());
 	struct
 	{
@@ -1127,7 +1144,8 @@ int main(int argc, char** argv)
 		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
 		g_dev->CreateSamplerState(&sd, &g_wrapAniso);
 	}
-	if (!MakePass(g_waves, "PS_Waves") || !MakePass(g_water, "PS_Water") || !MakePass(g_waterSsr, "PS_WaterSSR"))
+	if (!MakePass(g_waves, "PS_Waves") || !MakePass(g_water, "PS_Water") || !MakePass(g_waterSsr, "PS_WaterSSR") ||
+		!MakePass(g_waterSsrEven, "PS_WaterSSR", true))
 		return 1;
 	SetCamera();
 
@@ -1371,6 +1389,21 @@ int main(int argc, char** argv)
 		printf("  water pixels %d: the far wall %d (%.0f%%), nothing found %d (%.0f%%)\n", water, wall, 100.0 * wall / (water ? water : 1), miss,
 			100.0 * miss / (water ? water : 1));
 		CHECK(water > 1000 && wall > water / 3, "SSR found the far wall in only %d of %d water pixels", wall, water);
+		// The noisy steps (TraceSsr's jit) find it as the even ones did: the last step still on the far end.
+		{
+			Settings e = s;
+			e.ssrEven = true;
+			Frame fe = Render(e);
+			int wallE = 0;
+			for (size_t i = 0; i < fe.waterT.size(); i++)
+			{
+				const float* c = &fe.out[i * 4];
+				if (fe.waterT[i] < 1e29f && c[0] > 0.7f && c[1] > 0.35f && c[1] < 0.65f && c[2] < 0.3f)
+					wallE++;
+			}
+			printf("  with even steps: the far wall %d (%.0f%%)\n", wallE, 100.0 * wallE / (water ? water : 1));
+			CHECK(wall > wallE * 9 / 10, "the noisy steps found the far wall in %d water pixels, the even ones in %d", wall, wallE);
+		}
 		CHECK(miss < water / 5, "SSR found nothing in %d of %d water pixels", miss, water);
 		// The same wall drawn without depth (the game's distant scenery may not write its z/w).
 		printf("== SSR: the same wall without depth\n");
@@ -1395,6 +1428,79 @@ int main(int argc, char** argv)
 		CHECK(missN > water / 3, "SSR found something in all but %d of %d water pixels (the wall without depth)", missN, water);
 		g_farNoDepth = false;
 		g_farY = 30;
+		SetCamera();
+	}
+
+	// ---- SSR, a thin rail ----
+	{
+		// A rail thinner than the steps the reflected rays take across the screen (in game: railings,
+		// ledges, bridge decks at 4K). With the same steps for every pixel, the water's rays all step
+		// over it here (elsewhere: some rows find it and the next don't, bands moving with the camera).
+		// With each pixel's steps started a different fraction of a step along, some pixels find it in
+		// every frame, and over the frames TAA averages (golden ratio offsets) nearly all of them do.
+		printf("== SSR: a rail thinner than a step, with even and with noisy steps\n");
+		g_railH = 0.1f;
+		W = 640;
+		H = 360;
+		SetCamera({ 0, -6, 6 }, -30.0f);
+		Settings s;
+		s.debug = 5;
+		s.ssr = 1;
+		s.strength = 0;
+		s.glints = 0;
+		// The water pixels whose (flat) reflection meets the rail.
+		std::vector<char> want((size_t)W * H, 0);
+		int wanted = 0;
+		for (UINT y = 0; y < H; y++)
+			for (UINT x = 0; x < W; x++)
+			{
+				V3 d = PixelDir((float)x, (float)y);
+				float tw = CastWater(g_eye, d);
+				if (tw >= CastScene(g_eye, d).t)
+					continue;
+				V3 p = g_eye + d * tw, r = { d.x, d.y, -d.z };
+				Hit h = CastScene(p, r);
+				if (h.colour.y > 0.8f && h.colour.x < 0.2f)
+					want[(size_t)y * W + x] = 1, wanted++;
+			}
+		std::vector<char> any(want.size(), 0);
+		auto count = [&](const Frame& f) {
+			int found = 0;
+			for (size_t i = 0; i < want.size(); i++)
+			{
+				const float* c = &f.out[i * 4];
+				if (want[i] && c[1] > 0.7f && c[0] < 0.3f && c[2] < 0.4f)
+					found++, any[i] = 1;
+			}
+			return found;
+		};
+		s.ssrEven = true;
+		Frame fe = Render(s);
+		const int foundEven = count(fe);
+		SavePng("ssr_rail_even", fe);
+		std::fill(any.begin(), any.end(), 0);
+		s.ssrEven = false;
+		Frame fn = Render(s);
+		CHECK(AllFinite(fn), "non-finite output with the rail");
+		SavePng("ssr_rail", fn);
+		int fewest = count(fn);
+		for (int k = 1; k < 8; k++)
+		{
+			s.frameOffset = (float)fmod(k * 0.6180339887498949, 1.0);
+			fewest = std::min(fewest, count(Render(s)));
+		}
+		int found8 = 0;
+		for (char c : any)
+			found8 += c;
+		printf("  %d water pixels reflect the rail: even steps find it in %d; noisy steps in at least %d a frame, %d (%.0f%%) in any of 8 frames\n",
+			wanted, foundEven, fewest, found8, 100.0 * found8 / (wanted ? wanted : 1));
+		CHECK(wanted > 60, "too little water reflects the rail (%d pixels)", wanted);
+		CHECK(foundEven < wanted / 10, "the even steps found the rail in %d of %d pixels (the case should step over it)", foundEven, wanted);
+		CHECK(fewest > wanted / 20, "the noisy steps found the rail in only %d of %d pixels in a frame", fewest, wanted);
+		CHECK(found8 > wanted * 3 / 4, "over 8 frames the noisy steps found the rail in only %d of %d pixels", found8, wanted);
+		g_railH = 0;
+		W = 320;
+		H = 180;
 		SetCamera();
 	}
 

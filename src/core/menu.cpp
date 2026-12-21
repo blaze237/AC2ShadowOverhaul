@@ -46,11 +46,12 @@ typedef HRESULT(WINAPI* PFN_D3DXCreateFontA)(IDirect3DDevice9*, INT, UINT, UINT,
 
 bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 {
-	if (m_font && height == m_height)
+	if (m_font && height == m_height && dev == m_dev)
 		return true;
 	if (m_font)
-		m_font->vt->Release(m_font);
+		m_font->vt->Release(m_font); // also one made on the game's last device, if it made a new one
 	m_font = nullptr;
+	m_dev = nullptr;
 	if (m_failed)
 		return false;
 	// D3DX: the version the game loads, else the last one.
@@ -77,6 +78,7 @@ bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 	}
 	m_font = (Font*)font;
 	m_height = height;
+	m_dev = dev;
 	return true;
 }
 

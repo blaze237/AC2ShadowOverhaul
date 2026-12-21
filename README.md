@@ -38,7 +38,7 @@ lighting effects the 2009 renderer never had.
   alone - unlike a post-process AO, which darkens all of them.
 - **Contact shadows.** Short shadows traced through the scene depth towards the sun, for the small
   detail the shadow map is too coarse for: where feet, crates and ledges meet the ground, folds in
-  clothing, window frames. Only sunlight is darkened.
+  clothing, window frames. Only sunlight is darkened; `Strength` (0-1) sets how much of it.
 - **Surface normals.** Ambient occlusion, contact shadows and SSGI read each surface's own normal
   as the game lights it, normal map detail included, which the game's shaders now pass along with
   their lighting; where a shader doesn't, or the normal doesn't fit the surface the depth shows, the
@@ -102,12 +102,21 @@ lighting effects the 2009 renderer never had.
 - **Temporal anti-aliasing (TAA).** Smooths jagged edges and shimmer by blending each frame with
   the previous ones, at engine level: the game's geometry is jittered by a fraction of a pixel each
   frame and the result is resolved before bloom and tone mapping, so the HUD stays sharp.
+- **Crisp, not blurry.** While the camera moves, TAA lets each new frame count more the more its
+  re-fetch of the history would soften it (`[TAA] MotionSharpness`), so the softening doesn't pile
+  up over frames. A contrast-adaptive sharpen (`[TAA] Sharpness`) brings back texture detail;
+  `SharpenOvershoot` limits its halos (0 = none at all, but a much subtler sharpen). `MotionPixels`, `Feedback` and `MotionFeedback` fine-tune the trade-off between
+  sharpness and shimmer, and `SharpEdgeHistory` (off by default) sharpens the history beside the
+  edges of nearer things. All of these are in the TAA menu.
 - **The other effects work with it, but don't need it.** Every effect accounts for TAA's jitter when
   it reconstructs positions from depth, and while TAA runs the volumetric fog varies its sampling
   noise every frame for TAA to average out (`[TAA] AssistEffects`). Ambient occlusion, contact
   shadows and SSGI keep the same noise as without TAA: TAA can't follow moving characters (the game
   has no motion vectors), so per-frame noise on them would show through as noise and swimming. With
   TAA off each effect behaves exactly as it does on its own.
+- **Water stays lively under TAA.** The water marks where it is drawn, and TAA gives each new frame
+  more weight there (`[TAA] WaterResponse`), so moving waves and their bends of the reflection
+  aren't averaged flat. On water the reflection's sampling noise stays the same every frame.
 
 ### Motion
 
@@ -116,7 +125,10 @@ lighting effects the 2009 renderer never had.
   movement since the last frame, so near things streak more than far ones, and a depth-aware filter
   keeps the edges of things in front correct. Ezio moves with the camera, so the blur fades out over
   the first few metres (`NearFadeStart` / `NearFadeEnd`, 3 and 7 m) and he stays sharp while the
-  street behind him streaks. Nothing runs while the camera stands still.
+  street behind him streaks. On horseback the camera sits further back and the horse fills the near
+  metres, so riding has its own pair (`HorseNearFadeStart` / `HorseNearFadeEnd`, 5 and 10 m); the
+  plugin sees when the game's horse camera is in use and eases between the two over half a second.
+  Nothing runs while the camera stands still.
 
 ### Everything
 

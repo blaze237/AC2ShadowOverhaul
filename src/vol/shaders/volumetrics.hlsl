@@ -180,7 +180,16 @@ float4 PS_FogMarch(VPOS_T vposIn : VPOS) : COLOR
 	float3 lsDir = float3(dot(c_Light0.xyz, dir), dot(c_Light1.xyz, dir), dot(c_Light2.xyz, dir));
 	float3 sunLight = c_SunCol.rgb * Phase(dot(dir, c_SunDir.xyz), c_SunDir.w);
 
-	float steps = c_Right.w;
+	// A ray climbing out of the fog stops where the densest the noise can make it is a thousandth of
+	// the density at the base height: what lies beyond can't change the result visibly.
+	if (dir.z > 0.0 && c_Medium.y > 0.0)
+	{
+		float zTop = c_Medium.z + log(1000.0 * (1.0 + c_Noise.w)) / c_Medium.y;
+		tEnd = min(tEnd, max((zTop - eye.z) / dir.z, 0.0));
+	}
+	// Steps by the ray's length: the square root keeps the first step (tEnd / steps^2) as short as on a
+	// full-length ray, so the street a few metres ahead gets 8 steps rather than all of them.
+	float steps = tEnd > 0.0 ? clamp(ceil(c_Right.w * sqrt(tEnd / c_Eye.w)), 8.0, c_Right.w) : 0.0;
 	// The step offset: interleaved gradient noise plus c_Medium.w, which is 0 without TAA (the same
 	// pattern every frame, as the blur expects; frac(n + 0) = n) and a low-discrepancy sequence over
 	// the frames while TAA averages them (core::Scene_NoiseOffset).
@@ -214,6 +223,9 @@ float4 PS_FogMarch(VPOS_T vposIn : VPOS) : COLOR
 		float stepT = exp(-density * (t1 - t0));
 		scattered += transmittance * (sun + c_Ambient.rgb * sky) * (1.0 - stepT);
 		transmittance *= stepT;
+		// Under 1% of the light behind still gets through: the rest of the ray can't add visibly.
+		if (transmittance < 0.01)
+			break;
 	}
 	return float4(scattered, transmittance);
 }
@@ -288,24 +300,37 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 	if (c_Medium.x > 0.0)
 	{
 		// Bilinear upsampling, with each of the 4 fog-res pixels weighted down when it stands for a
-		// different depth (so fog doesn't bleed across silhouettes).
+		// different depth (so fog doesn't bleed across silhouettes). Each fog-res pixel sits at the
+		// full-res pixel it was marched through (FogToFull). When none of the 4 is at this pixel's
+		// depth (a thin pole, a gap between rooftops), the one closest in depth is used rather than
+		// the background's fog.
 		float zf = FogZ(FetchD(p));
-		float2 lc = (p + 0.5) / c_Proj2.z - 0.5;
+		float2 lc = (p - floor(c_Proj2.z * 0.5)) / c_Proj2.z;
 		float2 base = floor(lc);
 		float2 f = lc - base;
 		float4 sum = 0;
 		float wsum = 0;
+		float4 nearest = 0;
+		float nearestDz = 1e30;
 		static const float2 kCorner[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
 		[unroll] for (int k = 0; k < 4; k++)
 		{
 			float2 o = kCorner[k];
 			float2 q = clamp(base + o, 0.0, c_Low.xy - 1.0);
 			float2 bw2 = lerp(1.0 - f, f, o);
-			float w = bw2.x * bw2.y * (1e-3 + DepthWeight(LowZ(q), zf, 0.05));
-			sum += FetchFog(q) * w;
+			float zq = LowZ(q);
+			float4 fq = FetchFog(q);
+			float w = bw2.x * bw2.y * DepthWeight(zq, zf, 0.05);
+			sum += fq * w;
 			wsum += w;
+			float dz = abs(zq - zf);
+			if (dz < nearestDz)
+			{
+				nearestDz = dz;
+				nearest = fq;
+			}
 		}
-		fog = sum / wsum;
+		fog = wsum > 1e-4 ? sum / wsum : nearest;
 		// The sky. Seen through the fog like the scene (scene x T + light), the sky low over the horizon
 		// fades to the fog's colour just as the hills and rooftops in front of it do, so they meet
 		// without a seam; rays further up leave the fog within metres and barely change. With the

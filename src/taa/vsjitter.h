@@ -10,7 +10,8 @@
 // result is bit-identical to the original. c255 is unused by all 106 vertex shaders in AC2's frame
 // dump (the highest constant used is c245, the end of g_BoneMatrixArray); shaders that do use it,
 // that address constants relatively without a constant table, that have no free temp, or whose
-// position doesn't depend on a constant (full-screen passes) are left alone.
+// position doesn't depend on a constant (full-screen passes) are left alone. The game's shaders that
+// read c255 get the game's own value in it at their draws (taa.cpp, "c255: the game's or ours").
 #pragma once
 
 #include <windows.h>
@@ -33,5 +34,10 @@ struct VsJitterInfo
 // Returns true and fills `out` when the shader was rewritten; otherwise `reason` says why not.
 // `info` is filled as far as the analysis got.
 bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason);
+
+// Does this vertex shader read c255 from the device (so needs the game's value there, not the
+// jitter)? True also when it can't tell (vs_1_x, unparsable, relative addressing without a constant
+// table); false for a c255 the shader defines itself.
+bool VsJitter_ReadsJitterReg(const DWORD* code);
 
 } // namespace taa

@@ -18,6 +18,8 @@ enum
 	ITEM_SAMPLES,
 	ITEM_NEAR_START,
 	ITEM_NEAR_END,
+	ITEM_HORSE_START,
+	ITEM_HORSE_END,
 	ITEM_DEBUG,
 	ITEM_COUNT
 };
@@ -33,12 +35,16 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Samples", "MotionBlur", "Samples", true },
 	{ "Near fade: no blur within", "MotionBlur", "NearFadeStart", true },
 	{ "Near fade: full blur beyond", "MotionBlur", "NearFadeEnd", true },
+	{ "Horseback fade: no blur within", "MotionBlur", "HorseNearFadeStart", true },
+	{ "Horseback fade: full blur beyond", "MotionBlur", "HorseNearFadeEnd", true },
 	{ "Debug view", "MotionBlur", "DebugView", true },
 };
 // Saves aren't logged (each change is).
 const core::MenuDef kDef = { core::MENU_MOTIONBLUR, "AC2 Shadow Overhaul - Motion blur", "Motion blur menu", "Motion blur settings", kItems,
 	ITEM_COUNT, false, false };
 const char* const kDebugViews[] = { "off", "velocity" };
+
+bool IsDistance(int item) { return item == ITEM_NEAR_START || item == ITEM_NEAR_END || item == ITEM_HORSE_START || item == ITEM_HORSE_END; }
 
 float* FloatOf(MbSettings& s, int item)
 {
@@ -48,6 +54,8 @@ float* FloatOf(MbSettings& s, int item)
 	case ITEM_SHUTTER: return &s.shutter;
 	case ITEM_NEAR_START: return &s.nearStart;
 	case ITEM_NEAR_END: return &s.nearEnd;
+	case ITEM_HORSE_START: return &s.horseStart;
+	case ITEM_HORSE_END: return &s.horseEnd;
 	}
 	return nullptr;
 }
@@ -69,7 +77,7 @@ protected:
 			snprintf(buf, n, "%d", s.samples);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%s", kDebugViews[s.debugView]);
-		else if (item == ITEM_NEAR_START || item == ITEM_NEAR_END)
+		else if (IsDistance(item))
 			snprintf(buf, n, "%.1f m", *FloatOf(s, item));
 		else
 			snprintf(buf, n, "%.2f", *FloatOf(s, item));
@@ -87,7 +95,7 @@ protected:
 			snprintf(buf, n, "%d", s.samples);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%d", s.debugView);
-		else if (item == ITEM_NEAR_START || item == ITEM_NEAR_END)
+		else if (IsDistance(item))
 			snprintf(buf, n, "%.1f", *FloatOf(s, item));
 		else
 			snprintf(buf, n, "%.2f", *FloatOf(s, item));
@@ -107,14 +115,15 @@ protected:
 			s.debugView = (s.debugView + dir + 2) % 2;
 		else
 		{
-			const float step = item == ITEM_SHUTTER ? 0.05f : item == ITEM_NEAR_START || item == ITEM_NEAR_END ? 0.5f : 0.1f;
+			const float step = item == ITEM_SHUTTER ? 0.05f : IsDistance(item) ? 0.5f : 0.1f;
 			float* v = FloatOf(s, item);
 			*v = roundf((*v + dir * step) / step) * step; // stay on the step grid
 		}
 		Mb_SetSettings(s); // clamps; Format then shows the clamped value
 		s = Mb_GetSettings();
 		return s.on != before.on || s.strength != before.strength || s.shutter != before.shutter || s.maxBlur != before.maxBlur || s.samples != before.samples ||
-			s.debugView != before.debugView || s.nearStart != before.nearStart || s.nearEnd != before.nearEnd;
+			s.debugView != before.debugView || s.nearStart != before.nearStart || s.nearEnd != before.nearEnd ||
+			s.horseStart != before.horseStart || s.horseEnd != before.horseEnd;
 	}
 
 	bool Status(char* buf, size_t n) override
