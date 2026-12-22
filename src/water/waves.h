@@ -99,4 +99,36 @@ struct WaveClock
 constexpr float kMipSigma = 0.8f;
 void LevelConstants(const Tile& t, int level, double time, float c0[4], float waves[kWaves][4]);
 
+// ---- Caustics --------------------------------------------------------------------------------------
+//
+// The caustics' pattern (shaders/water.hlsl VS_CausticsSplat) is made from the slopes of the waves over
+// one tile the size of tile A: tile A's own waves, and tile B's fitted to that size (whole cycles
+// across it: each a few percent longer or shorter, its slope and speed kept). So the light dances with
+// the waves above it, without tile B's short repeat. The swell is left out (its curvature is a
+// quarter of tile A's: it hardly gathers light at these depths).
+enum
+{
+	kCausticGrid = 512,   // cells of light across the tile, and the slope tile's texels
+	kCausticMargin = 64,  // cells past each edge, for light that lands across it
+	kCausticChunk = 160,  // cells across one draw (16-bit indices)
+	kCausticSize = 1024,  // the pattern's pixels
+	kCausticLevels = 11,
+	kCausticDepths = 4,   // a channel each
+};
+static_assert((kCausticGrid + 2 * kCausticMargin) % kCausticChunk == 0, "the chunks must cover the grid");
+// The depths the pattern is made at, metres at wave size 1 (bigger waves gather light further down):
+// 0.35, 0.88, 2.2 and 5.5 m.
+constexpr float kCausticDepth0 = 0.35f, kCausticRatio = 2.5f;
+// How far light lands to the side per metre of depth and unit of slope: 1 - 1 / 1.333 (small angles).
+constexpr float kCausticBend = 0.25f;
+
+// The blur of the sun's disc at the deepest of them, in the pattern's pixels: its radius, 0.0047 / 1.333
+// per metre of depth (at wave size 1).
+constexpr float kCausticSunBlur = 0.0035f * kCausticDepth0 * kCausticRatio * kCausticRatio * kCausticRatio * kCausticSize / kTileA;
+
+void BuildCausticTile(const Tile& a, const Tile& b, Tile& fitted); // tile B's waves on tile A's size
+// As LevelConstants, for the slope tile (kCausticGrid texels, both tiles' waves added into it):
+// waves too short for the grid filtered out.
+void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4]);
+
 } // namespace water

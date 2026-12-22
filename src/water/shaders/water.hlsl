@@ -7,7 +7,7 @@
 //
 // PS_Water runs with the game's water vertex shader (VS 98842530) and reads the game's constants
 // where the game's water shader has them (the registers below are its constant table's; water.cpp
-// copies them into these when a variant keeps them elsewhere). Ours are c200-c211. Samplers: the
+// copies them into these when a variant keeps them elsewhere). Ours are c200-c212. Samplers: the
 // game's s7 (planar reflection, half resolution, screen space), s8 (z/w of the opaque scene), s12
 // (world lightmap), s14 (cloud shadows), s15 (sun shadow atlas); ours s1 (a copy of the scene
 // colour taken just before the first water draw of the frame), s2 / s3 (wave tiles, see PS_Waves).
@@ -71,11 +71,18 @@ float4 c_Ssr REG(c208); // screen-space reflections: strength, farthest (m), thi
 // distance), w: 1 / the distance it's reached at (0: none, the material has one colour).
 float4 c_Refl2 REG(c209);
 // x: the screen-space reflections' per-frame noise offset (0..1: core::Scene_NoiseOffset, 0 without TAA).
+// y: how strong the caustics are out of the sun (0-1); z: 1 when c_WorldToLight is known.
 float4 c_Frame REG(c210);
 // The wave Fresnel (c_Absorb.w at 0 m) with distance: x the far value minus the near one (0: the same
 // everywhere), y 1 / the distance the far value is reached at (m), z the ramp's curve (1: linear;
 // more: stays near the near value longer, rising late towards the far distance; less: early).
 float4 c_Fresnel REG(c211);
+// Caustics (PS_BedCaustics): strength, 1 / the pattern's tile size (m), how fast the pattern washes out
+// with depth (1/m), 1 / the first of the pattern's depths (m).
+float4 c_Caustics REG(c212);
+// World to shadow space (the water vertex shader's g_WorldToLightProjVS: water.cpp), for the shade on what's
+// under the water.
+float4 c_WorldToLight[3] REG(c213);
 
 sampler2D s_Reflection : register(s7);
 sampler2D s_Depth      : register(s8);
@@ -164,6 +171,21 @@ float SunShadow(float3 ls, float3 lsNormal)
 	float2 f = frac(uv * g_ShadowMapSize.xy);
 	float pcf = lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);
 	return lerp(pcf, 1.0, fade);
+}
+
+// How much sun gets to a point under the water (its normal n), as the game lights it there: the shade on
+// the thing itself. The water's surface in front of it is somewhere else to the sun: a wall in the shade
+// of a bridge can be seen through sunlit water, and a sunlit one through shaded water. (Without the
+// matrix, the surface's own shadow position is all there is.)
+float3 SunUnder(WaterIn i, float3 bed, float3 n)
+{
+	float3 ls = i.shadow, lsN = float3(i.tanX.w, i.tanY.w, i.normal.w);
+	if (c_Frame.z > 0.0)
+	{
+		ls = float3(dot(c_WorldToLight[0], float4(bed, 1)), dot(c_WorldToLight[1], float4(bed, 1)), dot(c_WorldToLight[2], float4(bed, 1)));
+		lsN = float3(dot(c_WorldToLight[0].xyz, n), dot(c_WorldToLight[1].xyz, n), dot(c_WorldToLight[2].xyz, n));
+	}
+	return SunShadow(ls, lsN) * tex2D(s_Cloud, bed.xy * g_CloudUVScaleOffset.xy + g_CloudUVScaleOffset.zw).rgb;
 }
 
 float3 AmbientCube(float3 n)
@@ -527,6 +549,10 @@ float4 Water(WaterIn i, bool ssr, bool shadowed)
 	float alpha = saturate(edge / max(c_Shore.x, 1e-3));
 
 	int view = (int)c_Shore.w;
+	// The caustics alone (0.5: no change), or what's under the water with its marks: PS_BedCaustics has put
+	// them in the scene copy.
+	if (!ssr && (view == 7 || view == 8))
+		return float4(tex2Dlod(s_Scene, float4(uv, 0, 0)).rgb, 1);
 	if (!ssr && view == 1)
 		return float4(N * 0.5 + 0.5, 1);
 	if (!ssr && view == 2)
@@ -622,6 +648,167 @@ WaterOut PS_WaterT1NS(WaterInT1NS i)
 WaterOut PS_WaterT1NSSSR(WaterInT1NS i)
 {
 	return Out(Water(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), true, false), i.world.xyz);
+}
+
+// ---- Caustics --------------------------------------------------------------------------------------
+//
+// The sun's light, bent by the waves, gathers into a net of bright lines on what's under the water.
+// The pattern: a grid of points over a wave tile (the surface), each carried to where the light
+// entering there lands at some depth below, drawn with additive blending; a triangle of light that
+// lands squeezed to half its area is twice as bright (VS_CausticsSplat / PS_CausticsSplat). Folded
+// parts of the grid land over each other and add up, which gives the sharp lines and cusps. No light is
+// gained or lost: the pattern's mean is 1. One texture holds it at four depths (a channel each,
+// CAUSTIC_RATIO apart), wrapped, with mipmaps (PS_CausticsFilter).
+//
+// PS_BedCaustics lays it on the scene copy under the water: each water mesh is drawn once more, into
+// the copy, before its own draw (water.cpp: the pre-pass), multiplying what's there. PS_Water then
+// refracts and absorbs it with the rest of what's under the surface.
+
+#define CAUSTIC_RATIO 2.5 // waves.h kCausticRatio
+
+float4 c_Splat REG(c0); // the chunk's first cell x, y; 1 / cells across the tile; landing shift (tiles) per slope
+float4 c_SplatSize REG(c1); // the pattern's pixels across
+float4 c_CausticsFilter REG(c0); // 1 / pixels across, the taps' offset (uv), the source's mip level, the sun's blur (uv; 0: none)
+sampler2D s_CausticWaves : register(s0); // vertex sampler 0: the slopes of the waves
+sampler2D s_CausticSource : register(s0);
+sampler2D s_Caustics : register(s1); // the pattern, in place of the scene copy (the pre-pass's target)
+
+#ifdef WATER_D3D11
+#define POSITION_T SV_Position
+#else
+#define POSITION_T POSITION
+#endif
+struct SplatOut
+{
+	float2 surface : TEXCOORD0; // where on the surface the light entered (tiles)
+	float4 pos : POSITION_T;
+};
+
+SplatOut VS_CausticsSplat(float2 cell : POSITION)
+{
+	SplatOut o;
+	// The slope tile has a texel per cell: read at its centre.
+	o.surface = (cell + c_Splat.xy + 0.5) * c_Splat.z;
+	float2 slope = tex2Dlod(s_CausticWaves, float4(o.surface, 0, 0)).xy;
+	// Light bends towards the crests (the surface is a lens there). The grid reaches an eighth of a tile
+	// past the edges, for what lands across them.
+	float2 p = o.surface + clamp(slope * c_Splat.w, -0.12, 0.12);
+	o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0, 1);
+#ifndef WATER_D3D11
+	o.pos.xy += float2(-1.0, 1.0) / c_SplatSize.x; // D3D9's pixel centres
+#endif
+	return o;
+}
+
+// The surface's area over the area it lights here (both constant over a triangle).
+float4 PS_CausticsSplat(float2 surface : TEXCOORD0) : COLOR0
+{
+	float2 dx = ddx(surface), dy = ddy(surface);
+	return min(abs(dx.x * dy.y - dx.y * dy.x) * c_SplatSize.x * c_SplatSize.x, 50.0);
+}
+
+// Each mip level from the one above; level 0 from the light as it landed, the two deeper patterns blurred
+// by the sun's disc (1-2 cm: it isn't a point), which also evens out the thinnest slivers of the grid.
+float4 PS_CausticsFilter(VPOS_T vpos : VPOS) : COLOR0
+{
+	float2 uv = (PIXEL(vpos) + 0.5) * c_CausticsFilter.x;
+	float o = c_CausticsFilter.y, l = c_CausticsFilter.z;
+	float4 c = 0.25 * (tex2Dlod(s_CausticSource, float4(uv + float2(o, o), 0, l)) + tex2Dlod(s_CausticSource, float4(uv + float2(-o, o), 0, l)) +
+		tex2Dlod(s_CausticSource, float4(uv + float2(o, -o), 0, l)) + tex2Dlod(s_CausticSource, float4(uv + float2(-o, -o), 0, l)));
+	float4 ring = 0;
+	[unroll] for (int k = 0; k < 8; k++)
+	{
+		float2 d;
+		sincos(k * 0.785398, d.y, d.x);
+		// The third depth's disc is 2 / 5 of the deepest's.
+		ring.a += tex2Dlod(s_CausticSource, float4(uv + d * c_CausticsFilter.w, 0, l)).a;
+		ring.b += tex2Dlod(s_CausticSource, float4(uv + d * c_CausticsFilter.w * 0.4, 0, l)).b;
+	}
+	c.ba = c_CausticsFilter.w > 0.0 ? lerp(c.ba, ring.ba / 8.0, 0.7) : c.ba;
+	return c;
+}
+
+// The pattern `depth` below the surface (in the pattern's scale): between the two nearest of its
+// depths; at less than the first it fades to none (light can't have gathered yet).
+float CausticAt(float4 c, float depth)
+{
+	float x = depth * c_Caustics.w;
+	float k = clamp(log2(max(x, 1e-4)) / log2(CAUSTIC_RATIO), 0.0, 3.0);
+	float4 w = saturate(1.0 - abs(k - float4(0, 1, 2, 3)));
+	return lerp(1.0, dot(c, w), saturate(x));
+}
+
+// Half of what the scene under the water is multiplied by (the blend doubles it: 2 x source x target).
+float4 BedCaustics(WaterIn i, bool shadowed)
+{
+	clip(i.world.w);
+	float2 uv = (PIXEL(i.vpos) + 0.5) * g_VPosToUV.xy;
+	float zWater = -dot(g_WorldToView[2], float4(i.world.xyz, 1.0));
+	float zBottom = SceneViewZ(uv);
+	float3 bed = i.world.xyz - i.toEye * (zBottom / max(zWater, 1e-3) - 1.0);
+	float depth = i.world.z - bed.z;
+	// Which way what's there faces (the scene's own normals aren't kept), towards the eye.
+	float3 n = cross(ddx(bed), ddy(bed));
+	n = dot(n, i.toEye) < 0.0 ? -n : n;
+	n /= max(length(n), 1e-9);
+	// The way to the sun under water (Snell): steeper than above it.
+	float3 L = g_SunDir.xyz;
+	float2 h = L.xy / 1.333;
+	float3 Lw = float3(h, sqrt(1.0 - min(dot(h, h), 0.9)));
+	// Where this point's light would have come in through calm water, and the pattern there. Red is bent a
+	// little less than blue (exaggerated: really 2% between them), which edges the lines with colour.
+	float2 shift = Lw.xy / Lw.z * depth;
+	float2 at = (bed.xy + shift) * c_Caustics.y;
+	float2 split = (shift * 0.012 + 0.004 * depth) * c_Caustics.y;
+	float3 pattern;
+	pattern.r = CausticAt(tex2D(s_Caustics, at - split), depth * 0.94);
+	pattern.g = CausticAt(tex2D(s_Caustics, at), depth);
+	pattern.b = CausticAt(tex2D(s_Caustics, at + split), depth * 1.06);
+	// Only the sun's share of the light there gathers, not the sky's.
+	float3 there = g_SunColour.rgb * saturate(L.z * 8.0);
+	if (shadowed)
+		there *= SunUnder(i, bed, n);
+	float3 sun = there * saturate(dot(n, Lw));
+	const float3 lum = float3(0.2126, 0.7152, 0.0722);
+	float s = dot(sun, lum);
+	float ambient = dot(AmbientCube(n), lum) + 1e-4;
+	float share = s / (s + ambient);
+	// In the shade, and on the sides turned away from the sun, light scattered about in the water still
+	// ripples: c_Frame.y of what a level sunlit bed gets (a setting; 0: the sun's own light only).
+	float open = dot(g_SunColour.rgb, lum) * Lw.z * saturate(L.z * 8.0);
+	share = max(share, c_Frame.y * open / (open + ambient));
+	float fog = saturate((length(i.toEye) - g_FogParams.x) * g_FogParams.y) * g_FogParams.z;
+	float amount = zBottom < 1e5 && depth > 0.0 ? c_Caustics.x * share * exp(-depth * c_Caustics.z) * (1.0 - fog) : 0.0;
+	// Debug view 8: what the game drew under the water, undimmed, striped (blended by alpha) by why it gets
+	// no caustics: magenta, nothing in the depth target there (over the cleared target's plain colour:
+	// nothing was drawn); green, facing away from the sun, and red, in shade: only c_Frame.y; blue, over
+	// 10 m deep.
+	float4 mark = depth > 10.0 ? float4(0, 0.2, 1, 1) : 0;
+	mark = dot(there, lum) < 0.05 ? float4(1, 0, 0, 1) : mark;
+	mark = dot(n, Lw) < 0.02 ? float4(0, 1, 0, 1) : mark;
+	mark = zBottom >= 1e5 ? float4(1, 0, 1, 1) : mark;
+	mark.a *= frac((PIXEL(i.vpos).x + PIXEL(i.vpos).y) / 48.0) < 0.12 ? 1.0 : 0.0;
+	return c_Shore.w == 8.0 ? mark : float4(0.5 * max(1.0 + amount * (pattern - 1.0), 0.0), 1.0);
+}
+
+float4 PS_BedCaustics(WaterIn i) : COLOR0
+{
+	return BedCaustics(i, true);
+}
+
+float4 PS_BedCausticsNS(WaterInNS i) : COLOR0
+{
+	return BedCaustics(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false);
+}
+
+float4 PS_BedCausticsT1(WaterInT1 i) : COLOR0
+{
+	return BedCaustics(FromT1(i), true);
+}
+
+float4 PS_BedCausticsT1NS(WaterInT1NS i) : COLOR0
+{
+	return BedCaustics(FromNS(i.world, i.tanX, i.tanY, i.normal, i.toEye, i.vpos), false);
 }
 
 // ---- PS_WaterDraw: the "which water draw" debug view -----------------------------------------------

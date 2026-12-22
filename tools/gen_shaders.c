@@ -102,6 +102,13 @@ static const Shader kWater[] = {
 	{ "PS_WaterT1SSR", "ps_3_0", "kWaterT1SsrPs" },
 	{ "PS_WaterT1NS", "ps_3_0", "kWaterT1NsPs" },
 	{ "PS_WaterT1NSSSR", "ps_3_0", "kWaterT1NsSsrPs" },
+	{ "VS_CausticsSplat", "vs_3_0", "kCausticsSplatVs" }, /* the caustics' pattern */
+	{ "PS_CausticsSplat", "ps_3_0", "kCausticsSplatPs" },
+	{ "PS_CausticsFilter", "ps_3_0", "kCausticsFilterPs" },
+	{ "PS_BedCaustics", "ps_3_0", "kBedCausticsPs" }, /* onto the scene copy, with the game's water vertex shader (4 layouts) */
+	{ "PS_BedCausticsNS", "ps_3_0", "kBedCausticsNsPs" },
+	{ "PS_BedCausticsT1", "ps_3_0", "kBedCausticsT1Ps" },
+	{ "PS_BedCausticsT1NS", "ps_3_0", "kBedCausticsT1NsPs" },
 	{ "PS_WaterDraw", "ps_3_0", "kWaterDrawPs" }, /* the "which water draw" debug view */
 };
 #define N(a) (sizeof(a) / sizeof((a)[0]))

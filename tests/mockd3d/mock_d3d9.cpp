@@ -198,6 +198,26 @@ struct MockDecl : MockUnknown<IDirect3DVertexDeclaration9>
 	}
 };
 
+// Vertex and index buffers: their size and what was written (kept, so pointers stay unique).
+template <class I, class Desc> struct MockBuffer : MockUnknown<I>
+{
+	std::vector<unsigned char> data;
+	STDMETHOD(SetPrivateData)(REFGUID, const void*, DWORD, DWORD) override { return S_OK; }
+	STDMETHOD(GetPrivateData)(REFGUID, void*, DWORD*) override { return D3DERR_NOTFOUND; }
+	STDMETHOD(FreePrivateData)(REFGUID) override { return S_OK; }
+	STDMETHOD_(DWORD, SetPriority)(DWORD) override { return 0; }
+	STDMETHOD_(DWORD, GetPriority)() override { return 0; }
+	STDMETHOD_(void, PreLoad)() override {}
+	STDMETHOD_(D3DRESOURCETYPE, GetType)() override { return D3DRTYPE_VERTEXBUFFER; }
+	STDMETHOD(Lock)(UINT at, UINT, void** p, DWORD) override
+	{
+		*p = data.data() + at;
+		return S_OK;
+	}
+	STDMETHOD(Unlock)() override { return S_OK; }
+	STDMETHOD(GetDesc)(Desc*) override { return E_NOTIMPL; }
+};
+
 // The state a D3DSBT_ALL state block holds (not render targets or depth).
 struct State
 {
@@ -328,6 +348,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	MockDevice(const D3DPRESENT_PARAMETERS* pp) { CreateSwapChain(pp); }
 	STDMETHOD_(ULONG, AddRef)() override { return 1; }
 	STDMETHOD_(ULONG, Release)() override { return 0; }
+	STDMETHOD(GetDirect3D)(IDirect3D9** out) override;
 	STDMETHOD(GetDeviceCaps)(D3DCAPS9* caps) override
 	{
 		memset(caps, 0, sizeof(*caps));
@@ -626,9 +647,13 @@ struct MockDevice : Gen_IDirect3DDevice9
 		d.zWrite = st.rs[D3DRS_ZWRITEENABLE];
 		memcpy(d.tex, st.tex, sizeof(d.tex));
 		memcpy(d.psConst, st.psConst, sizeof(d.psConst));
+		memcpy(d.c213, st.psConst[213], sizeof(d.c213));
 		memcpy(d.c255, st.vsConst[255], sizeof(d.c255));
 		d.lodBias0 = st.samp[0][D3DSAMP_MIPMAPLODBIAS];
 		d.up = up;
+		d.vb0 = vb0;
+		d.ib = ib;
+		d.vsSampler0 = st.samp[17][D3DSAMP_ADDRESSU];
 		d.ds = ds;
 		d.zEnable = st.rs[D3DRS_ZENABLE];
 		d.zFunc = st.rs[D3DRS_ZFUNC];
@@ -676,6 +701,47 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(ColorFill)(IDirect3DSurface9*, const RECT*, D3DCOLOR) override
 	{
 		g_ao.colorFills++;
+		return S_OK;
+	}
+
+	IDirect3DVertexBuffer9* vb0 = nullptr;
+	UINT vb0Offset = 0, vb0Stride = 0;
+	IDirect3DIndexBuffer9* ib = nullptr;
+	STDMETHOD(CreateVertexBuffer)(UINT n, DWORD, DWORD, D3DPOOL, IDirect3DVertexBuffer9** out, HANDLE*) override
+	{
+		auto b = new MockBuffer<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC>;
+		b->data.resize(n);
+		*out = b;
+		return S_OK;
+	}
+	STDMETHOD(CreateIndexBuffer)(UINT n, DWORD, D3DFORMAT, D3DPOOL, IDirect3DIndexBuffer9** out, HANDLE*) override
+	{
+		auto b = new MockBuffer<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC>;
+		b->data.resize(n);
+		*out = b;
+		return S_OK;
+	}
+	STDMETHOD(SetStreamSource)(UINT i, IDirect3DVertexBuffer9* b, UINT offset, UINT stride) override
+	{
+		if (i == 0)
+			vb0 = b, vb0Offset = offset, vb0Stride = stride;
+		return S_OK;
+	}
+	STDMETHOD(GetStreamSource)(UINT i, IDirect3DVertexBuffer9** b, UINT* offset, UINT* stride) override
+	{
+		*b = i == 0 ? vb0 : nullptr;
+		*offset = i == 0 ? vb0Offset : 0;
+		*stride = i == 0 ? vb0Stride : 0;
+		return S_OK;
+	}
+	STDMETHOD(SetIndices)(IDirect3DIndexBuffer9* b) override
+	{
+		ib = b;
+		return S_OK;
+	}
+	STDMETHOD(GetIndices)(IDirect3DIndexBuffer9** b) override
+	{
+		*b = ib;
 		return S_OK;
 	}
 
@@ -771,5 +837,12 @@ struct MockD3D : Gen_IDirect3D9
 		return S_OK;
 	}
 };
+
+HRESULT MockDevice::GetDirect3D(IDirect3D9** out)
+{
+	static MockD3D d3d; // not counted, like the one the test creates
+	*out = &d3d;
+	return S_OK;
+}
 
 extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT) { return new MockD3D; }

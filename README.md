@@ -90,6 +90,11 @@ lighting effects the 2009 renderer never had.
     shadows.
   - **The finishing touches.** A thin line of foam where the water meets walls and steps, the edges
     blended softly into what's under them, and the game's fog over it all.
+  - **Caustics.** The waves gather the sunlight into a moving net of bright lines on whatever is under
+    the water: the bottom, steps, walls, a boat's hull. It is worked out from the same waves, sharpens
+    and blurs with depth, is weaker in shade (how much is a setting) and fades at night and in murky
+    water. Needs something to land on, and the game leaves out the bottom of much of its deep water:
+    the open Venetian lagoon has none.
   - **Screen-space reflections.** On top of the game's mirror reflection, which leaves out a lot of
     detail, what is on screen (posts, boats, people, the fronts of buildings) is reflected too.
     Where the screen has nothing to reflect, the game's reflection shows.
@@ -350,7 +355,10 @@ generate yourself from your own copy of the game; none of the game's code or dat
   wave tiles. Each tile is a sum of 28 directional waves whose wave vectors are whole numbers of
   cycles across it, so it tiles, with their phases of the frame, and it is mipmapped so the slope
   variance widens the sun's highlight in the distance. Everything the swap changes is put back after
-  the draw through a recorded state block.
+  the draw through a recorded state block. The caustics' pattern is made each frame by sending a
+  512 x 512 grid of light through the waves and adding up where it lands at four depths; each water
+  mesh is then drawn once more, into the scene copy, just before its own draw (`Fx_BeforePrePass`),
+  to lay the pattern on what's under it.
 - `src/crashlog.cpp` logs the faulting address, stack and address-space use when the game crashes.
 
 ## Disclaimer

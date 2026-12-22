@@ -232,6 +232,9 @@ static const E2EShader kE2EShaders[] = {
 	{ mb::kMbNeighborMaxPs, sizeof(mb::kMbNeighborMaxPs), FX_MB, "mb-neighbormax" },
 	{ mb::kMbReconstructPs, sizeof(mb::kMbReconstructPs), FX_MB, "mb-reconstruct" },
 	{ water::kWaterWavesPs, sizeof(water::kWaterWavesPs), FX_WATER, "water-waves" },
+	{ water::kCausticsSplatPs, sizeof(water::kCausticsSplatPs), FX_WATER, "caustics-splat" },
+	{ water::kCausticsFilterPs, sizeof(water::kCausticsFilterPs), FX_WATER, "caustics-filter" },
+	{ water::kBedCausticsPs, sizeof(water::kBedCausticsPs), FX_WATER, "bed-caustics" }, // a water draw, made into the scene copy first
 };
 
 static const E2EShader* E2E_Shader(const MockDraw& d)

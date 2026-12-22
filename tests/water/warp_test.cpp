@@ -34,6 +34,9 @@
 //               looking steeply down, the rays coming back towards it: they find the wall behind the
 //               water, and not a bar they pass behind by more than the thickness
 //   clock     - the waves' time (waves.h WaveClock) goes on without a jump over a change of speed or a pause
+//   caustics  - the pattern: a mean of 1 at every depth, and the same net as light traced through the
+//               same waves on the CPU; on the canal's floor: where the CPU puts it, the mean light
+//               kept, nothing in shadow, stronger with the setting
 //   close up  - about 1.4 mm per pixel: the rendered wave normals against the waves summed on the CPU
 //               (the tiles' texel facets, the cause of the dimpled look close up, were 4.6% then)
 // Writes water_warp_<case>.png (top: the scene without water, bottom: with it); the close up also
@@ -325,7 +328,8 @@ static ID3D11Buffer* Upload(const void* data, size_t size)
 	return cb;
 }
 
-static ID3D11SamplerState *g_point, *g_linearClamp, *g_wrapAniso;
+static ID3D11SamplerState *g_point, *g_linearClamp, *g_wrapAniso, *g_wrapPoint;
+static void WritePng(const char* path, const std::vector<uint8_t>& rgb, UINT w, UINT h);
 
 static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D11ShaderResourceView*>>& srvs)
 {
@@ -340,7 +344,7 @@ static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D
 		// As the plugin sets them: wave tiles wrapped and filtered with mipmaps, the scene copy linear,
 		// the game's reflection linear, depths and the shadow map point.
 		ID3D11SamplerState* st = g_point;
-		if (s.first == "s_WaveA" || s.first == "s_WaveB")
+		if (s.first == "s_WaveA" || s.first == "s_WaveB" || s.first == "s_Caustics" || s.first == "s_CausticSource")
 			st = g_wrapAniso;
 		else if (s.first == "s_Scene" || s.first == "s_Reflection" || s.first == "s_Cloud" || s.first == "s_Lightmap")
 			st = g_linearClamp;
@@ -353,7 +357,7 @@ static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D
 static ID3D11VertexShader* g_vsFull;
 static ID3D11InputLayout* g_layoutFull;
 static ID3D11Buffer* g_vbFull;
-static Pass g_waves, g_water, g_waterSsr, g_waterSsrEven;
+static Pass g_waves, g_water, g_waterSsr, g_waterSsrEven, g_splat, g_filter, g_bed;
 
 // As water.cpp's DrawTile: every mip level drawn by PS_Waves from the waves filtered for it.
 static void DrawWaves(const Target& out, const Tile& t, double time)
@@ -408,6 +412,242 @@ static void DrawWaves(const Target& out, const Tile& t, double time)
 			g_ctx->UpdateSubresource(out.tex, D3D11CalcSubresource(l, 0, td.MipLevels), nullptr, lv.data(), n * 8, 0);
 		}
 	}
+}
+
+// As water.cpp's MakeCaustics: the slopes, the grid of light onto four depths, the mip levels.
+static Target MakeCaustics(float waveSize, float wind, double time, float strength)
+{
+	Tile a, b, fitted;
+	BuildTiles(waveSize, wind, a, b);
+	BuildCausticTile(a, b, fitted);
+	static ID3D11VertexShader* vs = nullptr;
+	static ID3D11InputLayout* layout = nullptr;
+	static ID3D11Buffer *vb = nullptr, *ib = nullptr;
+	const UINT side = kCausticChunk + 1;
+	if (!vs)
+	{
+		ID3DBlob* code = Compile("VS_CausticsSplat", "vs_4_0");
+		g_dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs);
+		D3D11_INPUT_ELEMENT_DESC el = { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+		g_dev->CreateInputLayout(&el, 1, code->GetBufferPointer(), code->GetBufferSize(), &layout);
+		code->Release();
+		std::vector<float> v;
+		std::vector<uint16_t> ix;
+		for (UINT y = 0; y < side; y++)
+			for (UINT x = 0; x < side; x++)
+				v.push_back((float)x), v.push_back((float)y);
+		for (UINT y = 0; y + 1 < side; y++)
+			for (UINT x = 0; x + 1 < side; x++)
+				for (UINT k : { y * side + x, y * side + x + 1, (y + 1) * side + x, (y + 1) * side + x, y * side + x + 1, (y + 1) * side + x + 1 })
+					ix.push_back((uint16_t)k);
+		D3D11_BUFFER_DESC bd = { (UINT)(v.size() * 4), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+		D3D11_SUBRESOURCE_DATA sd = { v.data(), 0, 0 };
+		g_dev->CreateBuffer(&bd, &sd, &vb);
+		bd.ByteWidth = (UINT)(ix.size() * 2);
+		bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+		sd.pSysMem = ix.data();
+		g_dev->CreateBuffer(&bd, &sd, &ib);
+	}
+	const auto addBlend = [](UINT8 mask) {
+		D3D11_BLEND_DESC bd = {};
+		auto& r = bd.RenderTarget[0];
+		r.BlendEnable = TRUE;
+		r.SrcBlend = r.DestBlend = r.SrcBlendAlpha = r.DestBlendAlpha = D3D11_BLEND_ONE;
+		r.BlendOp = r.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		r.RenderTargetWriteMask = mask;
+		ID3D11BlendState* b = nullptr;
+		g_dev->CreateBlendState(&bd, &b);
+		return b;
+	};
+	const auto target = [](const Target& t, UINT level) {
+		ID3D11RenderTargetView* rtv = nullptr;
+		D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+		rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rd.Texture2D.MipSlice = level;
+		g_dev->CreateRenderTargetView(t.tex, &rd, &rtv);
+		g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+		D3D11_VIEWPORT vp = { 0, 0, (float)(t.w >> level), (float)(t.h >> level), 0, 1 };
+		g_ctx->RSSetViewports(1, &vp);
+		rtv->Release();
+	};
+	const auto full = [](Pass& p) {
+		ID3D11Buffer* cb = Upload(p.cb.data(), p.cb.size());
+		g_ctx->PSSetShader(p.ps, nullptr, 0);
+		g_ctx->PSSetConstantBuffers(0, 1, &cb);
+		UINT stride = 16, offset = 0;
+		g_ctx->IASetVertexBuffers(0, 1, &g_vbFull, &stride, &offset);
+		g_ctx->IASetInputLayout(g_layoutFull);
+		g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		g_ctx->VSSetShader(g_vsFull, nullptr, 0);
+		g_ctx->Draw(3, 0);
+		cb->Release();
+	};
+	const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	Target slopes = MakeTarget(kCausticGrid, kCausticGrid, fmt), scratch = MakeTarget(kCausticSize, kCausticSize, fmt, nullptr, 0, kCausticLevels),
+		   out = MakeTarget(kCausticSize, kCausticSize, fmt, nullptr, 0, kCausticLevels);
+	const float black[4] = {};
+	g_ctx->ClearRenderTargetView(slopes.rtv, black);
+	g_ctx->ClearRenderTargetView(scratch.rtv, black);
+	ID3D11BlendState* add = addBlend(0xF);
+	target(slopes, 0);
+	g_ctx->OMSetBlendState(add, nullptr, 0xFFFFFFFF);
+	for (const Tile* t : { &a, &fitted })
+	{
+		float c0[4], c[kWaves][4];
+		CausticWaveConstants(*t, time, c0, c);
+		Set(g_waves, "c_WaveParams", c0);
+		Set(g_waves, "c_Waves", c[0], kWaves);
+		full(g_waves);
+	}
+	add->Release();
+	D3D11_RASTERIZER_DESC rd = {};
+	rd.FillMode = D3D11_FILL_SOLID;
+	rd.CullMode = D3D11_CULL_NONE;
+	ID3D11RasterizerState* rs = nullptr;
+	g_dev->CreateRasterizerState(&rd, &rs);
+	g_ctx->RSSetState(rs);
+	target(scratch, 0);
+	float depth = kCausticDepth0;
+	for (int k = 0; k < kCausticDepths; k++, depth *= kCausticRatio)
+	{
+		ID3D11BlendState* one = addBlend((UINT8)(1 << k));
+		g_ctx->OMSetBlendState(one, nullptr, 0xFFFFFFFF);
+		for (int y = -kCausticMargin; y < kCausticGrid + kCausticMargin; y += kCausticChunk)
+			for (int x = -kCausticMargin; x < kCausticGrid + kCausticMargin; x += kCausticChunk)
+			{
+				// The vertex shader's $Globals: c_Splat and c_SplatSize where the pixel shader's reflection has them.
+				Set4(g_splat, "c_Splat", (float)x, (float)y, 1.0f / kCausticGrid, kCausticBend * depth * strength / kTileA);
+				Set4(g_splat, "c_SplatSize", (float)kCausticSize, 0, 0, 0);
+				ID3D11Buffer* cb = Upload(g_splat.cb.data(), g_splat.cb.size());
+				g_ctx->VSSetShader(vs, nullptr, 0);
+				g_ctx->VSSetConstantBuffers(0, 1, &cb);
+				g_ctx->VSSetShaderResources(0, 1, &slopes.srv);
+				ID3D11SamplerState* st = g_wrapPoint;
+				g_ctx->VSSetSamplers(0, 1, &st);
+				g_ctx->PSSetShader(g_splat.ps, nullptr, 0);
+				g_ctx->PSSetConstantBuffers(0, 1, &cb);
+				UINT stride = 8, offset = 0;
+				g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+				g_ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+				g_ctx->IASetInputLayout(layout);
+				g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				g_ctx->DrawIndexed(6 * kCausticChunk * kCausticChunk, 0, 0);
+				cb->Release();
+			}
+		one->Release();
+	}
+	g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+	g_ctx->RSSetState(nullptr);
+	rs->Release();
+	for (UINT l = 0; l < (UINT)kCausticLevels; l++)
+	{
+		const float src = (float)(kCausticSize >> (l ? l - 1 : 0));
+		Set4(g_filter, "c_CausticsFilter", 1.0f / (float)(kCausticSize >> l), (l ? 0.75f : 0.5f) / src, l ? (float)(l - 1) : 0.0f, l ? 0.0f : kCausticSunBlur / src);
+		target(l ? scratch : out, l);
+		BindResources(g_filter, { { "s_CausticSource", (l ? out : scratch).srv } });
+		full(g_filter);
+		g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		if (l)
+			g_ctx->CopySubresourceRegion(out.tex, l, 0, 0, 0, scratch.tex, l, nullptr);
+	}
+	Free(slopes);
+	Free(scratch);
+	return out;
+}
+
+// The pattern against light traced on the CPU: 1024 x 1024 rays through the waves (summed at each
+// ray, not read from a texture), counted where they land, on 64 x 64 squares.
+static void TestCaustics()
+{
+	printf("== caustics: the pattern against light traced through the waves\n");
+	const double time = 1.0;
+	Target t = MakeCaustics(1.0f, 45.0f, time, 1.0f);
+	std::vector<float> full = Read(t), top = Read(t, kCausticLevels - 1);
+	const int M = kCausticSize >> 4, R = 1024;
+	// The pattern on the same squares (not a mip level: those are filtered wider).
+	std::vector<float> img((size_t)M * M * 4, 0);
+	for (int y = 0; y < kCausticSize; y++)
+		for (int x = 0; x < kCausticSize; x++)
+			for (int k = 0; k < 4; k++)
+				img[((size_t)(y >> 4) * M + (x >> 4)) * 4 + k] += full[((size_t)y * kCausticSize + x) * 4 + k] / 256.0f;
+	Tile a, b, fitted;
+	BuildTiles(1.0f, 45.0f, a, b);
+	BuildCausticTile(a, b, fitted);
+	double worstSlope = 0; // tile B's waves keep their slopes on the bigger tile
+	for (int i = 0; i < kWaves; i++)
+	{
+		const Wave &w = b.waves[i], &f = fitted.waves[i];
+		const double was = w.amp * hypot(w.kx, w.ky) / b.size, is = f.amp * hypot(f.kx, f.ky) / fitted.size;
+		worstSlope = fmax(worstSlope, fabs(is / was - 1));
+		CHECK(fabs(f.kx / 6.2831853 - round(f.kx / 6.2831853)) < 1e-3 && fabs(f.ky / 6.2831853 - round(f.ky / 6.2831853)) < 1e-3, "fitted wave %d doesn't tile", i);
+	}
+	CHECK(worstSlope < 1e-3, "a fitted wave's slope is off by %.4f", worstSlope);
+	float cons[2][kWaves][4], c0[4];
+	CausticWaveConstants(a, time, c0, cons[0]);
+	CausticWaveConstants(fitted, time, c0, cons[1]);
+	std::vector<float> land((size_t)M * M * kCausticDepths, 0);
+	for (int y = 0; y < R; y++)
+		for (int x = 0; x < R; x++)
+		{
+			const float u = (x + 0.5f) / R, v = (y + 0.5f) / R;
+			float sx = 0, sy = 0;
+			for (auto& set : cons)
+				for (auto& w : set)
+				{
+					const float c = w[2] * cosf(w[0] * u + w[1] * v + w[3]) / kTileA;
+					sx += c * w[0];
+					sy += c * w[1];
+				}
+			float depth = kCausticDepth0;
+			for (int k = 0; k < kCausticDepths; k++, depth *= kCausticRatio)
+			{
+				const float s = kCausticBend * depth / kTileA;
+				// Shared between the four nearest of R x R cells: whole rays counted in the squares are noisy.
+				const float fx = (u + s * sx) * R - 0.5f, fy = (v + s * sy) * R - 0.5f, wx = fx - floorf(fx), wy = fy - floorf(fy);
+				for (int j = 0; j < 4; j++)
+				{
+					const int px = (((int)floorf(fx) + (j & 1)) & (R - 1)) * M / R, py = (((int)floorf(fy) + (j >> 1)) & (R - 1)) * M / R;
+					land[((size_t)py * M + px) * kCausticDepths + k] += (j & 1 ? wx : 1 - wx) * (j >> 1 ? wy : 1 - wy) * M * M / ((float)R * R);
+				}
+			}
+		}
+	float depth = kCausticDepth0;
+	for (int k = 0; k < kCausticDepths; k++, depth *= kCausticRatio)
+	{
+		double mean = 0, var = 0, peak = 0;
+		for (size_t i = k; i < full.size(); i += 4)
+			mean += full[i], var += (double)full[i] * full[i], peak = fmax(peak, full[i]);
+		mean /= full.size() / 4;
+		var = var / (full.size() / 4) - mean * mean;
+		// Correlation on the coarse squares.
+		double ga = 0, gb = 0, aa = 0, bb = 0, ab = 0;
+		const int n = M * M;
+		for (int i = 0; i < n; i++)
+			ga += img[i * 4 + k] / n, gb += land[i * kCausticDepths + k] / n;
+		for (int i = 0; i < n; i++)
+		{
+			const double p = img[i * 4 + k] - ga, q = land[i * kCausticDepths + k] - gb;
+			aa += p * p, bb += q * q, ab += p * q;
+		}
+		const double corr = ab / sqrt(aa * bb);
+		printf("  %.2f m: mean %.4f, contrast (RMS) %.2f, brightest %.1f; against the traced light: correlation %.3f; 1x1 level %.4f\n", depth, mean,
+			sqrt(var), peak, corr, top[k]);
+		CHECK(fabs(mean - 1) < 0.02 && fabs(top[k] - 1) < 0.02, "the pattern gains or loses light at %.2f m (mean %.4f)", depth, mean);
+		CHECK(corr > 0.98, "the pattern at %.2f m isn't the traced light's (correlation %.3f)", depth, corr);
+		CHECK(var > 0.01, "no pattern at %.2f m", depth);
+	}
+	std::vector<uint8_t> rgb((size_t)kCausticSize * kCausticSize * 3);
+	for (int y = 0; y < kCausticSize; y++)
+		for (int x = 0; x < kCausticSize; x++)
+		{
+			const int k = (y >= kCausticSize / 2 ? 2 : 0) + (x >= kCausticSize / 2 ? 1 : 0); // a quarter of each depth
+			const float v = Sat(full[((size_t)y * kCausticSize + x) * 4 + k] / 4);
+			for (int c = 0; c < 3; c++)
+				rgb[((size_t)y * kCausticSize + x) * 3 + c] = (uint8_t)(powf(v, 1 / 2.2f) * 255 + 0.5f);
+		}
+	WritePng("water_warp_caustics_pattern.png", rgb, kCausticSize, kCausticSize);
+	Free(t);
 }
 
 static void TestWaves()
@@ -661,6 +901,10 @@ struct Settings
 	float fade = 300;     // the distortion fade distance (m)
 	float waveFresnel = 1; // the reference below is physical
 	float reflStrength = 1;
+	float caustics = 0;   // their strength; > 0: the pre-pass onto the scene copy
+	bool lit = true;      // false: all in the sun's shadow
+	bool halfShade = false; // the sun's shadow over half the canal: shadow space x < 0
+	float shadeCaustics = 0; // the caustics' strength out of the sun
 	V3 sun = Norm({ 0.3f, -0.5f, 0.8f }); // behind the camera, high: no glint in view
 };
 
@@ -718,8 +962,10 @@ static Frame Render(const Settings& s, double time = 1.0)
 	Target copy = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, colour.data(), W * 8);
 	Target zwT = MakeTarget(W, H, DXGI_FORMAT_R32_FLOAT, zw.data(), W * 4);
 	Target reflT = MakeTarget(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, refl.data(), W / 2 * 8);
-	const float one = 1.0f;
-	Target shadowT = MakeTarget(1, 1, DXGI_FORMAT_R32_FLOAT, &one, 4);
+	const float one = s.lit ? 1.0f : 0.0f;
+	std::vector<float> half(256, 0.0f);
+	std::fill(half.begin() + 128, half.end(), 1.0f);
+	Target shadowT = s.halfShade ? MakeTarget(256, 1, DXGI_FORMAT_R32_FLOAT, half.data(), 256 * 4) : MakeTarget(1, 1, DXGI_FORMAT_R32_FLOAT, &one, 4);
 	const uint16_t white[4] = { FloatToHalf(1), FloatToHalf(1), FloatToHalf(1), FloatToHalf(1) };
 	Target cloudT = MakeTarget(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, white, 8);
 	const uint16_t black[4] = {};
@@ -749,12 +995,18 @@ static Frame Render(const Settings& s, double time = 1.0)
 		g_dev->CreateDepthStencilView(ds, nullptr, &dsv);
 	}
 
-	// The game's constants (the dump's values where they matter), then ours (water.cpp's Swap).
-	Pass& p = s.ssr > 0 ? (s.ssrEven ? g_waterSsrEven : g_waterSsr) : g_water;
-	std::fill(p.cb.begin(), p.cb.end(), 0);
-	Set4(p, "g_ReverseProjectionParams", -1.0f / g_p00, -1.0f / g_p11, -kA, -kB);
+	Target causticsT;
+	if (s.caustics > 0)
+		causticsT = MakeCaustics(g_waveSize, g_windDir, time, s.strength);
+
+	// The game's constants (the dump's values where they matter), then ours (water.cpp's Swap); the
+	// same for the caustics' pre-pass.
 	const float view[3][4] = { { g_right.x, g_right.y, g_right.z, -Dot(g_right, g_eye) }, { g_up.x, g_up.y, g_up.z, -Dot(g_up, g_eye) },
 		{ -g_fwd.x, -g_fwd.y, -g_fwd.z, Dot(g_fwd, g_eye) } };
+	Pass& main = s.ssr > 0 ? (s.ssrEven ? g_waterSsrEven : g_waterSsr) : g_water;
+	const auto setConstants = [&](Pass& p) {
+	std::fill(p.cb.begin(), p.cb.end(), 0);
+	Set4(p, "g_ReverseProjectionParams", -1.0f / g_p00, -1.0f / g_p11, -kA, -kB);
 	Set(p, "g_WorldToView", view[0], 3);
 	Set4(p, "g_FogColor", 0.4f, 0.39f, 0.36f, 1);
 	Set4(p, "g_FogParams", 1000, 0, 0, 0);
@@ -771,7 +1023,12 @@ static Frame Render(const Settings& s, double time = 1.0)
 	Set4(p, "g_ShadowNearFar", 0, 0.5f, 0, 0);
 	Set4(p, "g_ShadowOffsetsX", 0.5f, 0, 0, 0);
 	Set4(p, "g_ShadowOffsetsY", 0.5f, 0, 0, 0);
-	Set4(p, "g_ShadowMapSize", 1, 1, 0, 0);
+	Set4(p, "g_ShadowMapSize", s.halfShade ? 256.0f : 1.0f, 1, 0, 0);
+	if (s.halfShade)
+		Set4(p, "g_ShadowScalesX", 100.0f / 16.0f, 0, 0, 0); // 16 m across the map
+	// World to shadow space, as VS_TestWater's at the surface (z = 0) and constant along the sun below it.
+	const float light[3][4] = { { 0.01f, 0, -0.01f * s.sun.x / s.sun.z, 0 }, { 0, 0.01f, -0.01f * s.sun.y / s.sun.z, 0 }, { 0, 0, 0.01f, 0 } };
+	Set(p, "c_WorldToLight", light[0], 3);
 	Set4(p, "g_WorldLightmapParameters", 3.46f, 0, 1000, 100);
 	Set4(p, "g_WorldLightmapUVParameters", 2.5f, 1, 0.001f, 0.001f);
 	Set4(p, "g_WorldLightmapZOffsetParameters", 0, 320, 0, 0);
@@ -802,9 +1059,14 @@ static Frame Render(const Settings& s, double time = 1.0)
 	}
 	Set4(p, "c_Ssr", s.ssr, 2000.0f, 0.3f, 0.02f);
 	Set4(p, "c_Refl2", 1, 1, 1, 0); // one reflection colour
-	Set4(p, "c_Frame", s.frameOffset, 0, 0, 0);
+	Set4(p, "c_Frame", s.frameOffset, s.shadeCaustics, 1, 0);
 	Set4(p, "c_Fresnel", 0, 1.0f / 200.0f, 1, 0); // the wave Fresnel the same at every distance
-	ID3D11Buffer* cbPs = Upload(p.cb.data(), p.cb.size());
+	Set4(p, "c_Caustics", s.caustics, 1.0f / ta.size, 0.5f / s.clarity, 1.0f / (kCausticDepth0 * g_waveSize));
+	};
+	setConstants(main);
+	setConstants(g_bed);
+	ID3D11Buffer* cbPs = Upload(main.cb.data(), main.cb.size());
+	ID3D11Buffer* cbBed = Upload(g_bed.cb.data(), g_bed.cb.size());
 	struct
 	{
 		float view[3][4];
@@ -872,7 +1134,40 @@ static Frame Render(const Settings& s, double time = 1.0)
 		rd.DepthClipEnable = TRUE;
 		g_dev->CreateRasterizerState(&rd, &rs);
 	}
-	BindResources(p, { { "s_Reflection", reflT.srv }, { "s_Depth", zwT.srv }, { "s_Lightmap", lightmapT.srv }, { "s_Cloud", cloudT.srv },
+	if (s.caustics > 0)
+	{
+		// The pre-pass (water.cpp's Water_BeforePrePass): the same mesh into the copy, 2 x source x target.
+		D3D11_BLEND_DESC bd = {};
+		auto& r = bd.RenderTarget[0];
+		r.BlendEnable = s.debug != 7;
+		r.SrcBlend = s.debug == 8 ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_DEST_COLOR;
+		r.DestBlend = s.debug == 8 ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+		r.BlendOp = r.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+		r.SrcBlendAlpha = D3D11_BLEND_ONE;
+		r.DestBlendAlpha = D3D11_BLEND_ZERO;
+		r.RenderTargetWriteMask = 7;
+		ID3D11BlendState* mul = nullptr;
+		g_dev->CreateBlendState(&bd, &mul);
+		BindResources(g_bed, { { "s_Depth", zwT.srv }, { "s_Cloud", cloudT.srv }, { "s_Shadow", shadowT.srv }, { "s_Caustics", causticsT.srv } });
+		g_ctx->OMSetRenderTargets(1, &copy.rtv, dsv);
+		g_ctx->OMSetBlendState(mul, nullptr, 0xFFFFFFFF);
+		g_ctx->OMSetDepthStencilState(dss, 0);
+		g_ctx->RSSetState(rs);
+		D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
+		g_ctx->RSSetViewports(1, &vp);
+		g_ctx->VSSetShader(vs, nullptr, 0);
+		g_ctx->VSSetConstantBuffers(1, 1, &cbVs);
+		g_ctx->PSSetShader(g_bed.ps, nullptr, 0);
+		g_ctx->PSSetConstantBuffers(0, 1, &cbBed);
+		UINT stride = 12, offset = 0;
+		g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+		g_ctx->IASetInputLayout(layout);
+		g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		g_ctx->Draw(12, 0);
+		g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		mul->Release();
+	}
+	BindResources(main, { { "s_Reflection", reflT.srv }, { "s_Depth", zwT.srv }, { "s_Lightmap", lightmapT.srv }, { "s_Cloud", cloudT.srv },
 						 { "s_Shadow", shadowT.srv }, { "s_Scene", copy.srv }, { "s_WaveA", waveA.srv }, { "s_WaveB", waveB.srv } });
 	g_ctx->OMSetRenderTargets(1, &out.rtv, dsv);
 	g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
@@ -882,7 +1177,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	g_ctx->RSSetViewports(1, &vp);
 	g_ctx->VSSetShader(vs, nullptr, 0);
 	g_ctx->VSSetConstantBuffers(1, 1, &cbVs);
-	g_ctx->PSSetShader(p.ps, nullptr, 0);
+	g_ctx->PSSetShader(main.ps, nullptr, 0);
 	g_ctx->PSSetConstantBuffers(0, 1, &cbPs);
 	UINT stride = 12, offset = 0;
 	g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
@@ -902,10 +1197,11 @@ static Frame Render(const Settings& s, double time = 1.0)
 	rs->Release();
 	vb->Release();
 	cbPs->Release();
+	cbBed->Release();
 	cbVs->Release();
 	dsv->Release();
 	ds->Release();
-	for (Target* t : { &out, &copy, &zwT, &reflT, &shadowT, &cloudT, &lightmapT, &waveA, &waveB })
+	for (Target* t : { &out, &copy, &zwT, &reflT, &shadowT, &cloudT, &lightmapT, &waveA, &waveB, &causticsT })
 		Free(*t);
 	return f;
 }
@@ -1142,6 +1438,9 @@ int main(int argc, char** argv)
 		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
 		sd.MaxLOD = D3D11_FLOAT32_MAX;
 		g_dev->CreateSamplerState(&sd, &g_point);
+		sd.AddressU = sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+		g_dev->CreateSamplerState(&sd, &g_wrapPoint);
+		sd.AddressU = sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
 		sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 		g_dev->CreateSamplerState(&sd, &g_linearClamp);
 		sd.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -1150,7 +1449,8 @@ int main(int argc, char** argv)
 		g_dev->CreateSamplerState(&sd, &g_wrapAniso);
 	}
 	if (!MakePass(g_waves, "PS_Waves") || !MakePass(g_water, "PS_Water") || !MakePass(g_waterSsr, "PS_WaterSSR") ||
-		!MakePass(g_waterSsrEven, "PS_WaterSSR", true))
+		!MakePass(g_waterSsrEven, "PS_WaterSSR", true) || !MakePass(g_splat, "PS_CausticsSplat") || !MakePass(g_filter, "PS_CausticsFilter") ||
+		!MakePass(g_bed, "PS_BedCaustics"))
 		return 1;
 	SetCamera();
 
@@ -1200,6 +1500,7 @@ int main(int argc, char** argv)
 	}
 
 	TestWaves();
+	TestCaustics();
 
 	// ---- tiles: no wave on the tile's axes, no two waves in one direction ----
 	{
@@ -1638,10 +1939,13 @@ int main(int argc, char** argv)
 	// ---- debug views ----
 	{
 		printf("== debug views\n");
-		for (int v = 1; v < 6; v++)
+		for (int v = 1; v < 9; v++)
 		{
+			if (v == 6) // which water draw: a shader of its own
+				continue;
 			Settings s;
 			s.debug = v;
+			s.caustics = v >= 7 ? 1.0f : 0.0f;
 			s.ssr = v == 5 ? 1.0f : 0.0f; // 5: what the screen-space reflections find
 			Frame f = Render(s);
 			char name[32];
@@ -1793,6 +2097,121 @@ int main(int argc, char** argv)
 		Frame fr = Render(reflOnly);
 		CHECK(AllFinite(fr), "non-finite reflection view with SSR");
 		SavePng("ssr_reflection", fr);
+	}
+
+	// ---- caustics on the canal's floor ----
+	{
+		printf("== caustics on the canal's floor\n");
+		W = 960;
+		H = 540;
+		SetCamera();
+		Settings off, on, strong, shade0, shade;
+		off.clarity = on.clarity = strong.clarity = shade0.clarity = shade.clarity = 20;
+		on.caustics = shade.caustics = 1;
+		strong.caustics = 2;
+		off.debug = on.debug = strong.debug = shade0.debug = shade.debug = 3; // under the surface only
+		shade0.lit = shade.lit = false;
+		Frame f0 = Render(off), f1 = Render(on), f2 = Render(strong), s0 = Render(shade0), s1 = Render(shade);
+		CHECK(AllFinite(f1) && AllFinite(f2), "non-finite output with caustics");
+		double lum0 = 0, lum1 = 0, d1 = 0, d2 = 0, dShade = 0;
+		int cnt = 0;
+		for (size_t i = 0; i < f0.waterT.size(); i++)
+			if (f0.waterT[i] < 1e29f)
+			{
+				const float a = Lum(&f0.out[i * 4]), b = Lum(&f1.out[i * 4]);
+				lum0 += a, lum1 += b, cnt++;
+				d1 += fabs(b - a) / fmaxf(a, 1e-3f);
+				d2 += fabs(Lum(&f2.out[i * 4]) - a) / fmaxf(a, 1e-3f);
+				dShade = fmax(dShade, fabs(Lum(&s1.out[i * 4]) - Lum(&s0.out[i * 4])));
+			}
+		printf("  mean light x %.3f; mean change %.3f, at strength 2 %.3f; in shadow at most %.5f\n", lum1 / lum0, d1 / cnt, d2 / cnt, dShade);
+		CHECK(fabs(lum1 / lum0 - 1) < 0.05, "the caustics change the mean light under the water by x %.3f", lum1 / lum0);
+		CHECK(d1 / cnt > 0.04 && d2 > 1.5 * d1, "the caustics hardly show");
+		CHECK(dShade < 1e-4, "caustics in the sun's shadow (%.5f)", dShade);
+		// Where they land: the caustics alone (view 7) against the pattern looked up for the floor points
+		// the CPU finds under each pixel, near the camera (where a pixel is no bigger than the pattern's).
+		Settings alone = on;
+		alone.debug = 7;
+		alone.clarity = 1e6f;
+		Frame fa = Render(alone);
+		Target t = MakeCaustics(1.0f, 45.0f, 1.0, 1.0f);
+		std::vector<float> level = Read(t, 0);
+		Free(t);
+		double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+		int n = 0;
+		for (UINT y = 0; y < H; y++)
+			for (UINT x = 0; x < W; x++)
+			{
+				const size_t i = (size_t)y * W + x;
+				const V3 d = PixelDir((float)x, (float)y);
+				const Hit h = CastScene(g_eye, d);
+				const V3 p = g_eye + d * h.t;
+				if (fa.waterT[i] >= 1e29f || h.t > 9 || p.x < -3.8f || p.x > 3.8f || fabsf(p.z - FloorZ(p.x)) > 1e-3f)
+					continue;
+				const float hx = on.sun.x / 1.333f, hy = on.sun.y / 1.333f, hz = sqrtf(1 - hx * hx - hy * hy), depth = -p.z;
+				const double u = (p.x + hx / hz * depth) / kTileA, v = (p.y + hy / hz * depth) / kTileA;
+				const double k = std::min(std::max((double)(logf(depth / kCausticDepth0) / logf(kCausticRatio)), 0.0), 2.999);
+				const double fx = (u - floor(u)) * kCausticSize - 0.5, fy = (v - floor(v)) * kCausticSize - 0.5;
+				double want = 0;
+				for (int j = 0; j < 4; j++)
+				{
+					const int tx = ((int)floor(fx) + (j & 1)) & (kCausticSize - 1), ty = ((int)floor(fy) + (j >> 1)) & (kCausticSize - 1);
+					const float* q = &level[((size_t)ty * kCausticSize + tx) * 4];
+					const double wx = fx - floor(fx), wy = fy - floor(fy);
+					want += (q[(int)k] * (1 - (k - (int)k)) + q[(int)k + 1] * (k - (int)k)) * (j & 1 ? wx : 1 - wx) * (j >> 1 ? wy : 1 - wy);
+				}
+				const double got = fa.out[i * 4 + 1] * 2;
+				sa += got, sb += want, saa += got * got, sbb += want * want, sab += got * want, n++;
+			}
+		const double corr = (sab - sa * sb / n) / sqrt((saa - sa * sa / n) * (sbb - sb * sb / n));
+		printf("  on the floor near the camera (%d pixels): correlation with where the CPU puts them %.3f\n", n, corr);
+		CHECK(n > 5000 && corr > 0.85, "the caustics don't land where they should (correlation %.3f over %d pixels)", corr, n);
+		SavePng("caustics_alone", fa);
+		// Half the canal in shade: what counts is the shade on the floor there, not on the water in front.
+		{
+			printf("== caustics take the shade on the thing itself\n");
+			Settings h = alone;
+			h.halfShade = true;
+			Frame a = Render(h);
+			h.shadeCaustics = 0.5f;
+			Frame b = Render(h);
+			double inShade = 0, inSun = 0, inShadeSet = 0;
+			int nShade = 0, nSun = 0, apart = 0;
+			for (UINT y = 0; y < H; y++)
+				for (UINT x = 0; x < W; x++)
+				{
+					const size_t i = (size_t)y * W + x;
+					const V3 d = PixelDir((float)x, (float)y);
+					const Hit hit = CastScene(g_eye, d);
+					const V3 p = g_eye + d * hit.t, q = g_eye + d * a.waterT[i];
+					if (a.waterT[i] >= 1e29f || hit.t > 9 || p.x < -3.8f || p.x > 3.8f || fabsf(p.z - FloorZ(p.x)) > 1e-3f)
+						continue;
+					const float there = p.x - h.sun.x / h.sun.z * p.z;
+					if (fabsf(there) < 0.15f)
+						continue;
+					apart += (there > 0) != (q.x > 0);
+					const double v = fabs(a.out[i * 4 + 1] * 2 - 1);
+					if (there < 0)
+						inShade = fmax(inShade, v), inShadeSet += fabs(b.out[i * 4 + 1] * 2 - 1), nShade++;
+					else
+						inSun += v, nSun++;
+				}
+			printf("  sunlit floor %.3f (%d pixels), shaded at most %.5f, with the setting at 0.5 %.3f (%d pixels); %d pixels where the water in front "
+				   "is lit the other way\n", inSun / nSun, nSun, inShade, inShadeSet / nShade, nShade, apart);
+			CHECK(apart > 500, "the test doesn't tell the floor's shade from the surface's");
+			CHECK(nShade > 1000 && inShade < 1e-3, "caustics on the shaded floor (%.5f)", inShade);
+			CHECK(nSun > 1000 && inSun / nSun > 0.05, "no caustics on the sunlit floor");
+			CHECK(inShadeSet / nShade > 0.03 && inShadeSet / nShade < inSun / nSun, "CausticsInShade doesn't show, or as strong as in the sun");
+			SavePng("caustics_halfshade", b);
+		}
+		Settings show;
+		show.caustics = 1;
+		SavePng("caustics", Render(show));
+		show.caustics = 0;
+		SavePng("caustics_off", Render(show));
+		W = 320;
+		H = 180;
+		SetCamera();
 	}
 
 	// ---- close up ----

@@ -17,7 +17,8 @@ namespace
 enum
 {
 	kSlots = 5,  // frames in flight
-	kPairs = 12, // spans per frame
+	kPairs = 48, // (the water's pre-pass: one a water draw, about 30 in Venice)
+	             // spans per frame
 };
 
 struct Slot

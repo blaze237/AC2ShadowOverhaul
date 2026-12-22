@@ -51,8 +51,12 @@ struct MockDraw
 	IDirect3DBaseTexture9* tex[16];
 	float psConst[32][4];
 	float c255[4]; // vertex shader constant 255 (the TAA jitter)
+	float c213[3][4]; // pixel shader constants 213-215 (the water's shadow matrix)
 	DWORD lodBias0; // sampler 0's mip bias
 	bool up;       // DrawPrimitiveUP
+	IDirect3DVertexBuffer9* vb0; // stream 0
+	IDirect3DIndexBuffer9* ib;
+	DWORD vsSampler0; // vertex sampler 0's address mode
 	// Depth (core/reversez_test.cpp).
 	IDirect3DSurface9* ds;
 	DWORD zEnable, zFunc, depthBias, slopeBias;

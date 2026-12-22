@@ -19,6 +19,9 @@
 //    widens the sun's highlight in the distance instead of letting it alias;
 //  - the reflection through the wave normals with Schlick Fresnel; sun glints (Beckmann) with the
 //    game's shadow map and cloud shadows; foam where the water meets walls and steps; the game's fog.
+//  - caustics: each water mesh is drawn once more, just before, into the scene copy, multiplying what's
+//    under it by the net of light the waves gather there (a tiling pattern made every frame by sending
+//    light through a grid of the same waves), in the sun's share of the light only.
 // Everything the swap changes is put back after the draw (a recorded state block), so the game's
 // next draws see the state they expect.
 // While TAA runs, the swapped draws also mark TAA's water mask (render target 1; core/scene.h
@@ -46,6 +49,9 @@ struct WaterSettings
 	float reflectionDistortion;
 	float sunGlints;    // specular scale
 	float shoreFoam;    // 0 = none
+	float caustics;     // sunlight gathered by the waves on what's under the water: 0 = off, 1 = physical (0-3)
+	float causticsShade; // how strong they are out of the sun: in shade, on sides facing away (0-1, 0 = none)
+	float causticsSize; // scale of their pattern (0.25-4, 1 = as the waves above make it)
 	float nightBrightness;  // at night, the water's own light times 1 + this (0 = as the game lights it)
 	float nightReflections; // at night, the reflection times 1 + this
 	float tint[3];      // RGB hue of the water (multipliers, 1 = the game's colour)
@@ -61,7 +67,7 @@ struct WaterSettings
 	float waveFresnelFar;      // 0-1
 	float waveFresnelDistance; // metres
 	float waveFresnelCurve;    // 0: off (waveFresnel everywhere); 1 linear; more stays near waveFresnel longer (0.25-8)
-	int debugView;      // 0 off, 1 normals, 2 depths and foam, 3 under the surface, 4 reflection + glints, 5 SSR hits
+	int debugView;      // 0 off, 1 normals, 2 depths and foam, 3 under the surface, 4 reflection + glints, 5 SSR hits, 6 which draw, 7 caustics, 8 what's under the water
 };
 
 // Night is read from the game's clock (core/timeofday.h): full from 21:00 to 5:00, none from 7:00 to
@@ -82,13 +88,19 @@ void Water_SetLocationOverride(int location);
 int Water_DetectedLocation();
 const char* LocationSection(int location); // "Water.Venice"
 const char* Water_Status(); // one line for the menu
-enum { kDebugViews = 7, kDebugViewDraws = 6 }; // 6: which water draw (a colour each)
+enum { kDebugViews = 9, kDebugViewDraws = 6, kDebugViewCaustics = 7, kDebugViewUnder = 8 }; // 6: which water draw (a colour each)
 const char* Water_DebugViewName(int view);
 
 void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD behaviourFlags);
 void Water_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* gameCode); // recognises the water shader
+void Water_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode); // where its sun shadow matrix is
+void Water_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Water_AfterSetPixelShader(IDirect3DPixelShader9* ps); // the game's shader (before soft shadows swap in theirs)
 void Water_BeforeDraw(IDirect3DDevice9* dev); // a water draw: the wave tiles, the scene copy, the swap
+// The pre-pass (caustics): if BeforePrePass returns true, the hook makes the game's draw once more
+// first (into the scene copy), calls AfterPrePass, then makes the draw itself.
+bool Water_BeforePrePass(IDirect3DDevice9* dev);
+void Water_AfterPrePass(IDirect3DDevice9* dev);
 void Water_AfterDraw(IDirect3DDevice9* dev);  // puts back what the swap changed
 void Water_OnPresent(IDirect3DDevice9* dev);
 void Water_OnLostDevice(); // before Reset

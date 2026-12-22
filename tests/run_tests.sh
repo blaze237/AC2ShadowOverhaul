@@ -45,6 +45,8 @@
 #   - the wave tile and water shaders on WARP: the tile against its sum of waves; a synthetic canal
 #     against a CPU reference (flat), deeper water bending more, nothing above the water refracted
 #     into it, glints on the sun's path, murky water hiding the floor, the debug views
+#   - the caustics: their pattern against light traced through the waves on the CPU; where it lands
+#     on the canal's floor; none in shadow
 #   - end to end with the game's water shader (**): recognised, swapped at its draws and the game's
 #     state put back; off; through the F7 menu; with every effect on
 #  Everything at once (combined_test.cpp, combined/)
@@ -292,12 +294,15 @@ cd ..
 cd water
 build "water WARP test" $CXX $SUB -o warp_test.exe warp_test.cpp ../../src/water/waves.cpp -ld3d11 &&
 	run "water: shaders on WARP" . -- ./warp_test.exe
+build "water shader validation test" $CXX $SUB -o validate_test.exe validate_test.cpp -ld3d9 &&
+	run "water: every shader accepted by the real Direct3D 9 runtime" . -- ./validate_test.exe
 if [ -n "$WATER_SHADERS" ]; then
 	if build "water end to end" $CXX $SUB -o e2e_test.exe e2e_test.cpp -ld3d9; then
 		(cd .. && e2e_dir water/e2e)
 		mv e2e_test.exe e2e/AssassinsCreedIIGame.exe
 		run "water: end to end, alone" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS"
 		run "water: end to end, switched off" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" off
+		run "water: end to end, without caustics" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nocaustics
 		run "water: end to end, through the menu" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" menu
 		run "water: end to end, every effect on" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" all
 		if [ -n "$WATER_ALL" ]; then

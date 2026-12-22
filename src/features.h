@@ -75,6 +75,9 @@ void Fx_AfterSetTexture(DWORD stage, IDirect3DBaseTexture9* tex);
 DWORD Fx_SamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value); // value to pass on
 void Fx_AfterVertexConstants(IDirect3DDevice9* dev, UINT start, UINT count);
 void Fx_BeforeDraw(IDirect3DDevice9* dev);
+// Whether the draw is made once more first (the water's caustics, into its scene copy); then AfterPrePass.
+bool Fx_BeforePrePass(IDirect3DDevice9* dev);
+void Fx_AfterPrePass(IDirect3DDevice9* dev);
 void Fx_AfterDraw(IDirect3DDevice9* dev); // after the game's draw (the water puts back what it swapped)
 void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps);

@@ -490,6 +490,20 @@ void Fx_BeforeDraw(IDirect3DDevice9* dev)
 		taa::Taa_BeforeGameDraw(dev); // after every pass: c255 as the game's draw needs it
 }
 
+bool Fx_BeforePrePass(IDirect3DDevice9* dev)
+{
+	if (!g_water)
+		return false;
+	FxScope scope;
+	return water::Water_BeforePrePass(dev);
+}
+
+void Fx_AfterPrePass(IDirect3DDevice9* dev)
+{
+	FxScope scope;
+	water::Water_AfterPrePass(dev);
+}
+
 void Fx_AfterDraw(IDirect3DDevice9* dev)
 {
 	if (!g_water)
@@ -502,6 +516,8 @@ void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs)
 {
 	if (g_vol)
 		vol::Vol_AfterSetVertexShader(vs);
+	if (g_water)
+		water::Water_AfterSetVertexShader(vs);
 	if (g_taa)
 		taa::Taa_AfterSetVertexShader(vs);
 }
@@ -535,6 +551,8 @@ void Fx_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode)
 {
 	if (vs && gameCode && g_vol)
 		vol::Vol_OnCreateVertexShader(vs, gameCode);
+	if (vs && gameCode && g_water)
+		water::Water_OnCreateVertexShader(vs, gameCode);
 	if (vs && gameCode && g_taa)
 		taa::Taa_OnCreateVertexShader(vs, gameCode);
 }

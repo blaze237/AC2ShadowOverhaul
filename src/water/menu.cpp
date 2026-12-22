@@ -29,6 +29,9 @@ enum
 	ITEM_REFLECTION,
 	ITEM_GLINTS,
 	ITEM_FOAM,
+	ITEM_CAUSTICS,
+	ITEM_CAUSTICS_SHADE,
+	ITEM_CAUSTICS_SIZE,
 	ITEM_NIGHT,
 	ITEM_NIGHT_REFL,
 	ITEM_TINT_R,
@@ -63,6 +66,9 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Reflection distortion", "Water", "ReflectionDistortion", true },
 	{ "Sun glints", "Water", "SunGlints", true },
 	{ "Shore foam", "Water", "ShoreFoam", true },
+	{ "Caustics", "Water", "Caustics", true },
+	{ "Caustics in shade", "Water", "CausticsInShade", true },
+	{ "Caustics size", "Water", "CausticsSize", true },
 	{ "Night brightness", "Water", "NightBrightness", true },
 	{ "Night reflections", "Water", "NightReflections", true },
 	{ "Tint red", "Water", "TintRed", true },
@@ -96,6 +102,9 @@ float* FloatOf(WaterSettings& s, int item)
 	case ITEM_REFLECTION: return &s.reflectionDistortion;
 	case ITEM_GLINTS: return &s.sunGlints;
 	case ITEM_FOAM: return &s.shoreFoam;
+	case ITEM_CAUSTICS: return &s.caustics;
+	case ITEM_CAUSTICS_SHADE: return &s.causticsShade;
+	case ITEM_CAUSTICS_SIZE: return &s.causticsSize;
 	case ITEM_NIGHT: return &s.nightBrightness;
 	case ITEM_NIGHT_REFL: return &s.nightReflections;
 	case ITEM_TINT_R: return &s.tint[0];
@@ -124,6 +133,7 @@ float StepOf(int item)
 	case ITEM_FRESNEL_FAR: return 0.05f;
 	case ITEM_FRESNEL_CURVE: return 0.25f;
 	case ITEM_CLARITY: return 0.25f;
+	case ITEM_CAUSTICS_SIZE:
 	case ITEM_SIZE: return 0.05f;
 	case ITEM_TINT_R:
 	case ITEM_TINT_G:
@@ -179,7 +189,7 @@ protected:
 			else
 				snprintf(buf, n, "%.2f%s", (double)s.waveFresnelCurve, s.waveFresnelCurve == 1.0f ? " (linear)" : s.waveFresnelCurve > 1.0f ? " (rises late)" : " (rises early)");
 		}
-		else if (item == ITEM_SSR && s.ssr <= 0.0f)
+		else if ((item == ITEM_SSR && s.ssr <= 0.0f) || (item == ITEM_CAUSTICS && s.caustics <= 0.0f) || (item == ITEM_CAUSTICS_SHADE && s.causticsShade <= 0.0f))
 			snprintf(buf, n, "off");
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%s", Water_DebugViewName(s.debugView));

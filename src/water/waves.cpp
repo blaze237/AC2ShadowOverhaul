@@ -118,16 +118,14 @@ void BuildTiles(float s, float windDeg, Tile& a, Tile& b)
 	BuildTile(b, kSpectrumB, s, windDeg);
 }
 
-void LevelConstants(const Tile& t, int level, double time, float c0[4], float waves[kWaves][4])
+static void Constants(const Tile& t, float texels, bool filter, double time, float c0[4], float waves[kWaves][4])
 {
-	const float texels = (float)(kTileSize >> level); // across the level
 	float lost = 0; // mean squared slope the filter takes away
 	for (int i = 0; i < kWaves; i++)
 	{
 		const Wave& w = t.waves[i];
-		// Level 0 is the waves as they are (point samples at its texels).
 		float keep = 1.0f;
-		if (level > 0)
+		if (filter)
 		{
 			const double cx = w.kx / kTwoPi / texels, cy = w.ky / kTwoPi / texels; // cycles per texel
 			keep = (float)exp(-2.0 * 9.8696044 * kMipSigma * kMipSigma * (cx * cx + cy * cy));
@@ -143,6 +141,34 @@ void LevelConstants(const Tile& t, int level, double time, float c0[4], float wa
 	c0[1] = 1.0f / t.size;
 	c0[2] = 1.0f / texels;
 	c0[3] = 0;
+}
+
+void LevelConstants(const Tile& t, int level, double time, float c0[4], float waves[kWaves][4])
+{
+	// Level 0 is the waves as they are (point samples at its texels).
+	Constants(t, (float)(kTileSize >> level), level > 0, time, c0, waves);
+}
+
+void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4])
+{
+	Constants(t, (float)kCausticGrid, true, time, c0, waves);
+}
+
+void BuildCausticTile(const Tile& a, const Tile& b, Tile& fitted)
+{
+	fitted = b;
+	fitted.size = a.size;
+	for (Wave& w : fitted.waves)
+	{
+		const float k = sqrtf(w.kx * w.kx + w.ky * w.ky) / b.size; // rad/m
+		auto fit = [&](float c) {
+			const float n = roundf(c / (float)kTwoPi * a.size / b.size);
+			return (float)kTwoPi * (n != 0 ? n : c < 0 ? -1.0f : 1.0f);
+		};
+		w.kx = fit(w.kx);
+		w.ky = fit(w.ky);
+		w.amp *= k * a.size / sqrtf(w.kx * w.kx + w.ky * w.ky); // the same slope
+	}
 }
 
 float WavePhase(const Wave& w, double time)
