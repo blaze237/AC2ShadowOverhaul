@@ -35,6 +35,12 @@ float4 c_Params  : register(c8); // current weight when still, current weight in
 float4 c_Params2 : register(c9); // sharpness, clip box size (standard deviations), HDR compression k, distrust threshold
 float4 c_Water   : register(c10); // this frame's least weight on water (0-1), the water mask is bound (0/1), 0, 0
 float4 c_Params3 : register(c11); // motion sharpness (0-1), candidate A fetched Catmull-Rom (0/1), sharpen overshoot (0-1), 0
+// The Gaussian that turns the 3x3 samples around p into this frame's jitter-free estimate at p: sample k
+// (row by row) sits at (k % 3 - 1, k / 3 - 1) - jitter. The same for every pixel, so the CPU works the
+// weights out (taa.cpp JitterWeights), normalised: k = 0-3, 4-7, 8.
+float4 c_Weights0 : register(c12);
+float4 c_Weights1 : register(c13);
+float4 c_Weights2 : register(c14);
 
 sampler2D s_Scene     : register(s0); // the game's scene colour (point)
 sampler2D s_History   : register(s1); // previous history (bilinear) / the new history in the output pass (point)
@@ -64,8 +70,10 @@ float3 Compress(float3 c) { return c / (1.0 + c_Params2.z * max(Luma(c), 0.0)); 
 float3 Expand(float3 c) { return c / max(1.0 - c_Params2.z * max(Luma(c), 0.0), 1e-4); }
 float3 ToYCoCg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
 float3 FromYCoCg(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
-// Keeps a NaN or infinity in the game's colour from poisoning the history for good.
-float3 Sane(float3 c) { return min(max(c, -1e4), 1e4); }
+// Keeps a NaN, infinity or negative value in the game's colour (or the dip below 0 of a Catmull-Rom
+// fetch) from poisoning the history for good: NaN and negatives become 0. The max with 0 must come
+// first, with the constant second: max(NaN, 0) is 0, on Direct3D 9 only in that order.
+float3 Sane(float3 c) { return min(max(c, 0.0), 1e4); }
 
 float2 PixUV(float2 px) { return (px + 0.5) * c_Size.zw; }
 float LinearZ(float d) { return c_Proj.y / (d - c_Proj.x); }
@@ -146,52 +154,57 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 	float2 p = PIXEL(vpos);
 	float2 o = c_Jitter.xy;
 
-	// This frame around p: 9 colours (YCoCg) and depths.
-	float3 col[9];
+	// This frame around p: 9 colours (YCoCg) and depths. The colour range (mean / deviation, cut to
+	// min / max) that the history is clipped to; the jitter-free estimate at p (a Gaussian through the
+	// 9 samples, each at its true position q - o).
+	float weights[9] = { c_Weights0.x, c_Weights0.y, c_Weights0.z, c_Weights0.w, c_Weights1.x, c_Weights1.y, c_Weights1.z, c_Weights1.w, c_Weights2.x };
 	float zw[9];
-	float water = 0;
+	float brightest = 0; // the highest luma of the 9, not compressed
+	float3 centre = 0, m1 = 0, m2 = 0, lo = 1e5, hi = -1e5, filtered = 0;
 	[unroll] for (int k = 0; k < 9; k++)
 	{
 		float2 uv = PixUV(p + float2(k % 3 - 1, k / 3 - 1));
-		col[k] = ToYCoCg(Compress(Sane(tex2Dlod(s_Scene, float4(uv, 0, 0)).rgb)));
+		float3 scene = Sane(tex2Dlod(s_Scene, float4(uv, 0, 0)).rgb);
 		zw[k] = tex2Dlod(s_Depth, float4(uv, 0, 0)).x;
-		// The water's surface where it covers most of the pixel (z/w = A + B / z).
-		float2 wm = tex2Dlod(s_Water, float4(uv, 0, 0)).rg * c_Water.y;
-		if (wm.x > 0.5 && wm.y > 0.0)
-			zw[k] = c_Proj.x + c_Proj.y * wm.x / wm.y;
+		float luma = Luma(scene);
+		brightest = max(brightest, luma);
+		float3 c = ToYCoCg(scene / (1.0 + c_Params2.z * luma)); // Compress
 		if (k == 4)
-			water = saturate(wm.x);
-	}
-	float3 centre = col[4];
-	float zHere = LinearZ(zw[4]);
-
-	// The colour range (mean / deviation, cut to min / max) that the history is clipped to; the
-	// jitter-free estimate at p (a Gaussian through the 9 samples, each at its true position q - o);
-	// the nearest surface (its motion is used, so edges move with what is in front) and the depth
-	// range.
-	float3 m1 = 0, m2 = 0, lo = 1e5, hi = -1e5, filtered = 0;
-	float wsum = 0, nearZ = 2.0, farZ = -2.0;
-	float2 nearOff = 0;
-	[unroll] for (int q = 0; q < 9; q++)
-	{
-		float2 kk = float2(q % 3 - 1, q / 3 - 1);
-		float3 c = col[q];
-		float2 d = kk - o;
-		float w = exp(-2.29 * dot(d, d));
-		filtered += c * w;
-		wsum += w;
+			centre = c;
+		filtered += c * weights[k];
 		m1 += c;
 		m2 += c * c;
 		lo = min(lo, c);
 		hi = max(hi, c);
+	}
+	// The water's surface where it covers most of the pixel (z/w = A + B / z). A real branch: without a
+	// mask bound (no water in view) the 9 reads are skipped.
+	float water = 0;
+	[branch] if (c_Water.y > 0)
+	{
+		[unroll] for (int w = 0; w < 9; w++)
+		{
+			float2 wm = tex2Dlod(s_Water, float4(PixUV(p + float2(w % 3 - 1, w / 3 - 1)), 0, 0)).rg;
+			if (wm.x > 0.5 && wm.y > 0.0)
+				zw[w] = c_Proj.x + c_Proj.y * wm.x / wm.y;
+			if (w == 4)
+				water = saturate(wm.x);
+		}
+	}
+	float zHere = LinearZ(zw[4]);
+
+	// The nearest surface (its motion is used, so edges move with what is in front) and the depth range.
+	float nearZ = 2.0, farZ = -2.0;
+	float2 nearOff = 0;
+	[unroll] for (int q = 0; q < 9; q++)
+	{
 		if (zw[q] < nearZ)
 		{
 			nearZ = zw[q];
-			nearOff = kk;
+			nearOff = float2(q % 3 - 1, q / 3 - 1);
 		}
 		farZ = max(farZ, zw[q]);
 	}
-	filtered /= wsum;
 	float3 mean = m1 / 9.0, sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
 	float gamma = c_Params2.y;
 	float3 boxLo = max(lo, mean - gamma * sigma), boxHi = min(hi, mean + gamma * sigma);
@@ -216,36 +229,49 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 	float2 pxB = p + motionB, pxA = p + motionA;
 	float toPrev = herePrev.z / zHere; // depth change from the camera's motion
 	bool valid = c_Jitter.z > 0;
-	bool okB = valid && all(pxB > -0.5) && all(pxB < c_Size.xy - 0.5) && HistoryDepthMatches(pxB, zLo * toPrev, zHi * toPrev);
-	bool okA = valid && any(nearOff != 0) && all(pxA > -0.5) && all(pxA < c_Size.xy - 0.5) &&
-		HistoryDepthMatches(pxA, herePrev.z, herePrev.z);
-	bool okC = valid && HistoryDepthMatches(p, zLo, zHi);
-	float3 histB = ToYCoCg(Sane(SampleHistory(pxB)));
-	// A is bilinear by default ([TAA] SharpEdgeHistory=0): in the WARP tests Catmull-Rom kept 2-3%
-	// more detail beside the edges of nearer things but came out 1-2% further from the reference.
-	float3 histA = c_Params3.y > 0 ? SampleHistory(pxA) : tex2Dlod(s_History, float4(PixUV(pxA), 0, 0)).rgb;
-	histA = ToYCoCg(Sane(histA));
-	float3 histC = ToYCoCg(Sane(tex2Dlod(s_HistPoint, float4(PixUV(p), 0, 0)).rgb));
-	float dB = okB ? length(histB - filtered) : 1e6;
-	float dA = okA ? length(histA - filtered) : 1e6;
-	float dC = okC ? length(histC - filtered) : 1e6;
-	float3 hist = histB;
+	// Each candidate's reads run only where it can matter (real branches: most pixels need one).
+	float3 hist = 0;
 	float2 motion = motionB;
 	float2 histPx = pxB;
-	float dCam = dB;
-	if (dA < dB)
+	float dCam = 1e6;
+	[branch] if (valid && all(pxB > -0.5) && all(pxB < c_Size.xy - 0.5))
 	{
-		hist = histA;
-		motion = motionA;
-		histPx = pxA;
-		dCam = dA;
+		hist = ToYCoCg(Sane(SampleHistory(pxB)));
+		if (HistoryDepthMatches(pxB, zLo * toPrev, zHi * toPrev))
+			dCam = length(hist - filtered);
+	}
+	// Not where A would read the same place as B, to a tenth of a pixel (nothing nearer by, or no motion
+	// to tell apart).
+	float2 apart = abs(pxA - pxB);
+	[branch] if (valid && max(apart.x, apart.y) > 0.1 && all(pxA > -0.5) && all(pxA < c_Size.xy - 0.5))
+	{
+		// A is bilinear by default ([TAA] SharpEdgeHistory=0): in the WARP tests Catmull-Rom kept 2-3%
+		// more detail beside the edges of nearer things but came out 1-2% further from the reference.
+		float3 histA;
+		[branch] if (c_Params3.y > 0)
+			histA = SampleHistory(pxA);
+		else
+			histA = tex2Dlod(s_History, float4(PixUV(pxA), 0, 0)).rgb;
+		histA = ToYCoCg(Sane(histA));
+		float dA = HistoryDepthMatches(pxA, herePrev.z, herePrev.z) ? length(histA - filtered) : 1e6;
+		if (dA < dCam)
+		{
+			hist = histA;
+			motion = motionA;
+			histPx = pxA;
+			dCam = dA;
+		}
 	}
 	float which = dCam < 1e6 ? 1 : 0; // debug: 1 = camera motion (B or A), 2 = moved with the camera (C), 0 = none
-	if (okC && (dCam >= 1e6 || (dCam > 0.03 && dC < 0.5 * dCam)))
+	[branch] if (valid && dCam > 0.03)
 	{
-		which = 2;
-		hist = histC;
-		motion = 0;
+		float3 histC = ToYCoCg(Sane(tex2Dlod(s_HistPoint, float4(PixUV(p), 0, 0)).rgb));
+		if (HistoryDepthMatches(p, zLo, zHi) && (dCam >= 1e6 || length(histC - filtered) < 0.5 * dCam))
+		{
+			which = 2;
+			hist = histC;
+			motion = 0;
+		}
 	}
 
 	float3 result;
@@ -274,7 +300,12 @@ float4 PS_Resolve(VPOS_T vpos : VPOS) : COLOR0
 	else
 		result = filtered; // nothing usable from the past: the jitter-free estimate (doesn't shake)
 
-	float3 rgb = FromYCoCg(result);
+	// The box's corners mix the neighbours' channels: a colour clipped to it can have a negative channel,
+	// or between very bright saturated colours a luma above all of theirs, even past what Expand can undo
+	// (1 / k), which would come out thousands of times too bright. So no brighter than the brightest of
+	// the 9, where that matters: compressed lumas up to 0.5 / k (a luma of 1 / k) are left alone.
+	float3 rgb = max(FromYCoCg(result), 0.0);
+	rgb *= min(1.0, max(brightest / (1.0 + c_Params2.z * brightest), 0.5 / c_Params2.z) / max(Luma(rgb), 1e-5));
 	if (c_Jitter.w == 1)
 		rgb = Compress(which == 1 ? float3(0, 0.6, 0) : which == 2 ? float3(0, 0.2, 1.0) : float3(1.0, 0, 0)) * 0.5 + rgb * 0.5;
 	else if (c_Jitter.w == 2)
@@ -303,6 +334,7 @@ float4 PS_Output(VPOS_T vpos : VPOS) : COLOR0
 {
 	float2 p = PIXEL(vpos);
 	float3 c = tex2Dlod(s_History, float4(PixUV(p), 0, 0)).rgb;
+	float3 result = Expand(c);
 	float s = c_Params2.x;
 	if (s > 0)
 	{
@@ -319,6 +351,16 @@ float4 PS_Output(VPOS_T vpos : VPOS) : COLOR0
 		c = clamp(c + (lc - 0.25 * (ln + ls + le + lw)) * gain, lo - margin, hi + margin);
 		// Stays a valid compressed colour: not negative, and below what Expand can undo (1 / k).
 		c = clamp(c, 0.0, max(hi, 0.95 / c_Params2.z));
+		// The same limit on the colours written: Expand magnifies the overshoot on bright pixels. (The
+		// one above is the tighter one below the range: it keeps dark pixels beside bright ones off black.)
+		n = Expand(n);
+		so = Expand(so);
+		e = Expand(e);
+		w = Expand(w);
+		lo = min(result, min(min(n, so), min(e, w)));
+		hi = max(result, max(max(n, so), max(e, w)));
+		margin = c_Params3.z * (hi - lo);
+		result = clamp(Expand(c), max(lo - margin, 0.0), hi + margin);
 	}
-	return float4(Expand(c), 1.0);
+	return float4(result, 1.0);
 }

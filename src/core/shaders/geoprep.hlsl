@@ -8,6 +8,10 @@
 // (0 = sky: z/w >= 1). PS_GeoPrep: the normal from the depth; PS_GeoPrepNormals: the lit shaders'
 // shading normal where there is a usable one, else the same (see below).
 //
+// Second output (R32F): view z of the same pixel at full precision (of the far plane for the sky), for
+// GTAO's many depth reads: a quarter of the pixels, so neighbouring texels share the cache far more
+// often than in the full-res z/w target.
+//
 // The rule is the one both effects used on their own before (GTAO in PS_GTAO, SSGI in PS_Prep;
 // identical apart from the form of the facing test, dot(N, V) < 0 vs dot(N, P) > 0 with V = -P / |P|,
 // which agree): half-res texel j stands for full-res pixel 2j (the top-left of its block, not an
@@ -53,28 +57,46 @@ float4 VS_Fullscreen(float4 p : POSITION) : POSITION
 	return p;
 }
 
-// The normal from the depth (P: the view position of full-res pixel px, z/w d < 1).
+struct Geo
+{
+	float4 normalZ : COLOR0;
+	float4 z : COLOR1;
+};
+
+Geo Out(float4 normalZ, float z)
+{
+	Geo g;
+	g.normalZ = normalZ;
+	g.z = z;
+	return g;
+}
+
+// The normal from the depth (P: the view position of full-res pixel px, z/w d < 1). On the screen's
+// edges always the inner neighbour: the fetch past the edge is clamped to this pixel's own depth, a
+// step of 0 that would always win and tilt the normal.
 float3 DepthNormal(float2 px, float z, float3 P)
 {
 	float3 pl = ViewPos(px - float2(1, 0), FetchZ(px - float2(1, 0)));
 	float3 pr = ViewPos(px + float2(1, 0), FetchZ(px + float2(1, 0)));
 	float3 pu = ViewPos(px - float2(0, 1), FetchZ(px - float2(0, 1)));
 	float3 pd = ViewPos(px + float2(0, 1), FetchZ(px + float2(0, 1)));
-	float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
-	float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
+	bool right = px.x < 1.0 || (px.x < c_Full.x - 1.0 && abs(pr.z - P.z) < abs(P.z - pl.z));
+	bool below = px.y < 1.0 || (px.y < c_Full.y - 1.0 && abs(pd.z - P.z) < abs(P.z - pu.z));
+	float3 dx = right ? pr - P : P - pl;
+	float3 dy = below ? pd - P : P - pu;
 	float3 N = normalize(cross(dx, dy));
 	return dot(N, P) > 0 ? -N : N;
 }
 
-float4 PS_GeoPrep(VPOS_T vposIn : VPOS) : COLOR
+Geo PS_GeoPrep(VPOS_T vposIn : VPOS)
 {
 	float2 px = PIXEL(vposIn) * 2.0;
 	float d = tex2Dlod(s_Depth, float4((px + 0.5) * c_Full.zw, 0, 0)).x;
-	if (d >= 1.0)
-		return float4(0, 0, -1, 0);
 	float z = LinearZ(d);
+	if (d >= 1.0)
+		return Out(float4(0, 0, -1, 0), z);
 	float3 P = ViewPos(px, z);
-	return float4(DepthNormal(px, z, P), z);
+	return Out(float4(DepthNormal(px, z, P), z), z);
 }
 
 // ---- Shading normals (core/geoprep.h) ----------------------------------------------------------
@@ -110,14 +132,14 @@ static const float kAgree = 0.2;
 // they face it by this much (the depth's normal faces it by construction).
 static const float kMinFacing = 0.05;
 
-float4 PS_GeoPrepNormals(VPOS_T vposIn : VPOS) : COLOR
+Geo PS_GeoPrepNormals(VPOS_T vposIn : VPOS)
 {
 	float2 px = PIXEL(vposIn) * 2.0;
 	float2 uv = (px + 0.5) * c_Full.zw;
 	float d = tex2Dlod(s_Depth, float4(uv, 0, 0)).x;
-	if (d >= 1.0)
-		return float4(0, 0, -1, 0);
 	float z = LinearZ(d);
+	if (d >= 1.0)
+		return Out(float4(0, 0, -1, 0), z);
 	float3 P = ViewPos(px, z);
 	float3 N = DepthNormal(px, z, P);
 	float2 e = float2(tex2Dlod(s_NormalA, float4(uv, 0, 0)).a, tex2Dlod(s_NormalB, float4(uv, 0, 0)).a) - 2.0;
@@ -134,5 +156,5 @@ float4 PS_GeoPrepNormals(VPOS_T vposIn : VPOS) : COLOR
 			N = S;
 		}
 	}
-	return float4(N, z);
+	return Out(float4(N, z), z);
 }

@@ -7,6 +7,8 @@
 #   - the camera maths (bit for bit what the effects computed before they shared it) and the
 #     reprojection helpers; the constant table reader on our shaders and the game's (*); the menu
 #     engine's keys, exclusive opening and saving
+#   - the reversed depth buffer end to end (core/reversez_test.cpp): the depths, tests and clears the
+#     device gets, worked out into what is in front of what; off, F5, a Reset
 #  Shadows, soft shadows, ambient occlusion, contact shadows, frame dump (tests/)
 #   - end to end (fdtest/): the .asi in a fake AssassinsCreedIIGame.exe over the mock d3d9.dll; the
 #     shader rewrite, the F9 menu (frame dump, on/off switches, soft shadow width), ini saving
@@ -19,6 +21,7 @@
 #   - the shadow distance hooks on the game's own code (shadow_harness.cpp: the real
 #     AssassinsCreedIIGame.exe, UPlay, mapped without running; skipped if ../AssassinsCreedIIGame.exe
 #     is absent): cascades, fade, detail distances, render list guards, the cascade hook's EFLAGS
+#   - horseback detection on the same exe (core/riding_test.cpp): the player state and mount events
 #  SSGI (tests/ssgi/)
 #   - every SSGI / AO rewrite of the game's shaders (*), alone and on the soft shadow rewrite, given
 #     to the real d3d9.dll (NULLREF device): its validator must accept them, the mock doesn't check
@@ -155,6 +158,13 @@ build "constant table test" $CXX $SUB -o shaderinfo_test.exe shaderinfo_test.cpp
 build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp ../../src/core/menu.cpp ../../src/common.cpp &&
 	run "core: menu engine (keys, exclusive opening, saving)" . -- ./menu_test.exe
 cd ..
+if build "reversed depth end to end" $CXX $FLAGS -o reversez_test.exe core/reversez_test.cpp -ld3d9; then
+	e2e_dir reversez
+	mv reversez_test.exe reversez/AssassinsCreedIIGame.exe
+	for mode in alone all off; do
+		run "core: reversed depth buffer, end to end: $mode" reversez -- ./AssassinsCreedIIGame.exe $mode
+	done
+fi
 
 # ---- Shadows, soft shadows, AO, contact shadows, frame dump ---------------------------------------
 
@@ -183,8 +193,11 @@ fi
 if [ -f ../AssassinsCreedIIGame.exe ]; then
 	build "shadow harness" $CXX $FLAGS -o shadow_harness.exe shadow_harness.cpp &&
 		run "shadows: distance hooks on the game's code" . -- ./shadow_harness.exe ../AssassinsCreedIIGame.exe
+	# Linked away from 0x400000, where the test maps the game.
+	build "horseback detection test" $CXX $FLAGS -Wl,--image-base,0x60000000 -Wl,--disable-dynamicbase -o core/riding_test.exe core/riding_test.cpp &&
+		run "core: horseback detection on the game's code" . -- ./core/riding_test.exe ../AssassinsCreedIIGame.exe
 else
-	echo "== shadows: distance hook harness skipped (no ../AssassinsCreedIIGame.exe)"
+	echo "== shadows: distance hook harness and horseback detection skipped (no ../AssassinsCreedIIGame.exe)"
 fi
 if [ -n "$SHADERS" ]; then
 	build "soft shadow shader test" $CXX $OLDFLAGS -o softshadow_test.exe softshadow_test.cpp &&

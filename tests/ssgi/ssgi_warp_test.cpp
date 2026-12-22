@@ -27,7 +27,9 @@
 //    (more detail kept), the count kept through the first pass, fresh light hardly bleeding into
 //    settled light;
 //  - the feedback (the game adding albedo x GI to the colour the next frame traces): at intensity 2
-//    the loop gains no more than at 1 with the radiance pass's damping, clearly more without it.
+//    the loop gains no more than at 1 with the radiance pass's damping, clearly more without it;
+//  - that damping takes out what the game's shader read at the same pixel (its lookup redone here on
+//    the CPU), with a still and a moved camera, every fallback texel included.
 // Writes ssgi_warp_gi.png (the final GI light) to look at.
 #include <windows.h>
 #include <d3d11.h>
@@ -1618,6 +1620,98 @@ int main()
 		CHECK(g2 > 1.15 * g1, "the test scene should show the undamped loop gaining more at intensity 2 (x %.2f vs x %.2f)", g2, g1);
 		CHECK(g2d <= 1.03 * g1, "damped, intensity 2 should gain no more from the feedback than intensity 1 (x %.2f vs x %.2f)", g2d, g1);
 		CHECK(g2d >= 1.0, "damped, the light should still build up over frames (x %.2f)", g2d);
+	}
+
+	// ---- Where the radiance pass reads the GI it takes back out: exactly where the game's shader read
+	// it at this texel's pixel, vPos = 2j (src/litshader.cpp's lookup, redone here). The GI is noise, so
+	// a lookup a fraction of a texel off reads something else.
+	{
+		prep(tGeo[0], tDepth);
+		std::vector<float> g0 = ReadBack(tGeo[0]);
+		auto noise = [](unsigned i) { i = (i ^ 61) ^ (i >> 16); i *= 9; i ^= i >> 4; i *= 0x27d4eb2d; return ((i ^ (i >> 15)) & 0xFFFF) / 65535.0f; };
+		std::vector<float> white((size_t)W * H * 4, 2.0f);
+		Target tWhite = MakeTarget(W, H, F, white.data(), W * 16);
+		for (int moved = 0; moved < 2; moved++)
+		{
+			const float eyeP[3] = { moved ? -0.35f : 0.0f, moved ? 0.1f : 0.0f, moved ? -0.2f : 0.0f }; // last frame's camera
+			float r[3][4];
+			IdentityRows(W, H, r);
+			if (moved)
+				ReprojectionRows(ViewProj(eyeP), ViewProj(eye0), W, H, r);
+			std::vector<float> G((size_t)HW * HH * 4);
+			for (UINT y = 0; y < HH; y++)
+				for (UINT x = 0; x < HW; x++)
+				{
+					float* t = &G[((size_t)y * HW + x) * 4];
+					for (int ch = 0; ch < 3; ch++)
+						t[ch] = noise((y * HW + x) * 3 + ch);
+					t[3] = Cast(2.0f * x, 2.0f * y, eyeP).z;
+				}
+			Target tG = MakeTarget(HW, HH, F, G.data(), HW * 16);
+			Consts kl = k;
+			for (int row = 0; row < 3; row++)
+				memcpy(kl.c[11 + row], r[row], sizeof(r[row]));
+			const float share = 0.5f, tol = 0.1f;
+			kl.c[14][0] = share;
+			kl.c[14][2] = tol;
+			Pass(radiance, kl, { &tRad }, { { "s_Colour", &tWhite }, { "s_Geo", &tGeo[0] }, { "s_Gi", &tG } });
+			std::vector<float> rad = ReadBack(tRad);
+			Free(tG);
+			// Bilinear, clamped, at texel position (u, v) (centres at + 0.5).
+			auto read = [&](double u, double v, double out[4]) {
+				u -= 0.5, v -= 0.5;
+				const double fx = u - floor(u), fy = v - floor(v);
+				for (int ch = 0; ch < 4; ch++)
+					out[ch] = 0;
+				for (int q = 0; q < 4; q++)
+				{
+					const int x = (int)fmin(fmax(floor(u) + (q & 1), 0), HW - 1), y = (int)fmin(fmax(floor(v) + (q >> 1), 0), HH - 1);
+					for (int ch = 0; ch < 4; ch++)
+						out[ch] += ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy) * At(G, HW, x, y)[ch];
+				}
+			};
+			size_t used[5] = {}, off = 0, n = 0;
+			double sum = 0;
+			for (UINT y = 1; y + 1 < HH; y++)
+				for (UINT x = 1; x + 1 < HW; x++)
+				{
+					const double z = At(g0, HW, x, y)[3];
+					if (z <= 0)
+						continue;
+					const double q[4] = { A + B / z, 2.0 * x, 2.0 * y, 1 };
+					double h[3] = {};
+					for (int row = 0; row < 3; row++)
+						for (int c = 0; c < 4; c++)
+							h[row] += q[c] * r[row][c];
+					double u = h[0] / h[2] * HW, v = h[1] / h[2] * HH, t[4];
+					// The filtered texel, the footprint's lower then upper corner texel, the still texel.
+					int step = 0;
+					for (;; step++)
+					{
+						read(u, v, t);
+						if (step == 4 || fabs(t[3] / (h[2] * z) - 1) < tol)
+							break;
+						if (step == 0)
+							u = floor(u - 0.5) + 0.5, v = floor(v - 0.5) + 0.5;
+						else if (step == 1)
+							u += 1, v += 1;
+						else if (step == 2)
+							u = x + 0.5, v = y + 0.5;
+					}
+					used[step]++;
+					n++;
+					double worst = 0;
+					for (int ch = 0; ch < 3; ch++)
+						worst = fmax(worst, fabs((2.0 - At(rad, HW, x, y)[ch]) / share - t[ch]));
+					sum += worst;
+					off += worst > 0.02; // (the sampler's 8-bit filter weights aside)
+				}
+			printf("the GI taken back out, %s camera: %.4f from what the game read on average, %.2f%% of texels off "
+				   "(read: filtered %u, corners %u + %u, still %u, last level %u)\n",
+				moved ? "moved" : "still", sum / n, 100.0 * off / n, (unsigned)used[0], (unsigned)used[1], (unsigned)used[2], (unsigned)used[3], (unsigned)used[4]);
+			CHECK(off < n / 200, "the radiance pass reads the GI beside where the game's shader read it (%.2f%% of texels)", 100.0 * off / n);
+		}
+		Free(tWhite);
 	}
 
 	printf(g_fail ? "%d FAILURES\n" : "all SSGI shader checks passed\n", g_fail);

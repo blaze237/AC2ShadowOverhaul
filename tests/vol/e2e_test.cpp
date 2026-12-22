@@ -12,6 +12,12 @@
 // ambient occlusion and SSGI passes run after the opaque pass and before the sky (AO first), ours
 // after the sky, and the TAA resolve after ours, before the post-processing reads the scene.
 //
+// Placement 1 alone, with volume textures (the mock has none, so the other runs have no noise): the
+// noise fades in, drifts at the wind's speed, and goes on from where it was when the wind changes in the
+// menu, after a pause and after the fog was switched off for a while.
+// Every effect on at placement 0, first with TAA's targets failing: the fog's step noise must not move
+// from frame to frame until TAA really averages the frames.
+//
 // Usage: AssassinsCreedIIGame.exe [placement1] [fogoff] [all]
 //   (default) volumetrics alone: ambient occlusion, contact shadows, SSGI and TAA Enabled=0
 //   all       every effect on
@@ -112,6 +118,16 @@ PO main(float4 t : TEXCOORD0) {
 	return o;
 })";
 static const char* kOtherPs = "float4 k : register(c0); float4 main(float4 t : TEXCOORD0) : COLOR { return t * k; }";
+static const char* kCloudOnlyPs = R"(
+float4 g_CloudUVScaleOffset : register(c117);
+sampler2D g_CloudShadowSampler : register(s12);
+struct PO { float4 c0 : COLOR0; float4 c1 : COLOR1; };
+PO main(float4 t : TEXCOORD0) {
+	PO o;
+	o.c0 = tex2D(g_CloudShadowSampler, t.xy * g_CloudUVScaleOffset.xy + g_CloudUVScaleOffset.zw);
+	o.c1 = t.z / t.w;
+	return o;
+})";
 static const char* kCasterPs = "float4 main(float4 t : TEXCOORD0) : COLOR { return t.z; }";
 
 // ---- Camera ------------------------------------------------------------------------------------
@@ -147,6 +163,108 @@ static const char* OurName(const MockDraw& d)
 	return E2E_Effect(d) == FX_VOL ? E2E_PassName(d) : nullptr;
 }
 
+// ---- What the mock device lacks ----------------------------------------------------------------
+//
+// Put in its vtable before the plugin loads, so they are the original functions to it.
+
+static bool g_volumes = false;     // the device has volume textures
+static bool g_failFullSize = false; // full-size FP16 render targets (TAA's history) can't be made
+static HRESULT(STDMETHODCALLTYPE* g_getCaps)(IDirect3DDevice9*, D3DCAPS9*);
+static HRESULT(STDMETHODCALLTYPE* g_createTexture)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
+
+// Only what filling it takes.
+struct FakeVolume : IDirect3DVolumeTexture9
+{
+	std::vector<unsigned char> data = std::vector<unsigned char>(64 * 64 * 64);
+	STDMETHOD(QueryInterface)(REFIID, void**) override { return E_NOINTERFACE; }
+	STDMETHOD_(ULONG, AddRef)() override { return 1; }
+	STDMETHOD_(ULONG, Release)() override { return 1; }
+	STDMETHOD(GetDevice)(IDirect3DDevice9**) override { return E_NOTIMPL; }
+	STDMETHOD(SetPrivateData)(REFGUID, const void*, DWORD, DWORD) override { return S_OK; }
+	STDMETHOD(GetPrivateData)(REFGUID, void*, DWORD*) override { return E_NOTIMPL; }
+	STDMETHOD(FreePrivateData)(REFGUID) override { return S_OK; }
+	STDMETHOD_(DWORD, SetPriority)(DWORD) override { return 0; }
+	STDMETHOD_(DWORD, GetPriority)() override { return 0; }
+	STDMETHOD_(void, PreLoad)() override {}
+	STDMETHOD_(D3DRESOURCETYPE, GetType)() override { return D3DRTYPE_VOLUMETEXTURE; }
+	STDMETHOD_(DWORD, SetLOD)(DWORD) override { return 0; }
+	STDMETHOD_(DWORD, GetLOD)() override { return 0; }
+	STDMETHOD_(DWORD, GetLevelCount)() override { return 7; }
+	STDMETHOD(SetAutoGenFilterType)(D3DTEXTUREFILTERTYPE) override { return S_OK; }
+	STDMETHOD_(D3DTEXTUREFILTERTYPE, GetAutoGenFilterType)() override { return D3DTEXF_NONE; }
+	STDMETHOD_(void, GenerateMipSubLevels)() override {}
+	STDMETHOD(GetLevelDesc)(UINT, D3DVOLUME_DESC*) override { return E_NOTIMPL; }
+	STDMETHOD(GetVolumeLevel)(UINT, IDirect3DVolume9**) override { return E_NOTIMPL; }
+	STDMETHOD(LockBox)(UINT level, D3DLOCKED_BOX* b, const D3DBOX*, DWORD) override
+	{
+		b->pBits = data.data();
+		b->RowPitch = 64 >> level;
+		b->SlicePitch = b->RowPitch * b->RowPitch;
+		return S_OK;
+	}
+	STDMETHOD(UnlockBox)(UINT) override { return S_OK; }
+	STDMETHOD(AddDirtyBox)(const D3DBOX*) override { return S_OK; }
+};
+
+static HRESULT STDMETHODCALLTYPE TestGetCaps(IDirect3DDevice9* dev, D3DCAPS9* caps)
+{
+	HRESULT hr = g_getCaps(dev, caps);
+	if (g_volumes)
+	{
+		caps->TextureCaps |= D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP;
+		caps->MaxVolumeExtent = 256;
+	}
+	return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE TestCreateVolume(IDirect3DDevice9*, UINT, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DVolumeTexture9** out, HANDLE*)
+{
+	*out = new FakeVolume;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE TestCreateTexture(IDirect3DDevice9* dev, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL pool,
+	IDirect3DTexture9** out, HANDLE* shared)
+{
+	if (g_failFullSize && (usage & D3DUSAGE_RENDERTARGET) && f == D3DFMT_A16B16G16R16F && w == 640 && h == 360)
+	{
+		*out = nullptr;
+		return D3DERR_OUTOFVIDEOMEMORY;
+	}
+	return g_createTexture(dev, w, h, levels, usage, f, pool, out, shared);
+}
+
+static bool PatchMockDevice()
+{
+	typedef IDirect3D9*(WINAPI * PFN_Create9)(UINT);
+	PFN_Create9 create = MockExport<PFN_Create9>("Direct3DCreate9");
+	D3DPRESENT_PARAMETERS pp = {};
+	pp.BackBufferWidth = pp.BackBufferHeight = 16;
+	pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+	IDirect3DDevice9* dev = nullptr;
+	if (!create || FAILED(create(D3D_SDK_VERSION)->CreateDevice(0, D3DDEVTYPE_HAL, nullptr, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev)
+		return false;
+	void** vt = *(void***)dev;
+	DWORD old;
+	VirtualProtect(vt, 25 * sizeof(void*), PAGE_READWRITE, &old);
+	g_getCaps = (decltype(g_getCaps))vt[7];
+	g_createTexture = (decltype(g_createTexture))vt[23];
+	vt[7] = (void*)TestGetCaps;
+	vt[23] = (void*)TestCreateTexture;
+	vt[24] = (void*)TestCreateVolume;
+	VirtualProtect(vt, 25 * sizeof(void*), old, &old);
+	return true;
+}
+
+static double Now()
+{
+	LARGE_INTEGER f, c;
+	QueryPerformanceFrequency(&f);
+	QueryPerformanceCounter(&c);
+	return (double)c.QuadPart / (double)f.QuadPart;
+}
+
 int main(int argc, char** argv)
 {
 	bool placement1 = false, all = false, fogOff = false;
@@ -167,6 +285,13 @@ int main(int argc, char** argv)
 		return 1;
 	E2E_SetIni("VolumetricFog", "Placement", placement1 ? "1" : "0");
 	E2E_SetIni("VolumetricFog", "StartEnabled", fogOff ? "0" : "1");
+	const bool withNoise = placement1 && !all;
+	g_volumes = withNoise;
+	if (!PatchMockDevice())
+	{
+		printf("FAIL  could not patch the mock device\n");
+		return 1;
+	}
 	if (!E2E_LoadPlugin())
 		return 1;
 	PFN_MockGetLog getLog = MockExport<PFN_MockGetLog>("MockGetLog");
@@ -212,13 +337,20 @@ int main(int argc, char** argv)
 	worldSrc.replace(worldSrc.find("sampler2D g_ShadowSampler"), 0, "float4 Layer0Color_1 : register(c128); ");
 	worldSrc.replace(worldSrc.find("acc * s"), 7, "acc * s * Layer0Color_1");
 	auto worldCode = Compile(worldSrc.c_str(), "ps_3_0");
+	// A sun shadow shader without cloud shadows, and one with cloud shadows (of its own) but no sun shadow.
+	std::string noCloudSrc = kLitPs;
+	const size_t cloudLine = noCloudSrc.find("	s += tex2D(g_CloudShadowSampler");
+	noCloudSrc.erase(cloudLine, noCloudSrc.find('\n', cloudLine) + 1 - cloudLine);
+	auto noCloudCode = Compile(noCloudSrc.c_str(), "ps_3_0"), cloudOnlyCode = Compile(kCloudOnlyPs, "ps_3_0");
 	auto otherCode = Compile(kOtherPs, "ps_3_0");
 	auto casterCode = Compile(kCasterPs, "ps_3_0");
 	IDirect3DVertexShader9* gameVs;
-	IDirect3DPixelShader9 *characterPs, *litPs, *skyPs, *transPs, *postPs, *casterPs;
+	IDirect3DPixelShader9 *characterPs, *litPs, *skyPs, *transPs, *postPs, *casterPs, *noCloudPs, *cloudOnlyPs;
 	dev->CreateVertexShader(vsCode.data(), &gameVs);
 	dev->CreatePixelShader(litCode.data(), &characterPs);
 	dev->CreatePixelShader(worldCode.data(), &litPs);
+	dev->CreatePixelShader(noCloudCode.data(), &noCloudPs);
+	dev->CreatePixelShader(cloudOnlyCode.data(), &cloudOnlyPs);
 	dev->CreatePixelShader(otherCode.data(), &skyPs);
 	dev->CreatePixelShader(otherCode.data(), &transPs);
 	dev->CreatePixelShader(otherCode.data(), &postPs);
@@ -271,10 +403,15 @@ int main(int argc, char** argv)
 	dev->SetPixelShaderConstantF(86, mapSize, 1);
 	dev->SetPixelShaderConstantF(115, cloudUV, 1);
 
+	const float otherCloudUV[4] = { 0.02f, 0.02f, 0.75f, 0.125f };
+	dev->SetPixelShaderConstantF(117, otherCloudUV, 1);
+	dev->SetTexture(12, atlasTex);
+	// The opaque pass's shaders: the first draw's, one more before the others' (or none), the others'.
+	IDirect3DPixelShader9 *firstPs = characterPs, *secondPs = nullptr, *restPs = litPs;
+
 	const int kFrames = 3;
 	size_t frameStart = 0;
-	for (int frame = 0; frame < kFrames; frame++)
-	{
+	auto renderFrame = [&]() {
 		frameStart = log->draws.size();
 		dev->BeginScene();
 		dev->SetVertexShader(gameVs);
@@ -292,15 +429,20 @@ int main(int argc, char** argv)
 		// Characters drawn first, with the other sun colour the game gives them.
 		const float characterSun[4] = { 0.6260963f, 0.5647143f, 0.4849178f, 0 };
 		dev->SetPixelShaderConstantF(53, characterSun, 1);
-		dev->SetPixelShader(characterPs);
+		dev->SetPixelShader(firstPs);
 		dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
 		dev->SetPixelShaderConstantF(53, sunC + 4, 1);
-		dev->SetPixelShader(litPs);
+		if (secondPs)
+		{
+			dev->SetPixelShader(secondPs);
+			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+		}
+		dev->SetPixelShader(restPs);
 		for (int i = 0; i < 3; i++)
 			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
 		dev->SetRenderTarget(1, nullptr);
 		dev->SetRenderTarget(1, zw);
-		dev->SetPixelShader(litPs);
+		dev->SetPixelShader(restPs);
 		dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
 		dev->SetRenderTarget(1, nullptr);
 		// Sky.
@@ -323,7 +465,45 @@ int main(int argc, char** argv)
 		dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
 		dev->EndScene();
 		dev->Present(nullptr, nullptr, nullptr, nullptr);
+	};
+	// The last frame's fog march, or nullptr.
+	auto march = [&]() -> const MockDraw* {
+		for (size_t i = frameStart; i < log->draws.size(); i++)
+			if (OurName(log->draws[i]) && !strcmp(OurName(log->draws[i]), "march"))
+				return &log->draws[i];
+		return nullptr;
+	};
+
+	if (all && !placement1 && !fogOff)
+	{
+		// The game makes its own targets above; TAA can't make its history now.
+		g_failFullSize = true;
+		bool fogDrawn = true, steady = true;
+		for (int i = 0; i < 6; i++)
+		{
+			renderFrame();
+			const MockDraw* m = march();
+			fogDrawn &= m != nullptr;
+			steady &= m && m->psConst[24][3] == 0;
+		}
+		Check(E2E_CountPasses(log, 0, log->draws.size()).n[FX_TAA] == 0 && fogDrawn, "TAA's targets failing: the fog is drawn, TAA isn't");
+		Check(steady, "TAA's targets failing: the fog's step noise is the same every frame");
+		g_failFullSize = false;
+		int n = 0;
+		while (n < 100 && !E2E_CountPasses(log, frameStart, log->draws.size()).n[FX_TAA])
+		{
+			renderFrame();
+			n++;
+		}
+		const MockDraw* m = march();
+		Check(n < 100 && m && m->psConst[24][3] != 0, "TAA back after its pause: the fog varies its step noise from that very frame");
+		for (int i = 0; i < 3; i++)
+			renderFrame(); // everything is running again
 	}
+
+	const size_t firstChecked = log->draws.size();
+	for (int frame = 0; frame < kFrames; frame++)
+		renderFrame();
 
 	// ---- The last frame ----------------------------------------------------------------------------
 	std::vector<MockDraw> d(log->draws.begin() + frameStart, log->draws.end());
@@ -344,7 +524,7 @@ int main(int argc, char** argv)
 		}
 		else if (!game && !(d[i].rt[1] == zw)) // the opaque shaders may be rewritten (AO, SSGI), so those are still the game's
 			others[E2E_Effect(d[i])].push_back(i);
-		if (d[i].vp.MinZ == 1.0f && !name && !d[i].up)
+		if (d[i].vp.MinZ > 0.99f && !name && !d[i].up)
 			sky = i;
 		if (!d[i].up && d[i].rt[1] == zw)
 			lastOpaque = i;
@@ -397,7 +577,8 @@ int main(int argc, char** argv)
 			Check(fabsf(c[31][2] - 0.8f) < 1e-6f && fabsf(c[31][3] - coverScale) < 1e-3f * coverScale,
 				"sky occlusion: the ini's strength for a high sun, cover height scale from the shadow depth mapping");
 			// The mock has no volume textures (no D3DPTEXTURECAPS_VOLUMEMAP): the fog runs without noise.
-			Check(c[30][3] == 0.0f && first.tex[6] == nullptr, "no volume textures: the fog runs without its noise");
+			if (!withNoise)
+				Check(c[30][3] == 0.0f && first.tex[6] == nullptr, "no volume textures: the fog runs without its noise");
 		}
 		// The game's state is back for its next draw.
 		const MockDraw& next = d[placement1 ? post : trans];
@@ -409,7 +590,7 @@ int main(int argc, char** argv)
 				"transparent draw: the game's shader, targets, viewport and blending are restored");
 	}
 	int perFrame = 0;
-	for (size_t i = 0; i < log->draws.size(); i++)
+	for (size_t i = firstChecked; i < log->draws.size(); i++)
 		if (OurName(log->draws[i]) && !strcmp(OurName(log->draws[i]), "composite"))
 			perFrame++;
 	Check(perFrame == kFrames, "one composite per frame");
@@ -438,6 +619,131 @@ int main(int argc, char** argv)
 			"SSGI (7 passes) runs after the ambient occlusion and before the sky");
 		Check(!ours.empty() && within(others[FX_TAA], ours.back(), post),
 			"the TAA resolve runs after ours, before the post-processing reads the scene");
+	}
+
+	if (!fogOff)
+	{
+		// The first shadow shader drawn has no cloud shadows: they come from a later one, and not from a
+		// shader without the sun shadow. Everything else is the same as before.
+		auto clouds = [&](const MockDraw* m, bool want) {
+			return m && m->psConst[19][2] == (want ? 1.0f : 0.0f) && m->tex[2] == (want ? cloudTex : nullptr) && (!want || Near(m->psConst[20], cloudUV, 4, 1e-5f));
+		};
+		auto shadows = [&](const MockDraw* m) {
+			return m && m->tex[1] == atlasTex && Near(m->psConst[8], light, 4, 1e-5f) && Near(m->psConst[12], rMin, 4, 1e-5f) && Near(m->psConst[18], bias, 4, 1e-5f);
+		};
+		firstPs = noCloudPs;
+		renderFrame();
+		Check(clouds(march(), true) && shadows(march()), "a first shadow shader without cloud shadows: they come from the next");
+		secondPs = cloudOnlyPs;
+		renderFrame();
+		Check(clouds(march(), true) && shadows(march()), "... and not from a shader without the sun shadow drawn in between");
+		restPs = noCloudPs;
+		renderFrame();
+		Check(clouds(march(), false) && shadows(march()), "no sun shadow shader with cloud shadows in the frame: the fog has none");
+		firstPs = characterPs;
+		secondPs = nullptr;
+		restPs = litPs;
+		renderFrame();
+		Check(clouds(march(), true) && shadows(march()), "the frame after has them again");
+	}
+
+	if (withNoise)
+	{
+		// The shipped ini: noise 1, 15 m (the pattern repeats every 8 x 15 m), wind 1.5 m/s towards 30
+		// degrees, rising at a quarter of that. The camera stands still: c30.xyz moves with the drift only.
+		const double kTile = 8 * 15.0, kWind = 1.5, kRise = sqrt(1 + 0.25 * 0.25);
+		struct Place
+		{
+			double at, done, p[3]; // before and after the frame, its noise position
+		};
+		auto look = [&]() {
+			Place r = { Now(), 0, {} };
+			renderFrame();
+			r.done = Now();
+			if (const MockDraw* m = march())
+				for (int k = 0; k < 3; k++)
+					r.p[k] = m->psConst[30][k];
+			return r;
+		};
+		auto moved = [&](const Place& a, const Place& b, double out[3]) { // metres
+			for (int k = 0; k < 3; k++)
+			{
+				const double d = a.p[k] - b.p[k];
+				out[k] = (d - floor(d + 0.5)) * kTile;
+			}
+			return sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+		};
+		auto press = [&](int vk) {
+			g_keys[vk] = true;
+			renderFrame();
+			g_keys[vk] = false;
+			renderFrame();
+		};
+		double v[3];
+		const double start = Now();
+		while (Now() - start < 10 && !(march() && march()->psConst[30][3] > 0)) // made on a worker thread
+		{
+			Sleep(10);
+			renderFrame();
+		}
+		const float firstSeen = march() ? march()->psConst[30][3] : 0;
+		const double shown = Now();
+		while (Now() - shown < 1.6)
+		{
+			Sleep(20);
+			renderFrame();
+		}
+		Check(firstSeen > 0 && firstSeen < 0.9f && march() && march()->psConst[30][3] == 1.0f, "the noise fades in and reaches its full strength");
+
+		Place a = look();
+		Sleep(100);
+		Place b = look();
+		double d = moved(a, b, v);
+		printf("  drifted (%.3f, %.3f, %.3f) m in %.3f s\n", v[0], v[1], v[2], b.at - a.at);
+		Check(d > kWind * kRise * fmin(b.at - a.done, 0.25) - 0.01 && d < kWind * kRise * (b.done - a.at) + 0.01 && fabs(v[1] - v[0] * tan(30 * 3.14159265 / 180)) < 0.01 && v[0] > 0 && fabs(v[2] * 4 - hypot(v[0], v[1])) < 0.01,
+			"the noise drifts with the wind");
+
+		press(VK_F1);
+		press('3'); // Volumetrics
+		press(VK_RETURN);
+		press('9');
+		for (int i = 0; i < 3; i++)
+			press(VK_DOWN); // Wind speed
+		a = look();
+		press(VK_RIGHT);
+		b = look();
+		Check(E2E_LogCount("Menu: Wind speed = 2.0 m/s") == 1, "the menu raised the wind speed");
+		d = moved(a, b, v);
+		printf("  a new wind speed moved the noise %.3f m in %.3f s\n", d, b.done - a.at);
+		Check(d < 2.0 * kRise * (b.done - a.at) + 0.02, "no jump when the wind speed changes");
+		press(VK_DOWN);
+		a = look();
+		press(VK_RIGHT);
+		b = look();
+		Check(E2E_LogCount("Menu: Wind direction = 45 deg") == 1, "the menu turned the wind");
+		d = moved(a, b, v);
+		printf("  a new wind direction moved the noise %.3f m in %.3f s\n", d, b.done - a.at);
+		Check(d < 2.0 * kRise * (b.done - a.at) + 0.02, "no jump when the wind direction changes");
+		a = look();
+		Sleep(1500);
+		b = look();
+		d = moved(a, b, v);
+		Check(d < 2.0 * kRise * 0.25 + 0.02, "no jump after a pause");
+		press('1');
+		a = look();
+		press(VK_LEFT); // the fog off
+		for (int i = 0; i < 15; i++)
+		{
+			Sleep(100);
+			renderFrame();
+		}
+		Check(!march(), "the fog is off");
+		press(VK_RIGHT);
+		b = look();
+		d = moved(a, b, v);
+		printf("  the fog off for 1.5 s moved the noise %.3f m\n", d);
+		Check(d < 2.0 * kRise * 0.35 + 0.02, "no jump when the fog comes back");
+		press(VK_F1);
 	}
 	printf("%s: %d failure(s)\n", g_fails ? "FAILED" : "ALL PASSED", g_fails);
 	return g_fails ? 1 : 0;

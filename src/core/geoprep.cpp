@@ -9,6 +9,7 @@ namespace core
 {
 
 static RenderTarget g_geo[2];
+static RenderTarget g_z; // this frame's view z at full precision (GTAO's depth reads)
 static IDirect3DPixelShader9 *g_ps, *g_psNormals;
 static IDirect3DTexture9* g_normals[2]; // this frame's shading normals (AO's targets; not owned)
 static unsigned g_normalsFrame = 0;
@@ -26,6 +27,7 @@ static void Release()
 {
 	for (RenderTarget& t : g_geo)
 		t.Release();
+	g_z.Release();
 	g_w = g_h = 0;
 	g_written = g_prevOk = false;
 	g_haveNormals = false; // AO's targets go too
@@ -57,6 +59,8 @@ void Geo_SetShadingNormals(IDirect3DTexture9* a, IDirect3DTexture9* b)
 bool Geo_UsedShadingNormals() { return Geo_Current() && g_usedNormals; }
 
 IDirect3DTexture9* Geo_Current() { return g_written && g_frame == Scene().frame ? g_geo[g_cur].tex : nullptr; }
+
+IDirect3DTexture9* Geo_CurrentZ() { return Geo_Current() ? g_z.tex : nullptr; }
 
 IDirect3DTexture9* Geo_Previous() { return Geo_Current() && g_prevOk ? g_geo[1 - g_cur].tex : nullptr; }
 
@@ -92,7 +96,8 @@ IDirect3DTexture9* Geo_Ensure(IDirect3DDevice9* dev, IDirect3DTexture9* zw, UINT
 		if (!g_retry.Due())
 			return nullptr; // the last attempt failed: wait before trying again
 		HRESULT hr;
-		if (FAILED(hr = g_geo[0].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_geo[1].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
+		if (FAILED(hr = g_geo[0].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)) || FAILED(hr = g_geo[1].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)) ||
+			FAILED(hr = g_z.Create(dev, hw, hh, D3DFMT_R32F)))
 		{
 			// May be a passing shortage of video memory (core::CreateRetry): release and try again later.
 			Release();
@@ -138,8 +143,10 @@ IDirect3DTexture9* Geo_Ensure(IDirect3DDevice9* dev, IDirect3DTexture9* zw, UINT
 			SetSamplerClamp(dev, s, D3DTEXF_POINT);
 		}
 	SetTarget(dev, g_geo[g_cur].surf, hw, hh);
+	D.SetRenderTarget(dev, 1, g_z.surf);
 	D.SetPixelShader(dev, normals ? g_psNormals : g_ps);
 	DrawFullscreen(dev);
+	D.SetRenderTarget(dev, 1, nullptr);
 	if (normals)
 		for (DWORD s = 1; s <= 2; s++)
 			D.SetTexture(dev, s, nullptr);

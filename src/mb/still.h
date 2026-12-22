@@ -15,6 +15,14 @@ namespace mb
 // LongestHalfStreak's points isn't looked at.
 static const float kStillHalfStreak = 0.49f;
 
+// The camera's motion, as the longest half-streaks (pixels) it gives.
+struct CameraMotion
+{
+	float longest = 0; // over every depth; huge if not known, so that it is never taken for a still camera
+	float sky = 0;     // at the far depth alone: the camera's turn, without its translation
+	bool known = true; // false: something on screen was behind the previous camera, where there is no measuring
+};
+
 // The longest half-streak (pixels) the prep pass could give anywhere on screen: its sums (shaders/
 // motionblur.hlsl, CameraVelocity x the settings x NearFade) at a grid of screen points, over every
 // depth. The camera in AC2 never quite stands still (it sways a little, and its matrix is rebuilt
@@ -28,7 +36,7 @@ static const float kStillHalfStreak = 0.49f;
 // cent) in the ramp.
 // rc: the raster camera; reproj: this frame's view space -> the previous frame's clip space; W, H:
 // the screen (pixels); jx, jy: this frame's jitter (NDC); then the settings (MbSettings).
-inline float LongestHalfStreak(const core::Camera& rc, const float reproj[4][4], unsigned W, unsigned H, float jx, float jy, float strength,
+inline CameraMotion LongestHalfStreak(const core::Camera& rc, const float reproj[4][4], unsigned W, unsigned H, float jx, float jy, float strength,
 	float shutter, float nearStart, float nearEnd)
 {
 	const float scale = 0.5f * strength * shutter;
@@ -41,7 +49,9 @@ inline float LongestHalfStreak(const core::Camera& rc, const float reproj[4][4],
 	// The ramp's stretch beyond the camera's near plane (empty if it's all nearer).
 	const float rampLo = s > zNear ? s : zNear, rampHi = e < kFar ? e : kFar;
 	const int kGrid = 17, kRamp = 16;
+	const float kHuge = 1e9f;
 	float worst = 0;
+	CameraMotion m;
 	for (int gy = 0; gy < kGrid; gy++)
 		for (int gx = 0; gx < kGrid; gx++)
 		{
@@ -59,20 +69,26 @@ inline float LongestHalfStreak(const core::Camera& rc, const float reproj[4][4],
 				return sqrtf(dx * dx + dy * dy) * scale;
 			};
 			const float full = at(zFull), sky = at(kFar);
+			// (The sky behind the previous camera: a turn far beyond the shared cut.)
+			m.sky = sky < 0 ? kHuge : sky > m.sky ? sky : m.sky;
 			if (full < 0 || sky < 0)
-				return 1e9f; // behind the previous camera: assume it blurs
+				m.known = false; // behind the previous camera: assume it blurs
+			if (!m.known)
+				continue; // only the sky still counts
 			worst = full > worst ? full : worst;
 			worst = sky > worst ? sky : worst;
 			if (rampHi <= rampLo)
 				continue;
 			float prev = at(rampLo);
-			if (prev < 0)
-				return 1e9f;
-			for (int i = 1; i <= kRamp; i++)
+			m.known = prev >= 0;
+			for (int i = 1; i <= kRamp && m.known; i++)
 			{
 				const float z = rampLo + (rampHi - rampLo) * i / kRamp, l = at(z);
 				if (l < 0)
-					return 1e9f;
+				{
+					m.known = false;
+					break;
+				}
 				float t = (z - s) / (e - s);
 				t = t < 0 ? 0 : t > 1 ? 1 : t;
 				const float len = (prev > l ? prev : l) * t * t * (3 - 2 * t);
@@ -80,7 +96,8 @@ inline float LongestHalfStreak(const core::Camera& rc, const float reproj[4][4],
 				prev = l;
 			}
 		}
-	return worst;
+	m.longest = m.known ? worst : kHuge;
+	return m;
 }
 
 } // namespace mb

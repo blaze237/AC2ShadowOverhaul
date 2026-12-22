@@ -67,6 +67,7 @@ struct Inputs
 	float c[256][4];
 	float misc[2][4]; // vPos, vFace
 	bool b[16];
+	int i[16] = {}; // the .x of i0-i15: how many rounds a rep loop runs
 	uint32_t texSeed;
 	int lmSampler = -1, cloudSampler = -1;
 	bool noLightmapColour = false, noCloud = false;
@@ -101,6 +102,12 @@ static float TexValue(uint32_t seed, int sampler, float u, float v, int comp)
 static bool Run(const std::vector<DWORD>& code, Inputs in, Outputs& o, std::string& err)
 {
 	float r[32][4] = {};
+	struct Loop
+	{
+		size_t body;
+		int left;
+	};
+	std::vector<Loop> loops;
 	memset(&o, 0, sizeof(o));
 	auto read = [&](DWORD t, float out[4]) {
 		int type = RegType(t), n = RegNum(t);
@@ -136,8 +143,13 @@ static bool Run(const std::vector<DWORD>& code, Inputs in, Outputs& o, std::stri
 		size_t len = op == OP_COMMENT ? ((tok >> 16) & 0x7FFF) : ((tok >> 24) & 0xF);
 		const DWORD* p = &code[i + 1];
 		i += 1 + len;
-		if (op == OP_COMMENT || op == OP_DCL || op == OP_NOP || op == OP_DEFI || op == OP_DEFB)
+		if (op == OP_COMMENT || op == OP_DCL || op == OP_NOP || op == OP_DEFB)
 			continue;
+		if (op == OP_DEFI)
+		{
+			in.i[RegNum(p[0]) & 15] = (int)p[1];
+			continue;
+		}
 		if (op == OP_DEF)
 		{
 			memcpy(in.c[RegNum(p[0])], &p[1], 16);
@@ -200,6 +212,30 @@ static bool Run(const std::vector<DWORD>& code, Inputs in, Outputs& o, std::stri
 		}
 		if (op == OP_ENDIF)
 			continue;
+		if (op == OP_REP)
+		{
+			// Skips to the matching endrep for no rounds at all.
+			const int rounds = in.i[RegNum(p[0]) & 15];
+			if (rounds > 0)
+				loops.push_back({ i, rounds });
+			else
+				for (int depth = 1; depth && i < code.size();)
+				{
+					int o2 = (int)(code[i] & 0xFFFF);
+					size_t l2 = o2 == OP_COMMENT ? ((code[i] >> 16) & 0x7FFF) : ((code[i] >> 24) & 0xF);
+					i += 1 + l2;
+					depth += o2 == OP_REP ? 1 : o2 == OP_ENDREP ? -1 : 0;
+				}
+			continue;
+		}
+		if (op == OP_ENDREP && !loops.empty())
+		{
+			if (--loops.back().left > 0)
+				i = loops.back().body;
+			else
+				loops.pop_back();
+			continue;
+		}
 		if (IsFlowControl(op))
 		{
 			err = "flow control";
@@ -481,6 +517,8 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 				f = Rand() * 100;
 		for (bool& bb : in.b)
 			bb = Rand() < 0.5f;
+		for (int& rounds : in.i)
+			rounds = (int)(Rand() * 5); // 0-4: the game's omni light loops
 		// Constants near zero too, so comparisons in branches go both ways.
 		for (auto& c : in.c)
 			for (float& f : c)
@@ -642,7 +680,7 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 	// before the combine, so there oC3 also holds the omni light: noted, not a failure.
 	bool branches = false;
 	for (const Inst& in : insts)
-		branches |= in.op == OP_IF || in.op == OP_IFC;
+		branches |= in.op == OP_IF || in.op == OP_IFC || in.op == OP_REP;
 	std::string note = branches && cloudBad ? " (sun term includes the branch's omni light)" : "";
 	if (branches)
 		cloudBad = 0;

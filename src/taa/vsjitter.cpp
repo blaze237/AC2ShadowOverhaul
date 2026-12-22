@@ -11,7 +11,7 @@ namespace
 {
 enum
 {
-	OP_NOP = 0x00, OP_MOV = 0x01, OP_MAD = 0x04, OP_MUL = 0x05, OP_DP3 = 0x08, OP_DP4 = 0x09, OP_M4X4 = 0x14, OP_M3X2 = 0x18,
+	OP_NOP = 0x00, OP_MOV = 0x01, OP_ADD = 0x02, OP_MAD = 0x04, OP_MUL = 0x05, OP_DP3 = 0x08, OP_DP4 = 0x09, OP_M4X4 = 0x14, OP_M3X2 = 0x18,
 	OP_CALL = 0x19, OP_CALLNZ = 0x1A, OP_LOOP = 0x1B, OP_RET = 0x1C, OP_ENDLOOP = 0x1D,
 	OP_LABEL = 0x1E, OP_DCL = 0x1F, OP_REP = 0x26, OP_ENDREP = 0x27, OP_IF = 0x28, OP_IFC = 0x29, OP_ELSE = 0x2A, OP_ENDIF = 0x2B,
 	OP_BREAK = 0x2C, OP_BREAKC = 0x2D, OP_DEFB = 0x2F, OP_DEFI = 0x30, OP_DEF = 0x51, OP_BREAKP = 0x60, OP_COMMENT = 0xFFFE,
@@ -88,7 +88,7 @@ bool Split(const DWORD* code, std::vector<Inst>& insts, size_t& endPos)
 
 } // namespace
 
-bool VsJitter_ReadsJitterReg(const DWORD* code)
+bool VsJitter_ReadsJitterReg(const DWORD* code, int reg)
 {
 	if (!code || (code[0] & 0xFFFF0000) != 0xFFFE0000)
 		return false;
@@ -99,7 +99,7 @@ bool VsJitter_ReadsJitterReg(const DWORD* code)
 	core::ConstantTable table;
 	const bool haveCtab = core::ReadConstantTable(code, table, kMaxTokens);
 	for (const core::ShaderConstant& v : table.constants)
-		if (v.set == core::RS_FLOAT4 && v.reg <= kJitterReg && v.reg + v.count > kJitterReg)
+		if (v.set == core::RS_FLOAT4 && v.reg <= reg && v.reg + v.count > reg)
 			return true;
 	bool defined = false, read = false;
 	for (const Inst& in : insts)
@@ -108,7 +108,7 @@ bool VsJitter_ReadsJitterReg(const DWORD* code)
 			continue;
 		if (in.op == OP_DEF || in.op == OP_DEFI || in.op == OP_DEFB)
 		{
-			if (in.len >= 1 && RegType(code[in.pos + 1]) == REG_CONST && RegNum(code[in.pos + 1]) == kJitterReg)
+			if (in.len >= 1 && RegType(code[in.pos + 1]) == REG_CONST && RegNum(code[in.pos + 1]) == reg)
 				defined = true;
 			continue;
 		}
@@ -118,7 +118,7 @@ bool VsJitter_ReadsJitterReg(const DWORD* code)
 			if (!(t & 0x80000000u))
 				continue;
 			int type = RegType(t);
-			if (type == REG_CONST && RegNum(t) == kJitterReg)
+			if (type == REG_CONST && RegNum(t) == reg)
 				read = true;
 			if (IsConstType(type) && Relative(t) && !haveCtab)
 				read = true; // an array that may reach it, and no table to say how far
@@ -127,9 +127,10 @@ bool VsJitter_ReadsJitterReg(const DWORD* code)
 	return read && !defined; // a def'd c255 is the shader's own, whatever the device holds
 }
 
-bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason)
+bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason, unsigned parts)
 {
 	out.clear();
+	info = VsJitterInfo();
 	if (!code || (code[0] & 0xFFFF0000) != 0xFFFE0000)
 		return reason = "not a vertex shader", false;
 	const int major = (code[0] >> 8) & 0xFF;
@@ -160,6 +161,7 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 	}
 	bool defined[256] = {};
 	bool relativeConst = false, relativeOut = false, usesJitterReg = constNamed[kJitterReg];
+	bool usesDepthReg = constNamed[kDepthReg];
 	int maxTemp = -1;
 	for (const Inst& in : insts)
 	{
@@ -188,6 +190,8 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 				defined[RegNum(reg)] = true;
 				if (RegNum(reg) == kJitterReg)
 					usesJitterReg = true;
+				if (RegNum(reg) == kDepthReg)
+					usesDepthReg = true;
 			}
 			continue;
 		}
@@ -203,14 +207,20 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 				relativeConst = true;
 			if (type == REG_CONST && RegNum(t) == kJitterReg)
 				usesJitterReg = true;
+			if (type == REG_CONST && RegNum(t) == kDepthReg)
+				usesDepthReg = true;
 			if (p == 1 && HasDst(in) && type == info.posType && RegNum(t) == info.posReg && Relative(t))
 				relativeOut = true;
 		}
 	}
 	if (info.posReg < 0)
 		return reason = "no position output", false;
+	const bool wantDepth = (parts & VS_DEPTH) && !usesDepthReg;
+	std::string noJitter; // why the jitter can't go in
 	if (usesJitterReg)
-		return reason = "uses c255", false;
+		noJitter = "uses c255";
+	if (usesJitterReg && !wantDepth)
+		return reason = noJitter, false;
 	if (relativeConst && !haveCtab)
 		return reason = "relative constant addressing without a constant table", false;
 	if (relativeOut)
@@ -292,10 +302,14 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 		}
 	if (!posWritten)
 		return reason = "position never written", false;
-	if (!posTainted)
-		return reason = "position does not depend on the game's constants (full-screen pass)", false;
-	if (!posXform)
-		return reason = "position only scaled or offset by constants, no matrix transform (full-screen or 2D pass)", false;
+	info.world = posTainted && posXform;
+	if (noJitter.empty() && !posTainted)
+		noJitter = "position does not depend on the game's constants (full-screen pass)";
+	if (noJitter.empty() && !posXform)
+		noJitter = "position only scaled or offset by constants, no matrix transform (full-screen or 2D pass)";
+	const bool addJitter = (parts & VS_JITTER) && noJitter.empty();
+	if (!addJitter && !wantDepth)
+		return reason = !noJitter.empty() ? noJitter : "uses c254", false;
 
 	// End of main: the first label starts the subroutines; main then ends with a ret.
 	size_t mainEnd = endPos; // token index to insert before
@@ -355,11 +369,34 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 		i += 1 + in.len;
 	}
 	const int X = 1, Y = 2;
-	out.push_back((DWORD)OP_MAD | (4u << 24));
-	out.push_back(Dst(REG_TEMP, temp, X | Y));
-	out.push_back(Src(REG_CONST, kJitterReg, kIdentity));
-	out.push_back(Src(REG_TEMP, temp, kWWWW));
-	out.push_back(Src(REG_TEMP, temp, kIdentity));
+	if (addJitter)
+	{
+		out.push_back((DWORD)OP_MAD | (4u << 24));
+		out.push_back(Dst(REG_TEMP, temp, X | Y));
+		out.push_back(Src(REG_CONST, kJitterReg, kIdentity));
+		out.push_back(Src(REG_TEMP, temp, kWWWW));
+		out.push_back(Src(REG_TEMP, temp, kIdentity));
+	}
+	if (wantDepth)
+	{
+		const int Z = 4, kXXXX = 0x00, kYYYY = 0x55, kZZZZ = 0xAA;
+		out.push_back((DWORD)OP_MAD | (4u << 24));
+		out.push_back(Dst(REG_TEMP, temp, Z));
+		out.push_back(Src(REG_CONST, kDepthReg, kYYYY));
+		out.push_back(Src(REG_TEMP, temp, kZZZZ));
+		out.push_back(Src(REG_TEMP, temp, kZZZZ));
+		out.push_back((DWORD)OP_MAD | (4u << 24));
+		out.push_back(Dst(REG_TEMP, temp, Z));
+		out.push_back(Src(REG_CONST, kDepthReg, kXXXX));
+		out.push_back(Src(REG_TEMP, temp, kWWWW));
+		out.push_back(Src(REG_TEMP, temp, kZZZZ));
+		out.push_back((DWORD)OP_ADD | (3u << 24));
+		out.push_back(Dst(REG_TEMP, temp, Z));
+		out.push_back(Src(REG_TEMP, temp, kZZZZ));
+		out.push_back(Src(REG_CONST, kDepthReg, kZZZZ));
+	}
+	info.jitter = addJitter;
+	info.depth = wantDepth;
 	out.push_back((DWORD)OP_MOV | (2u << 24));
 	out.push_back(Dst(info.posType, info.posReg, 0xF));
 	out.push_back(Src(REG_TEMP, temp, kIdentity));
@@ -377,7 +414,7 @@ bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& 
 		}
 	}
 	out.push_back(kEnd);
-	reason.clear();
+	reason = (parts & VS_JITTER) && !addJitter ? noJitter : (parts & VS_DEPTH) && !wantDepth ? "uses c254" : "";
 	return true;
 }
 

@@ -29,13 +29,15 @@ namespace core
 // This frame's geometry: computes it if it hasn't been yet this frame, else returns it as is.
 // Call between PassState::Save / BeginPasses and the effect's own passes, with the game's z/w
 // texture and its size: it changes the pixel shader, render target 0 and viewport, texture and
-// sampler 0 (and 1, 2 with shading normals: unbound after), and constants c0-c6 (the effect sets
+// sampler 0 (and 1, 2 with shading normals: unbound after), render target 1 (none after), and constants c0-c6 (the effect sets
 // its own after). The vertex shader must be a
 // pass-through fullscreen one (every effect's is). Null if it can't be made (logged once).
 IDirect3DTexture9* Geo_Ensure(IDirect3DDevice9* dev, IDirect3DTexture9* zw, UINT w, UINT h, const CameraFloats& cam);
 // The current frame's (null if not computed this frame) and last frame's (null unless computed in
 // the frame just before this one at the same size).
 IDirect3DTexture9* Geo_Current();
+// The current frame's view z alone, at full precision (R32F; the far plane's for the sky), made with it.
+IDirect3DTexture9* Geo_CurrentZ();
 IDirect3DTexture9* Geo_Previous();
 // How many times the prep pass has run (tests and the frame dump).
 unsigned Geo_Runs();

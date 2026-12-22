@@ -35,6 +35,7 @@ static const DWORD kAoFullscreenVs[] = {
 //   float4 c_Sun;
 //   sampler2D s_Depth;
 //   sampler2D s_Geo;
+//   sampler2D s_HalfZ;
 //
 //
 // Registers:
@@ -51,570 +52,589 @@ static const DWORD kAoFullscreenVs[] = {
 //   c_Contact    c7       1
 //   s_Depth      s0       1
 //   s_Geo        s1       1
+//   s_HalfZ      s2       1
 //
 
     ps_3_0
-    def c8, 17, 31, 0.0199999996, -0.0799999982
-    def c9, 0.0671105608, 0.00583714992, 0, 12.5
-    def c10, 2, 0.5, 0, 1
-    def c11, 0, 0.0625, 0.0500000007, 1.29999995
-    def c12, 0, 0.166666672, 0.5, 0.159154937
-    def c13, 6.28318548, -3.14159274, -0.156582996, 1.57079637
-    def c14, 1.57079637, -1.57079637, 0, 0.25
+    def c8, -1, 1, 17, 31
+    def c9, 0.0671105608, 0.00583714992, 0, 52.9829178
+    def c10, 2, 0, 1, 0.0199999996
+    def c11, -0.0799999982, 12.5, 0, 0.0625
+    def c12, 0.166666672, 0.5, 6.28318548, -3.14159274
+    def c13, 0.159154937, 0.5, 0.0500000007, 1
+    def c14, -0.156582996, 1.57079637, -1.57079637, 0.25
     def c15, 0.333333343, 0, 0, 0
     def c16, -1, -0, -0.5, 0.5
-    def c17, 4, 1, -1, 52.9829178
-    def c18, 1, 0, 1.5, 0.5
+    def c17, 1, 0, 1.5, 0.5
+    def c18, 0.0500000007, 1.29999995, 0, 0
+    def c19, 0.5, 0, 4, -4
     defi i0, 16, 0, 0, 0
     defi i1, 3, 0, 0, 0
     defi i2, 6, 0, 0, 0
     dcl vPos.xy
     dcl_2d s0
     dcl_2d s1
-    mad r0.xy, vPos, c10.x, c10.y
-    mul r0.xy, r0, c0.zwzw
-    mov r0.zw, c10.z
-    texldl r0, r0, s0
-    add r0.y, r0.x, -c2.x
-    rcp r0.y, r0.y
-    mul r1.z, r0.y, c2.y
-    if_ge r0.x, c10.w
-      mov r0.xy, c10.w
+    dcl_2d s2
+    add r0.xy, c19.x, vPos
+    mul r0.xy, r0, c1.zwzw
+    mov r0.zw, c19.y
+    texldl r1, r0.xyww, s2
+    texldl r0, r0, s1
+    if_ge -r0.w, c19.y
+      mov r2.xy, c8.y
     else
-      rcp r2.x, c2.z
-      rcp r2.y, c2.w
-      add r2.zw, c8.xyxy, vPos.xyxy
-      dp2add r1.w, r2.zwzw, c9, c9.z
-      frc r1.w, r1.w
-      mul r1.w, r1.w, c17.w
-      frc r1.w, r1.w
-      add r1.w, r1.w, c3.w
-      frc r1.w, r1.w
-      mul r2.zw, c0, vPos.xyxy
-      mul r2.zw, r2, c17.x
-      mad r2.zw, r2, c17.xyyz, c17.xyzy
-      add r2.zw, r2, -c3.xyxy
-      mul r2.zw, r2.xyxy, r2
-      mul r1.xy, r1.z, r2.zwzw
-      nrm r3.xyz, -r1
-      mov r4, c10
-      if_ge -c6.w, r4.z
-        mov r0.y, c10.w
+      rcp r3.z, c2.z
+      rcp r3.x, c2.w
+      mov r4.z, r1.x
+      add r1.yz, c8.xzww, vPos.xxyw
+      dp2add r0.w, r1.yzzw, c9, c9.z
+      frc r0.w, r0.w
+      mul r0.w, r0.w, c9.w
+      frc r0.w, r0.w
+      add r0.w, r0.w, c3.w
+      frc r0.w, r0.w
+      mov r5, c19
+      mul r6.xy, r5.zwzw, c0.zwzw
+      mov r7.xy, c8
+      add r6.zw, r7.xyxy, -c3.xyxy
+      mul r6, r3.zxzx, r6
+      mad r1.yz, vPos.xxyw, r6.xxyw, r6.xzww
+      mul r4.xy, r1.x, r1.yzzw
+      nrm r8.xyz, -r4
+      if_ge -c6.w, r5.y
+        mov r2.y, c8.y
       else
-        mad r5, vPos.xyxy, r4.x, c16
-        mul r6.xy, r5.zwzw, c0.zwzw
-        mov r6.zw, c10.z
-        texldl r6, r6, s0
-        add r2.z, r6.x, -c2.x
-        rcp r2.z, r2.z
-        mul r6.x, r2.z, c2.y
-        mov r2.zw, c0
-        dp2add r7.y, r5.x, r2.z, -c3.x
-        dp2add r7.z, r5.y, -r2.w, -c3.y
-        add r5.xy, r7.yzzw, c17.zyzw
-        mul r5.xy, r2, r5
-        mul r6.yz, r6.x, r5.xxyw
-        mad r5, vPos.xyxy, r4.x, c18
-        mul r7.xy, r5.zwzw, c0.zwzw
-        mov r7.zw, c10.z
-        texldl r7, r7, s0
-        add r3.w, r7.x, -c2.x
-        rcp r3.w, r3.w
-        dp2add r7.y, r5.x, r2.z, -c3.x
-        dp2add r7.z, r5.y, -r2.w, -c3.y
-        add r5.xy, r7.yzzw, c17.zyzw
-        mul r5.xy, r2, r5
-        mad r5.z, c2.y, r3.w, -r1.z
-        add r6, r1.zzxy, -r6.xxyz
-        add r5.z, r5_abs.z, -r6_abs.x
-        mul r7.x, r3.w, c2.y
-        mul r7.yz, r5.xxyw, r7.x
-        add r5.xyw, -r1.zxzy, r7.xyzz
-        cmp r5.xyz, r5.z, r6.yzww, r5.xyww
-        mad r6, vPos.xyxy, r4.x, c16.yxwz
-        mul r7.xy, r6.zwzw, c0.zwzw
-        mov r7.zw, c10.z
-        texldl r7, r7, s0
-        add r3.w, r7.x, -c2.x
-        rcp r3.w, r3.w
-        mul r7.y, r3.w, c2.y
-        dp2add r6.z, r6.x, r2.z, -c3.x
-        dp2add r6.x, r6.y, -r2.w, -c3.y
-        add r6.xy, r6.xzzw, c17.yzzw
-        mul r6.xy, r2.yxzw, r6
-        mul r7.xz, r7.y, r6.xyyw
-        mad r6, vPos.xyxy, r4.x, c18.yxwz
-        mul r8.xy, r6.zwzw, c0.zwzw
-        mov r8.zw, c10.z
-        texldl r8, r8, s0
-        add r3.w, r8.x, -c2.x
-        rcp r3.w, r3.w
-        dp2add r6.z, r6.x, r2.z, -c3.x
-        dp2add r6.x, r6.y, -r2.w, -c3.y
-        add r2.zw, r6.xyxz, c17.xyyz
-        mul r2.zw, r2.xyyx, r2
-        mad r4.x, c2.y, r3.w, -r1.z
-        add r6, r1.zyzx, -r7.yxyz
-        add r4.x, r4_abs.x, -r6_abs.x
-        mul r7.y, r3.w, c2.y
-        mul r7.xz, r2.zyww, r7.y
-        add r7.xyz, -r1.yzxw, r7
-        cmp r6.xyz, r4.x, r6.yzww, r7
-        mul r7.xyz, r5, r6
-        mad r5.xyz, r5.zxyw, r6.yzxw, -r7
-        nrm r6.xyz, r5
-        dp3 r2.z, r6, r1
-        cmp r5.xyz, -r2.z, r6, -r6
-        dp3 r2.z, r5, c6
-        if_ge c8.z, r2.z
-          mov r0.y, c10.w
+        mov r9.x, c10.x
+        mad r10, vPos.xyxy, r9.x, c16
+        mul r11.xy, r10.zwzw, c0.zwzw
+        mov r11.zw, c19.y
+        texldl r11, r11, s0
+        add r1.y, r11.x, -c2.x
+        rcp r1.y, r1.y
+        mov r1.zw, c0
+        dp2add r5.y, r10.x, r1.z, -c3.x
+        dp2add r5.z, r10.y, -r1.w, -c3.y
+        add r3.yw, r5.xyzz, c8.xxzy
+        mul r3.yw, r3.xzzx, r3
+        mad r4.w, c2.y, -r1.y, r1.x
+        mul r10.x, r1.y, c2.y
+        mul r10.yz, r3.xyww, r10.x
+        add r5.yzw, r4.xzxy, -r10.xxyz
+        mad r10, vPos.xyxy, r9.x, c17
+        mul r11.xy, r10.zwzw, c0.zwzw
+        mov r11.zw, c19.y
+        texldl r11, r11, s0
+        add r1.y, r11.x, -c2.x
+        rcp r1.y, r1.y
+        mad r3.y, c2.y, r1.y, -r1.x
+        add r3.y, -r4_abs.w, r3_abs.y
+        dp2add r9.y, r10.x, r1.z, -c3.x
+        dp2add r9.z, r10.y, -r1.w, -c3.y
+        add r7.zw, r9.xyyz, c8.xyxy
+        mul r7.zw, r3.xyzx, r7
+        cmp r3.y, r3.y, c10.y, c10.z
+        mul r10.x, r1.y, c2.y
+        mul r10.yz, r7.xzww, r10.x
+        add r9.yzw, -r4.xzxy, r10.xxyz
+        add r7.xz, r7.x, c0.xyyw
+        mad r7.xz, vPos.xyyw, c10.x, -r7
+        cmp r1.y, r7.x, c19.y, r3.y
+        add r3.yw, -c19.x, vPos.xxzy
+        cmp r3.yw, r3, c10.y, c10.z
+        add r1.y, r1.y, r3.y
+        cmp r5.yzw, -r1.y, r5, r9
+        mad r10, vPos.xyxy, r9.x, c17.yxwz
+        mul r11.xy, r10.zwzw, c0.zwzw
+        mov r11.zw, c19.y
+        texldl r11, r11, s0
+        dp2add r10.z, r10.x, r1.z, -c3.x
+        dp2add r10.x, r10.y, -r1.w, -c3.y
+        add r7.xw, r10.xyzz, c8.yyzx
+        mul r7.xw, r3.xyzz, r7
+        add r1.y, r11.x, -c2.x
+        rcp r1.y, r1.y
+        mad r3.y, c2.y, r1.y, -r1.x
+        mul r10.y, r1.y, c2.y
+        mul r10.xz, r7.xyww, r10.y
+        add r9.yzw, -r4.xyzx, r10.xxyz
+        mad r10, vPos.xyxy, r9.x, c16.yxwz
+        mul r11.xy, r10.zwzw, c0.zwzw
+        mov r11.zw, c19.y
+        texldl r11, r11, s0
+        add r1.y, r11.x, -c2.x
+        rcp r1.y, r1.y
+        mad r4.w, c2.y, -r1.y, r1.x
+        add r3.y, r3_abs.y, -r4_abs.w
+        cmp r3.y, r3.y, c10.y, c10.z
+        cmp r3.y, r7.z, c19.y, r3.y
+        add r3.y, r3.y, r3.w
+        dp2add r7.z, r10.x, r1.z, -c3.x
+        dp2add r7.x, r10.y, -r1.w, -c3.y
+        add r1.zw, r7.xyxz, c8.xyyx
+        mul r1.zw, r3.xyxz, r1
+        mul r10.y, r1.y, c2.y
+        mul r10.xz, r1.zyww, r10.y
+        add r1.yzw, r4.xyzx, -r10.xxyz
+        cmp r1.yzw, -r3.y, r1, r9
+        mul r3.yzw, r1, r5
+        mad r1.yzw, r5.xwyz, r1.xzwy, -r3
+        nrm r9.xyz, r1.yzww
+        dp3 r1.y, r9, r4
+        cmp r1.yzw, -r1.y, r9.xxyz, -r9.xxyz
+        dp3 r3.y, r1.yzww, c6
+        if_ge c10.w, r3.y
+          mov r2.y, c8.y
         else
-          dp3_sat r2.z, r5, r3
-          rcp r2.w, r2.z
-          add r2.z, r2.z, c8.w
-          cmp r2.z, r2.z, r2.w, c9.w
-          mul r2.w, r1.z, c0.w
-          dp2add r2.w, r2.w, r2.y, c10.z
-          mul r2.z, r2.z, r2.w
-          mul r2.w, r2.z, c10.y
-          mad r5.xyz, r5, r2.w, r1
-          add r2.z, r2.z, r2.z
-          mad r2.z, c7.w, r1.z, r2.z
-          rcp r2.w, c6.w
-          mov r6.y, c10.w
-          mov r7.zw, c10.z
-          mov r6.zw, c10.xywz
-          mov r3.w, c10.z
+          mul r3.y, r1.x, c0.w
+          dp2add r3.x, r3.y, r3.x, c19.y
+          dp3_sat r3.y, r1.yzww, r8
+          rcp r3.z, r3.y
+          add r3.y, r3.y, c11.x
+          cmp r3.y, r3.y, r3.z, c11.y
+          mul r3.x, r3.y, r3.x
+          mul r3.y, r3.x, c19.x
+          mad r1.yzw, r1, r3.y, r4.xxyz
+          add r3.x, r3.x, r3.x
+          mad r3.x, c7.w, r1.x, r3.x
+          rcp r3.y, c6.w
+          mov r9.y, c8.y
+          mov r10.zw, c19.y
+          mov r3.zw, c10.xyzy
+          mov r4.w, c19.y
           rep i0
-            add r4.x, r1.w, r6.w
-            mul r4.x, r4.x, c6.w
-            mul r4.x, r4.x, c11.y
-            mad r8.xyz, c6, r4.x, r5
-            if_lt r8.z, c11.z
-              mov r3.w, c10.z
-              break_ne c10.w, -c10.w
+            add r5.y, r0.w, r3.w
+            mul r5.y, r5.y, c6.w
+            mul r5.y, r5.y, c11.w
+            mad r7.xzw, c6.xyyz, r5.y, r1.yyzw
+            if_lt r7.w, c18.x
+              mov r4.w, c19.y
+              break_ne c8.y, -c8.y
             endif
-            mul r8.xy, r8, c2.zwzw
-            rcp r5.w, r8.z
-            mad r8.xy, r8, r5.w, c3
-            mad r8.xy, r8, c17.yzzw, c17.y
-            mul r8.xy, r8, c0
-            cmp r9.xy, r8, c10.z, c10.w
-            add r5.w, r9.y, r9.x
-            cmp r5.w, -r5.w, c10.z, c10.w
-            mad r9.xy, r8, r4.y, -c0
-            cmp r9.xy, r9, c10.w, c10.z
-            add r5.w, r5.w, r9.x
-            cmp r5.w, -r5.w, c10.z, c10.w
-            add r5.w, r9.y, r5.w
-            if_lt -r5.w, c10.z
-              mov r3.w, c10.z
-              break_ne c10.w, -c10.w
+            mul r5.zw, r7.xyxz, c2
+            rcp r7.x, r7.w
+            mad r5.zw, r5, r7.x, c3.xyxy
+            mad r5.zw, r5, c8.xyyx, c8.y
+            mul r5.zw, r5, c0.xyxy
+            cmp r7.xz, r5.zyww, c10.y, c10.z
+            add r7.x, r7.z, r7.x
+            cmp r7.x, -r7.x, c10.y, c10.z
+            mad r9.zw, r5, r5.x, -c0.xyxy
+            cmp r9.zw, r9, c10.z, c10.y
+            add r7.x, r7.x, r9.z
+            cmp r7.x, -r7.x, c10.y, c10.z
+            add r7.x, r9.w, r7.x
+            if_lt -r7.x, c19.y
+              mov r4.w, c19.y
+              break_ne c8.y, -c8.y
             endif
-            mad r8.xy, r8, c10.y, c10.y
-            frc r9.xy, r8
-            add r8.xy, r8, -r9
-            add r8.xy, r8, c10.y
-            mul r7.xy, r8, c0.zwzw
-            texldl r9, r7, s0
-            mad r5.w, c7.y, r8.z, c7.x
-            add r5.w, r2.z, r5.w
-            add r7.x, r9.x, -c2.x
-            rcp r7.x, r7.x
-            mad r7.x, c2.y, -r7.x, r8.z
-            add r5.w, -r5.w, r7.x
-            cmp r5.w, r5.w, c10.z, c10.w
-            add r7.x, r2.z, -r7.x
-            cmp r5.w, r7.x, c10.z, r5.w
-            if_ne r5.w, -r5.w
-              mul r4.x, r2.w, r4.x
-              mad r4.x, r4.x, -r4.x, c10.w
-              mad r6.z, c7.z, -r4.x, r4.w
-              mov r3.w, c10.w
-              break_ne c10.w, -c10.w
+            mad r5.zw, r5, c19.x, c19.x
+            frc r7.xz, r5.zyww
+            add r5.zw, r5, -r7.xyxz
+            add r5.zw, r5, c19.x
+            mul r10.xy, r5.zwzw, c0.zwzw
+            texldl r11, r10, s0
+            mad r5.z, c7.y, r7.w, c7.x
+            add r5.z, r3.x, r5.z
+            add r5.w, r11.x, -c2.x
+            rcp r5.w, r5.w
+            mad r5.w, c2.y, -r5.w, r7.w
+            add r5.z, -r5.z, r5.w
+            cmp r5.z, r5.z, c10.y, c10.z
+            add r5.w, r3.x, -r5.w
+            cmp r5.z, r5.w, c19.y, r5.z
+            if_ne r5.z, -r5.z
+              mul r5.y, r3.y, r5.y
+              mad r5.y, r5.y, -r5.y, c8.y
+              mad r3.z, c7.z, -r5.y, r7.y
+              mov r4.w, c8.y
+              break_ne c8.y, -c8.y
             endif
-            mov r3.w, r5.w
-            add r6.x, r6.w, c10.w
-            mov r6.zw, r6.xyyx
+            mov r4.w, r5.z
+            add r9.x, r3.w, c8.y
+            mov r3.zw, r9.xyyx
           endrep
-          cmp r0.y, -r3.w, c10.w, r6.z
+          cmp r2.y, -r4.w, c8.y, r3.z
         endif
       endif
-      mul r2.z, c4.y, c4.x
-      rcp r2.w, r1.z
-      mul r2.z, r2.w, r2.z
-      min r3.w, c4.z, r2.z
-      add r2.z, r3.w, -c10.x
-      cmp r2.z, r2.z, c10.z, c10.w
-      cmp r2.w, -c5.x, r4.w, r4.z
-      add r2.z, r2.z, r2.w
-      if_lt -r2.z, c10.z
-        mov r0.z, c10.w
-        cmp r0.xy, -r2.z, c10.w, r0.zyzw
+      mul r1.y, c4.y, c4.x
+      rcp r1.z, r1.x
+      mul r1.y, r1.z, r1.y
+      min r3.x, c4.z, r1.y
+      add r1.y, r3.x, -c10.x
+      cmp r1.y, r1.y, c10.y, c10.z
+      mov r3.yz, c10
+      cmp r1.z, -c5.x, r3.z, r3.y
+      add r1.y, r1.y, r1.z
+      if_lt -r1.y, c19.y
+        mov r2.z, c8.y
+        cmp r2.xy, -r1.y, c8.y, r2.zyzw
       else
-        dp2add r2.z, vPos, c9, c9.z
-        frc r2.z, r2.z
-        mul r2.z, r2.z, c17.w
-        frc r2.z, r2.z
-        add r2.z, r2.z, c3.z
-        frc r2.z, r2.z
-        add r4.xy, c10.y, vPos
-        mul r4.xy, r4, c1.zwzw
-        mov r4.zw, c10.z
-        texldl r4, r4, s1
-        mul r2.w, c4.x, c4.w
-        rcp r2.w, r2.w
-        mov r5.xw, c4
-        mad r4.w, r5.w, -r5.x, r5.x
-        mad r4.w, r4.w, r2.w, c10.w
-        rcp r5.x, r3.w
-        mul r5.x, r5.x, c11.w
-        mov r6.zw, c10.z
-        mov r7.zw, c10.z
-        mov r5.yz, c10.z
+        mul r1.y, r3.x, c19.x
+        dp2add r1.z, vPos, c9, c9.z
+        frc r1.z, r1.z
+        mul r1.z, r1.z, c9.w
+        frc r1.z, r1.z
+        add r1.z, r1.z, c3.z
+        frc r1.z, r1.z
+        mul r1.w, c4.x, c4.w
+        rcp r1.w, r1.w
+        mov r3.xw, c4
+        mad r3.x, r3.w, -r3.x, r3.x
+        mad r3.x, r3.x, r1.w, c8.y
+        rcp r3.y, r1.y
+        mul r3.y, r3.y, c18.y
+        mov r7.zw, c19.y
+        mov r9.zw, c19.y
+        mov r3.zw, c19.y
         rep i1
-          add r5.w, r2.z, r5.z
-          mad r5.w, r5.w, c12.y, c12.z
-          frc r5.w, r5.w
-          mad r5.w, r5.w, c13.x, c13.y
-          sincos r8.xy, r5.w
-          dp2add r5.w, r8, r3, c10.z
-          mul r9.xyz, r3, r5.w
-          mad r9.xyz, r8.xyxw, c10.wwzw, -r9
-          mul r10.xyz, r3.yzxw, r9.zxyw
-          mad r10.xyz, r9.yzxw, r3.zxyw, -r10
-          nrm r11.xyz, r10
-          dp3 r5.w, r4, r11
-          mad r10.xyz, r11, -r5.w, r4
-          dp3 r5.w, r9, r10
-          dp3 r8.z, r10, r10
-          rsq r8.z, r8.z
-          dp3 r8.w, r10, r3
-          mul_sat r8.w, r8.z, r8.w
-          cmp r9.x, r5.w, -c10.z, -c10.w
-          cmp r5.w, -r5.w, c10.z, c10.w
-          add r5.w, r9.x, r5.w
-          add r9.x, -r8.w, c10.w
-          rsq r9.x, r9.x
-          rcp r9.x, r9.x
-          mad r9.y, r8.w, c13.z, c13.w
-          mul r9.x, r9.x, r9.y
-          mul r8.xy, r8, c17.yzzw
-          mad r9.yz, r5.w, r9.x, c14.xxyw
-          mad r9.yz, r9, c12.w, c12.z
-          frc r9.yz, r9
-          mad r9.yz, r9, c13.x, c13.y
-          sincos r10.x, r9.y
-          sincos r11.x, r9.z
-          mov r12.y, r10.x
-          mov r12.x, r11.x
-          mov r9.y, c10.z
+          add r4.w, r1.z, r3.w
+          mad r4.w, r4.w, c12.x, c12.y
+          frc r4.w, r4.w
+          mad r4.w, r4.w, c12.z, c12.w
+          sincos r10.xy, r4.w
+          dp2add r4.w, r10, r8, c19.y
+          mul r5.yzw, r8.xxyz, r4.w
+          mad r5.yzw, r10.xxyx, c10.xzzy, -r5
+          mul r11.xyz, r8.yzxw, r5.wyzw
+          mad r11.xyz, r5.zwyw, r8.zxyw, -r11
+          nrm r12.xyz, r11
+          dp3 r4.w, r0, r12
+          mad r11.xyz, r12, -r4.w, r0
+          dp3 r4.w, r5.yzww, r11
+          dp3 r5.y, r11, r11
+          rsq r5.y, r5.y
+          dp3 r5.z, r11, r8
+          mul_sat r5.z, r5.y, r5.z
+          cmp r5.w, r4.w, -c10.y, -c10.z
+          cmp r4.w, -r4.w, c10.y, c10.z
+          add r4.w, r5.w, r4.w
+          add r5.w, -r5.z, c8.y
+          rsq r5.w, r5.w
+          rcp r5.w, r5.w
+          mad r8.w, r5.z, c14.x, c14.y
+          mul r5.w, r5.w, r8.w
+          mul r10.xy, r10, c8.yxzw
+          mad r10.zw, r4.w, r5.w, c14.xyyz
+          mad r10.zw, r10, c13.x, c13.y
+          frc r10.zw, r10
+          mad r10.zw, r10, c12.z, c12.w
+          sincos r11.x, r10.z
+          sincos r12.x, r10.w
+          mov r13.y, r11.x
+          mov r13.x, r12.x
+          mov r8.w, c19.y
           rep i2
-            add r9.z, r1.w, r9.y
-            mul r9.z, r9.z, c12.y
-            mad r9.z, r9.z, r9.z, r5.x
-            mul r9.z, r3.w, r9.z
-            mad r9.zw, r8.xyxy, r9.z, c10.y
-            frc r10.yz, r9.xzww
-            add r9.zw, r9, -r10.xyyz
-            mad r10.yz, vPos.xxyw, c10.x, -r9.xzww
-            add r11.yz, r10, c10.y
-            mul r7.xy, r11.yzzw, c0.zwzw
-            texldl r13, r7, s0
-            mov r11.zw, c0
-            dp2add r7.x, r10.y, r11.z, -c3.x
-            dp2add r7.y, r10.z, -r11.w, -c3.y
-            add r7.xy, r7, c17.zyzw
-            mul r7.xy, r2, r7
-            add r10.y, r13.x, -c2.x
-            rcp r10.y, r10.y
-            mul r13.z, r10.y, c2.y
-            mul r13.xy, r7, r13.z
-            add r10.yzw, -r1.xxyz, r13.xxyz
-            dp3 r7.x, r10.yzww, r3
-            dp3 r7.y, r10.yzww, r10.yzww
-            rsq r7.y, r7.y
-            rcp r10.y, r7.y
-            mad_sat r10.y, r10.y, -r2.w, r4.w
-            mad r7.x, r7.x, r7.y, -r11.x
-            mad r7.x, r10.y, r7.x, r11.x
-            mad r9.zw, vPos.xyxy, c10.x, r9
-            add r10.yz, r9.xzww, c10.y
-            mul r6.xy, r10.yzzw, c0.zwzw
-            texldl r13, r6, s0
-            add r6.x, r13.x, -c2.x
-            rcp r6.x, r6.x
-            mul r13.z, r6.x, c2.y
-            dp2add r6.x, r9.z, r11.z, -c3.x
-            dp2add r6.y, r9.w, -r11.w, -c3.y
-            add r6.xy, r6, c17.zyzw
-            mul r6.xy, r2, r6
-            mul r13.xy, r13.z, r6
-            add r10.yzw, -r1.xxyz, r13.xxyz
-            dp3 r6.x, r10.yzww, r3
-            dp3 r6.y, r10.yzww, r10.yzww
-            rsq r6.y, r6.y
-            mad r6.x, r6.x, r6.y, -r10.x
-            rcp r6.y, r6.y
-            mad_sat r6.y, r6.y, -r2.w, r4.w
-            mad r6.x, r6.y, r6.x, r10.x
-            max r13.x, r12.y, r6.x
-            max r13.y, r12.x, r7.x
-            add r9.y, r9.y, c10.w
-            mov r12.xy, r13.yxzw
+            add r10.z, r0.w, r8.w
+            mul r10.z, r10.z, c12.x
+            mad r10.z, r10.z, r10.z, r3.y
+            mul r10.z, r1.y, r10.z
+            mad r10.zw, r10.xyxy, r10.z, c19.x
+            frc r11.yz, r10.xzww
+            add r10.zw, r10, -r11.xyyz
+            add r11.yz, -r10.xzww, vPos.xxyw
+            mad r12.yz, r11, r6.xxyw, r6.xzww
+            add r11.yz, r11, c19.x
+            mul r9.xy, r11.yzzw, c1.zwzw
+            texldl r14, r9, s2
+            mul r15.xy, r12.yzzw, r14.x
+            mov r15.z, r14.x
+            add r12.yzw, -r4.xxyz, r15.xxyz
+            dp3 r9.x, r12.yzww, r8
+            dp3 r9.y, r12.yzww, r12.yzww
+            rsq r9.y, r9.y
+            rcp r11.w, r9.y
+            mad_sat r11.w, r11.w, -r1.w, r3.x
+            mad r9.x, r9.x, r9.y, -r12.x
+            mad r11.yz, r11, c1.xzww, -r5.x
+            add r11.yz, r11_abs, -c19.x
+            cmp r11.yz, r11, c10.y, c10.z
+            mul r9.y, r11.z, r11.y
+            cmp r9.y, -r9.y, c19.y, r11.w
+            mad r9.x, r9.y, r9.x, r12.x
+            add r10.zw, r10, vPos.xyxy
+            add r11.yz, r10.xzww, c19.x
+            mul r7.xy, r11.yzzw, c1.zwzw
+            texldl r14, r7, s2
+            mad r7.xy, r10.zwzw, r6, r6.zwzw
+            mul r15.xy, r14.x, r7
+            mov r15.z, r14.x
+            add r12.yzw, -r4.xxyz, r15.xxyz
+            dp3 r7.x, r12.yzww, r8
+            mad r10.zw, r11.xyyz, c1, -r5.x
+            add r10.zw, r10_abs, -c19.x
+            cmp r10.zw, r10, c10.y, c10.z
+            mul r7.y, r10.w, r10.z
+            dp3 r9.y, r12.yzww, r12.yzww
+            rsq r9.y, r9.y
+            mad r7.x, r7.x, r9.y, -r11.x
+            rcp r9.y, r9.y
+            mad_sat r9.y, r9.y, -r1.w, r3.x
+            cmp r7.y, -r7.y, c19.y, r9.y
+            mad r7.x, r7.y, r7.x, r11.x
+            max r14.x, r13.y, r7.x
+            max r14.y, r13.x, r9.x
+            add r8.w, r8.w, c8.y
+            mov r13.xy, r14.yxzw
           endrep
-          add r6.xy, -r12_abs, c10.w
-          rsq r6.y, r6.y
-          rcp r6.y, r6.y
-          mad r7.xy, r12_abs, c13.z, c13.w
-          mad r8.x, r7.y, -r6.y, -c13.y
-          mul r6.y, r6.y, r7.y
-          cmp r6.y, r12.y, r6.y, r8.x
-          rsq r6.x, r6.x
-          rcp r6.x, r6.x
-          mad r7.y, r7.x, -r6.x, -c13.y
-          mul r6.x, r6.x, r7.x
-          cmp r6.x, r12.x, r6.x, r7.y
-          mad r6.y, r5.w, -r9.x, r6.y
-          max r7.x, r6.y, -c13.w
-          min r6.y, r7.x, c13.w
-          mad r6.y, r5.w, r9.x, r6.y
-          add r6.y, r6.y, r6.y
-          mad r7.x, r5.w, -r9.x, r6.y
-          mul r7.y, r5.w, r9.x
-          mad r7.y, r7.y, c12.w, c12.z
-          frc r7.y, r7.y
-          mad r7.y, r7.y, c13.x, c13.y
-          sincos r10.y, r7.y
-          mad r6.y, r6.y, r10.y, r8.w
-          mad r7.x, r7.x, c12.w, c12.z
-          frc r7.x, r7.x
-          mad r7.x, r7.x, c13.x, c13.y
-          sincos r11.x, r7.x
-          add r6.y, r6.y, -r11.x
-          mad r6.x, r5.w, -r9.x, -r6.x
-          max r7.x, r6.x, -c13.w
-          min r6.x, r7.x, c13.w
-          mad r6.x, r5.w, r9.x, r6.x
-          add r6.x, r6.x, r6.x
-          mad r5.w, r5.w, -r9.x, r6.x
-          mad r5.w, r5.w, c12.w, c12.z
-          frc r5.w, r5.w
-          mad r5.w, r5.w, c13.x, c13.y
-          sincos r9.x, r5.w
-          mad r5.w, r6.x, r10.y, r8.w
-          add r5.w, -r9.x, r5.w
-          mul r6.x, r6.y, c14.w
-          mad r5.w, r5.w, c14.w, r6.x
-          rcp r6.x, r8.z
-          add r6.y, -r6.x, c10.w
-          mad r6.x, r6.y, c11.z, r6.x
-          mad r5.y, r6.x, r5.w, r5.y
-          add r5.z, r5.z, c10.w
+          add r7.xy, -r13_abs, c8.y
+          rsq r7.y, r7.y
+          rcp r7.y, r7.y
+          mad r9.xy, r13_abs, c14.x, c14.y
+          mad r8.w, r9.y, -r7.y, -c12.w
+          mul r7.y, r7.y, r9.y
+          cmp r7.y, r13.y, r7.y, r8.w
+          rsq r7.x, r7.x
+          rcp r7.x, r7.x
+          mad r8.w, r9.x, -r7.x, -c12.w
+          mul r7.x, r7.x, r9.x
+          cmp r7.x, r13.x, r7.x, r8.w
+          mad r7.y, r4.w, -r5.w, r7.y
+          max r8.w, r7.y, c14.z
+          min r7.y, r8.w, c14.y
+          mad r7.y, r4.w, r5.w, r7.y
+          add r7.y, r7.y, r7.y
+          mad r8.w, r4.w, -r5.w, r7.y
+          mul r9.x, r4.w, r5.w
+          mad r9.x, r9.x, c13.x, c13.y
+          frc r9.x, r9.x
+          mad r9.x, r9.x, c12.z, c12.w
+          sincos r10.y, r9.x
+          mad r7.y, r7.y, r10.y, r5.z
+          mad r8.w, r8.w, c13.x, c13.y
+          frc r8.w, r8.w
+          mad r8.w, r8.w, c12.z, c12.w
+          sincos r11.x, r8.w
+          add r7.y, r7.y, -r11.x
+          mad r7.x, r4.w, -r5.w, -r7.x
+          max r8.w, r7.x, c14.z
+          min r7.x, r8.w, c14.y
+          mad r7.x, r4.w, r5.w, r7.x
+          add r7.x, r7.x, r7.x
+          mad r4.w, r4.w, -r5.w, r7.x
+          mad r4.w, r4.w, c13.x, c13.y
+          frc r4.w, r4.w
+          mad r4.w, r4.w, c12.z, c12.w
+          sincos r11.x, r4.w
+          mad r4.w, r7.x, r10.y, r5.z
+          add r4.w, -r11.x, r4.w
+          mul r5.z, r7.y, c14.w
+          mad r4.w, r4.w, c14.w, r5.z
+          rcp r5.y, r5.y
+          lrp r7.x, c13.z, c13.w, r5.y
+          mad r3.z, r7.x, r4.w, r3.z
+          add r3.w, r3.w, c8.y
         endrep
-        mul r1.x, r5.y, c15.x
-        max r0.x, r1.x, c10.z
+        mul r0.x, r3.z, c15.x
+        max r2.x, r0.x, c19.y
       endif
     endif
-    mul r0.zw, r1.z, c10.xywz
-    mov oC0, r0.xzyw
+    mul r2.zw, r1.x, c10.xyzy
+    mov oC0, r2.xzyw
 
-// approximately 449 instruction slots used (18 texture, 431 arithmetic)
+// approximately 453 instruction slots used (18 texture, 435 arithmetic)
 */
 static const DWORD kAoGtaoPs[] = {
-	0xFFFF0300, 0x0067FFFE, 0x42415443, 0x0000001C, 0x0000016F, 0xFFFF0300, 0x0000000A, 0x0000001C,
-	0x00008100, 0x00000168, 0x000000E4, 0x00070002, 0x001E0001, 0x000000F0, 0x00000000, 0x00000100,
-	0x00000002, 0x00020001, 0x000000F0, 0x00000000, 0x00000107, 0x00010002, 0x00060001, 0x000000F0,
-	0x00000000, 0x0000010E, 0x00040002, 0x00120001, 0x000000F0, 0x00000000, 0x00000117, 0x00050002,
-	0x00160001, 0x000000F0, 0x00000000, 0x00000121, 0x00020002, 0x000A0001, 0x000000F0, 0x00000000,
-	0x00000128, 0x00030002, 0x000E0001, 0x000000F0, 0x00000000, 0x00000130, 0x00060002, 0x001A0001,
-	0x000000F0, 0x00000000, 0x00000136, 0x00000003, 0x00020001, 0x00000140, 0x00000000, 0x00000150,
-	0x00010003, 0x00060001, 0x00000158, 0x00000000, 0x6F435F63, 0x6361746E, 0xABAB0074, 0x00030001,
-	0x00040001, 0x00000001, 0x00000000, 0x75465F63, 0x63006C6C, 0x6C61485F, 0x5F630066, 0x61726150,
-	0x6300736D, 0x7261505F, 0x32736D61, 0x505F6300, 0x006A6F72, 0x72505F63, 0x00326A6F, 0x75535F63,
-	0x5F73006E, 0x74706544, 0xABAB0068, 0x000C0004, 0x00010001, 0x00000001, 0x00000000, 0x65475F73,
-	0xABAB006F, 0x000C0004, 0x00010001, 0x00000001, 0x00000000, 0x335F7370, 0x4D00305F, 0x6F726369,
-	0x74666F73, 0x29522820, 0x534C4820, 0x6853204C, 0x72656461, 0x6D6F4320, 0x656C6970, 0x30312072,
-	0xAB00312E, 0x05000051, 0xA00F0008, 0x41880000, 0x41F80000, 0x3CA3D70A, 0xBDA3D70A, 0x05000051,
-	0xA00F0009, 0x3D897143, 0x3BBF4590, 0x00000000, 0x41480000, 0x05000051, 0xA00F000A, 0x40000000,
-	0x3F000000, 0x00000000, 0x3F800000, 0x05000051, 0xA00F000B, 0x00000000, 0x3D800000, 0x3D4CCCCD,
-	0x3FA66666, 0x05000051, 0xA00F000C, 0x00000000, 0x3E2AAAAB, 0x3F000000, 0x3E22F983, 0x05000051,
-	0xA00F000D, 0x40C90FDB, 0xC0490FDB, 0xBE20574B, 0x3FC90FDB, 0x05000051, 0xA00F000E, 0x3FC90FDB,
-	0xBFC90FDB, 0x00000000, 0x3E800000, 0x05000051, 0xA00F000F, 0x3EAAAAAB, 0x00000000, 0x00000000,
-	0x00000000, 0x05000051, 0xA00F0010, 0xBF800000, 0x80000000, 0xBF000000, 0x3F000000, 0x05000051,
-	0xA00F0011, 0x40800000, 0x3F800000, 0xBF800000, 0x4253EE82, 0x05000051, 0xA00F0012, 0x3F800000,
-	0x00000000, 0x3FC00000, 0x3F000000, 0x05000030, 0xF00F0000, 0x00000010, 0x00000000, 0x00000000,
-	0x00000000, 0x05000030, 0xF00F0001, 0x00000003, 0x00000000, 0x00000000, 0x00000000, 0x05000030,
-	0xF00F0002, 0x00000006, 0x00000000, 0x00000000, 0x00000000, 0x0200001F, 0x80000000, 0x90031000,
-	0x0200001F, 0x90000000, 0xA00F0800, 0x0200001F, 0x90000000, 0xA00F0801, 0x04000004, 0x80030000,
-	0x90E41000, 0xA000000A, 0xA055000A, 0x03000005, 0x80030000, 0x80E40000, 0xA0EE0000, 0x02000001,
-	0x800C0000, 0xA0AA000A, 0x0300005F, 0x800F0000, 0x80E40000, 0xA0E40800, 0x03000002, 0x80020000,
-	0x80000000, 0xA1000002, 0x02000006, 0x80020000, 0x80550000, 0x03000005, 0x80040001, 0x80550000,
-	0xA0550002, 0x02030029, 0x80000000, 0xA0FF000A, 0x02000001, 0x80030000, 0xA0FF000A, 0x0000002A,
-	0x02000006, 0x80010002, 0xA0AA0002, 0x02000006, 0x80020002, 0xA0FF0002, 0x03000002, 0x800C0002,
-	0xA0440008, 0x90441000, 0x0400005A, 0x80080001, 0x80EE0002, 0xA0E40009, 0xA0AA0009, 0x02000013,
-	0x80080001, 0x80FF0001, 0x03000005, 0x80080001, 0x80FF0001, 0xA0FF0011, 0x02000013, 0x80080001,
-	0x80FF0001, 0x03000002, 0x80080001, 0x80FF0001, 0xA0FF0003, 0x02000013, 0x80080001, 0x80FF0001,
-	0x03000005, 0x800C0002, 0xA0E40000, 0x90441000, 0x03000005, 0x800C0002, 0x80E40002, 0xA0000011,
-	0x04000004, 0x800C0002, 0x80E40002, 0xA0940011, 0xA0640011, 0x03000002, 0x800C0002, 0x80E40002,
-	0xA1440003, 0x03000005, 0x800C0002, 0x80440002, 0x80E40002, 0x03000005, 0x80030001, 0x80AA0001,
-	0x80EE0002, 0x02000024, 0x80070003, 0x81E40001, 0x02000001, 0x800F0004, 0xA0E4000A, 0x02030029,
-	0xA1FF0006, 0x80AA0004, 0x02000001, 0x80020000, 0xA0FF000A, 0x0000002A, 0x04000004, 0x800F0005,
-	0x90441000, 0x80000004, 0xA0E40010, 0x03000005, 0x80030006, 0x80EE0005, 0xA0EE0000, 0x02000001,
-	0x800C0006, 0xA0AA000A, 0x0300005F, 0x800F0006, 0x80E40006, 0xA0E40800, 0x03000002, 0x80040002,
-	0x80000006, 0xA1000002, 0x02000006, 0x80040002, 0x80AA0002, 0x03000005, 0x80010006, 0x80AA0002,
-	0xA0550002, 0x02000001, 0x800C0002, 0xA0E40000, 0x0400005A, 0x80020007, 0x80000005, 0x80AA0002,
-	0xA1000003, 0x0400005A, 0x80040007, 0x80550005, 0x81FF0002, 0xA1550003, 0x03000002, 0x80030005,
-	0x80E90007, 0xA0E60011, 0x03000005, 0x80030005, 0x80E40002, 0x80E40005, 0x03000005, 0x80060006,
-	0x80000006, 0x80D00005, 0x04000004, 0x800F0005, 0x90441000, 0x80000004, 0xA0E40012, 0x03000005,
-	0x80030007, 0x80EE0005, 0xA0EE0000, 0x02000001, 0x800C0007, 0xA0AA000A, 0x0300005F, 0x800F0007,
-	0x80E40007, 0xA0E40800, 0x03000002, 0x80080003, 0x80000007, 0xA1000002, 0x02000006, 0x80080003,
-	0x80FF0003, 0x0400005A, 0x80020007, 0x80000005, 0x80AA0002, 0xA1000003, 0x0400005A, 0x80040007,
-	0x80550005, 0x81FF0002, 0xA1550003, 0x03000002, 0x80030005, 0x80E90007, 0xA0E60011, 0x03000005,
-	0x80030005, 0x80E40002, 0x80E40005, 0x04000004, 0x80040005, 0xA0550002, 0x80FF0003, 0x81AA0001,
-	0x03000002, 0x800F0006, 0x804A0001, 0x81900006, 0x03000002, 0x80040005, 0x8BAA0005, 0x8C000006,
-	0x03000005, 0x80010007, 0x80FF0003, 0xA0550002, 0x03000005, 0x80060007, 0x80D00005, 0x80000007,
-	0x03000002, 0x800B0005, 0x81620001, 0x80A40007, 0x04000058, 0x80070005, 0x80AA0005, 0x80F90006,
-	0x80F40005, 0x04000004, 0x800F0006, 0x90441000, 0x80000004, 0xA0B10010, 0x03000005, 0x80030007,
-	0x80EE0006, 0xA0EE0000, 0x02000001, 0x800C0007, 0xA0AA000A, 0x0300005F, 0x800F0007, 0x80E40007,
-	0xA0E40800, 0x03000002, 0x80080003, 0x80000007, 0xA1000002, 0x02000006, 0x80080003, 0x80FF0003,
-	0x03000005, 0x80020007, 0x80FF0003, 0xA0550002, 0x0400005A, 0x80040006, 0x80000006, 0x80AA0002,
-	0xA1000003, 0x0400005A, 0x80010006, 0x80550006, 0x81FF0002, 0xA1550003, 0x03000002, 0x80030006,
-	0x80E80006, 0xA0E90011, 0x03000005, 0x80030006, 0x80E10002, 0x80E40006, 0x03000005, 0x80050007,
-	0x80550007, 0x80D40006, 0x04000004, 0x800F0006, 0x90441000, 0x80000004, 0xA0B10012, 0x03000005,
-	0x80030008, 0x80EE0006, 0xA0EE0000, 0x02000001, 0x800C0008, 0xA0AA000A, 0x0300005F, 0x800F0008,
-	0x80E40008, 0xA0E40800, 0x03000002, 0x80080003, 0x80000008, 0xA1000002, 0x02000006, 0x80080003,
-	0x80FF0003, 0x0400005A, 0x80040006, 0x80000006, 0x80AA0002, 0xA1000003, 0x0400005A, 0x80010006,
-	0x80550006, 0x81FF0002, 0xA1550003, 0x03000002, 0x800C0002, 0x80840006, 0xA0940011, 0x03000005,
-	0x800C0002, 0x80140002, 0x80E40002, 0x04000004, 0x80010004, 0xA0550002, 0x80FF0003, 0x81AA0001,
-	0x03000002, 0x800F0006, 0x80260001, 0x81910007, 0x03000002, 0x80010004, 0x8B000004, 0x8C000006,
-	0x03000005, 0x80020007, 0x80FF0003, 0xA0550002, 0x03000005, 0x80050007, 0x80F60002, 0x80550007,
-	0x03000002, 0x80070007, 0x81C90001, 0x80E40007, 0x04000058, 0x80070006, 0x80000004, 0x80F90006,
-	0x80E40007, 0x03000005, 0x80070007, 0x80E40005, 0x80E40006, 0x04000004, 0x80070005, 0x80D20005,
-	0x80C90006, 0x81E40007, 0x02000024, 0x80070006, 0x80E40005, 0x03000008, 0x80040002, 0x80E40006,
-	0x80E40001, 0x04000058, 0x80070005, 0x81AA0002, 0x80E40006, 0x81E40006, 0x03000008, 0x80040002,
-	0x80E40005, 0xA0E40006, 0x02030029, 0xA0AA0008, 0x80AA0002, 0x02000001, 0x80020000, 0xA0FF000A,
-	0x0000002A, 0x03000008, 0x80140002, 0x80E40005, 0x80E40003, 0x02000006, 0x80080002, 0x80AA0002,
-	0x03000002, 0x80040002, 0x80AA0002, 0xA0FF0008, 0x04000058, 0x80040002, 0x80AA0002, 0x80FF0002,
-	0xA0FF0009, 0x03000005, 0x80080002, 0x80AA0001, 0xA0FF0000, 0x0400005A, 0x80080002, 0x80FF0002,
-	0x80550002, 0xA0AA000A, 0x03000005, 0x80040002, 0x80AA0002, 0x80FF0002, 0x03000005, 0x80080002,
-	0x80AA0002, 0xA055000A, 0x04000004, 0x80070005, 0x80E40005, 0x80FF0002, 0x80E40001, 0x03000002,
-	0x80040002, 0x80AA0002, 0x80AA0002, 0x04000004, 0x80040002, 0xA0FF0007, 0x80AA0001, 0x80AA0002,
-	0x02000006, 0x80080002, 0xA0FF0006, 0x02000001, 0x80020006, 0xA0FF000A, 0x02000001, 0x800C0007,
-	0xA0AA000A, 0x02000001, 0x800C0006, 0xA0B4000A, 0x02000001, 0x80080003, 0xA0AA000A, 0x01000026,
-	0xF0E40000, 0x03000002, 0x80010004, 0x80FF0001, 0x80FF0006, 0x03000005, 0x80010004, 0x80000004,
-	0xA0FF0006, 0x03000005, 0x80010004, 0x80000004, 0xA055000B, 0x04000004, 0x80070008, 0xA0E40006,
-	0x80000004, 0x80E40005, 0x02040029, 0x80AA0008, 0xA0AA000B, 0x02000001, 0x80080003, 0xA0AA000A,
-	0x0205002D, 0xA0FF000A, 0xA1FF000A, 0x0000002B, 0x03000005, 0x80030008, 0x80E40008, 0xA0EE0002,
-	0x02000006, 0x80080005, 0x80AA0008, 0x04000004, 0x80030008, 0x80E40008, 0x80FF0005, 0xA0E40003,
-	0x04000004, 0x80030008, 0x80E40008, 0xA0E90011, 0xA0550011, 0x03000005, 0x80030008, 0x80E40008,
-	0xA0E40000, 0x04000058, 0x80030009, 0x80E40008, 0xA0AA000A, 0xA0FF000A, 0x03000002, 0x80080005,
-	0x80550009, 0x80000009, 0x04000058, 0x80080005, 0x81FF0005, 0xA0AA000A, 0xA0FF000A, 0x04000004,
-	0x80030009, 0x80E40008, 0x80550004, 0xA1E40000, 0x04000058, 0x80030009, 0x80E40009, 0xA0FF000A,
-	0xA0AA000A, 0x03000002, 0x80080005, 0x80FF0005, 0x80000009, 0x04000058, 0x80080005, 0x81FF0005,
-	0xA0AA000A, 0xA0FF000A, 0x03000002, 0x80080005, 0x80550009, 0x80FF0005, 0x02040029, 0x81FF0005,
-	0xA0AA000A, 0x02000001, 0x80080003, 0xA0AA000A, 0x0205002D, 0xA0FF000A, 0xA1FF000A, 0x0000002B,
-	0x04000004, 0x80030008, 0x80E40008, 0xA055000A, 0xA055000A, 0x02000013, 0x80030009, 0x80E40008,
-	0x03000002, 0x80030008, 0x80E40008, 0x81E40009, 0x03000002, 0x80030008, 0x80E40008, 0xA055000A,
-	0x03000005, 0x80030007, 0x80E40008, 0xA0EE0000, 0x0300005F, 0x800F0009, 0x80E40007, 0xA0E40800,
-	0x04000004, 0x80080005, 0xA0550007, 0x80AA0008, 0xA0000007, 0x03000002, 0x80080005, 0x80AA0002,
-	0x80FF0005, 0x03000002, 0x80010007, 0x80000009, 0xA1000002, 0x02000006, 0x80010007, 0x80000007,
-	0x04000004, 0x80010007, 0xA0550002, 0x81000007, 0x80AA0008, 0x03000002, 0x80080005, 0x81FF0005,
-	0x80000007, 0x04000058, 0x80080005, 0x80FF0005, 0xA0AA000A, 0xA0FF000A, 0x03000002, 0x80010007,
-	0x80AA0002, 0x81000007, 0x04000058, 0x80080005, 0x80000007, 0xA0AA000A, 0x80FF0005, 0x02050029,
-	0x80FF0005, 0x81FF0005, 0x03000005, 0x80010004, 0x80FF0002, 0x80000004, 0x04000004, 0x80010004,
-	0x80000004, 0x81000004, 0xA0FF000A, 0x04000004, 0x80040006, 0xA0AA0007, 0x81000004, 0x80FF0004,
-	0x02000001, 0x80080003, 0xA0FF000A, 0x0205002D, 0xA0FF000A, 0xA1FF000A, 0x0000002B, 0x02000001,
-	0x80080003, 0x80FF0005, 0x03000002, 0x80010006, 0x80FF0006, 0xA0FF000A, 0x02000001, 0x800C0006,
-	0x80140006, 0x00000027, 0x04000058, 0x80020000, 0x81FF0003, 0xA0FF000A, 0x80AA0006, 0x0000002B,
-	0x0000002B, 0x03000005, 0x80040002, 0xA0550004, 0xA0000004, 0x02000006, 0x80080002, 0x80AA0001,
-	0x03000005, 0x80040002, 0x80FF0002, 0x80AA0002, 0x0300000A, 0x80080003, 0xA0AA0004, 0x80AA0002,
-	0x03000002, 0x80040002, 0x80FF0003, 0xA100000A, 0x04000058, 0x80040002, 0x80AA0002, 0xA0AA000A,
-	0xA0FF000A, 0x04000058, 0x80080002, 0xA1000005, 0x80FF0004, 0x80AA0004, 0x03000002, 0x80040002,
-	0x80AA0002, 0x80FF0002, 0x02040029, 0x81AA0002, 0xA0AA000A, 0x02000001, 0x80040000, 0xA0FF000A,
-	0x04000058, 0x80030000, 0x81AA0002, 0xA0FF000A, 0x80E60000, 0x0000002A, 0x0400005A, 0x80040002,
-	0x90E41000, 0xA0E40009, 0xA0AA0009, 0x02000013, 0x80040002, 0x80AA0002, 0x03000005, 0x80040002,
-	0x80AA0002, 0xA0FF0011, 0x02000013, 0x80040002, 0x80AA0002, 0x03000002, 0x80040002, 0x80AA0002,
-	0xA0AA0003, 0x02000013, 0x80040002, 0x80AA0002, 0x03000002, 0x80030004, 0xA055000A, 0x90E41000,
-	0x03000005, 0x80030004, 0x80E40004, 0xA0EE0001, 0x02000001, 0x800C0004, 0xA0AA000A, 0x0300005F,
-	0x800F0004, 0x80E40004, 0xA0E40801, 0x03000005, 0x80080002, 0xA0000004, 0xA0FF0004, 0x02000006,
-	0x80080002, 0x80FF0002, 0x02000001, 0x80090005, 0xA0E40004, 0x04000004, 0x80080004, 0x80FF0005,
-	0x81000005, 0x80000005, 0x04000004, 0x80080004, 0x80FF0004, 0x80FF0002, 0xA0FF000A, 0x02000006,
-	0x80010005, 0x80FF0003, 0x03000005, 0x80010005, 0x80000005, 0xA0FF000B, 0x02000001, 0x800C0006,
-	0xA0AA000A, 0x02000001, 0x800C0007, 0xA0AA000A, 0x02000001, 0x80060005, 0xA0AA000A, 0x01000026,
-	0xF0E40001, 0x03000002, 0x80080005, 0x80AA0002, 0x80AA0005, 0x04000004, 0x80080005, 0x80FF0005,
-	0xA055000C, 0xA0AA000C, 0x02000013, 0x80080005, 0x80FF0005, 0x04000004, 0x80080005, 0x80FF0005,
-	0xA000000D, 0xA055000D, 0x02000025, 0x80030008, 0x80FF0005, 0x0400005A, 0x80080005, 0x80E40008,
-	0x80E40003, 0xA0AA000A, 0x03000005, 0x80070009, 0x80E40003, 0x80FF0005, 0x04000004, 0x80070009,
-	0x80C40008, 0xA0EF000A, 0x81E40009, 0x03000005, 0x8007000A, 0x80C90003, 0x80D20009, 0x04000004,
-	0x8007000A, 0x80C90009, 0x80D20003, 0x81E4000A, 0x02000024, 0x8007000B, 0x80E4000A, 0x03000008,
-	0x80080005, 0x80E40004, 0x80E4000B, 0x04000004, 0x8007000A, 0x80E4000B, 0x81FF0005, 0x80E40004,
-	0x03000008, 0x80080005, 0x80E40009, 0x80E4000A, 0x03000008, 0x80040008, 0x80E4000A, 0x80E4000A,
-	0x02000007, 0x80040008, 0x80AA0008, 0x03000008, 0x80080008, 0x80E4000A, 0x80E40003, 0x03000005,
-	0x80180008, 0x80AA0008, 0x80FF0008, 0x04000058, 0x80010009, 0x80FF0005, 0xA1AA000A, 0xA1FF000A,
-	0x04000058, 0x80080005, 0x81FF0005, 0xA0AA000A, 0xA0FF000A, 0x03000002, 0x80080005, 0x80000009,
-	0x80FF0005, 0x03000002, 0x80010009, 0x81FF0008, 0xA0FF000A, 0x02000007, 0x80010009, 0x80000009,
-	0x02000006, 0x80010009, 0x80000009, 0x04000004, 0x80020009, 0x80FF0008, 0xA0AA000D, 0xA0FF000D,
-	0x03000005, 0x80010009, 0x80000009, 0x80550009, 0x03000005, 0x80030008, 0x80E40008, 0xA0E90011,
-	0x04000004, 0x80060009, 0x80FF0005, 0x80000009, 0xA0D0000E, 0x04000004, 0x80060009, 0x80E40009,
-	0xA0FF000C, 0xA0AA000C, 0x02000013, 0x80060009, 0x80E40009, 0x04000004, 0x80060009, 0x80E40009,
-	0xA000000D, 0xA055000D, 0x02000025, 0x8001000A, 0x80550009, 0x02000025, 0x8001000B, 0x80AA0009,
-	0x02000001, 0x8002000C, 0x8000000A, 0x02000001, 0x8001000C, 0x8000000B, 0x02000001, 0x80020009,
-	0xA0AA000A, 0x01000026, 0xF0E40002, 0x03000002, 0x80040009, 0x80FF0001, 0x80550009, 0x03000005,
-	0x80040009, 0x80AA0009, 0xA055000C, 0x04000004, 0x80040009, 0x80AA0009, 0x80AA0009, 0x80000005,
-	0x03000005, 0x80040009, 0x80FF0003, 0x80AA0009, 0x04000004, 0x800C0009, 0x80440008, 0x80AA0009,
-	0xA055000A, 0x02000013, 0x8006000A, 0x80F80009, 0x03000002, 0x800C0009, 0x80E40009, 0x8194000A,
-	0x04000004, 0x8006000A, 0x90D01000, 0xA000000A, 0x81F80009, 0x03000002, 0x8006000B, 0x80E4000A,
-	0xA055000A, 0x03000005, 0x80030007, 0x80E9000B, 0xA0EE0000, 0x0300005F, 0x800F000D, 0x80E40007,
-	0xA0E40800, 0x02000001, 0x800C000B, 0xA0E40000, 0x0400005A, 0x80010007, 0x8055000A, 0x80AA000B,
-	0xA1000003, 0x0400005A, 0x80020007, 0x80AA000A, 0x81FF000B, 0xA1550003, 0x03000002, 0x80030007,
-	0x80E40007, 0xA0E60011, 0x03000005, 0x80030007, 0x80E40002, 0x80E40007, 0x03000002, 0x8002000A,
-	0x8000000D, 0xA1000002, 0x02000006, 0x8002000A, 0x8055000A, 0x03000005, 0x8004000D, 0x8055000A,
-	0xA0550002, 0x03000005, 0x8003000D, 0x80E40007, 0x80AA000D, 0x03000002, 0x800E000A, 0x81900001,
-	0x8090000D, 0x03000008, 0x80010007, 0x80F9000A, 0x80E40003, 0x03000008, 0x80020007, 0x80F9000A,
-	0x80F9000A, 0x02000007, 0x80020007, 0x80550007, 0x02000006, 0x8002000A, 0x80550007, 0x04000004,
-	0x8012000A, 0x8055000A, 0x81FF0002, 0x80FF0004, 0x04000004, 0x80010007, 0x80000007, 0x80550007,
-	0x8100000B, 0x04000004, 0x80010007, 0x8055000A, 0x80000007, 0x8000000B, 0x04000004, 0x800C0009,
-	0x90441000, 0xA000000A, 0x80E40009, 0x03000002, 0x8006000A, 0x80F80009, 0xA055000A, 0x03000005,
-	0x80030006, 0x80E9000A, 0xA0EE0000, 0x0300005F, 0x800F000D, 0x80E40006, 0xA0E40800, 0x03000002,
-	0x80010006, 0x8000000D, 0xA1000002, 0x02000006, 0x80010006, 0x80000006, 0x03000005, 0x8004000D,
-	0x80000006, 0xA0550002, 0x0400005A, 0x80010006, 0x80AA0009, 0x80AA000B, 0xA1000003, 0x0400005A,
-	0x80020006, 0x80FF0009, 0x81FF000B, 0xA1550003, 0x03000002, 0x80030006, 0x80E40006, 0xA0E60011,
-	0x03000005, 0x80030006, 0x80E40002, 0x80E40006, 0x03000005, 0x8003000D, 0x80AA000D, 0x80E40006,
-	0x03000002, 0x800E000A, 0x81900001, 0x8090000D, 0x03000008, 0x80010006, 0x80F9000A, 0x80E40003,
-	0x03000008, 0x80020006, 0x80F9000A, 0x80F9000A, 0x02000007, 0x80020006, 0x80550006, 0x04000004,
-	0x80010006, 0x80000006, 0x80550006, 0x8100000A, 0x02000006, 0x80020006, 0x80550006, 0x04000004,
-	0x80120006, 0x80550006, 0x81FF0002, 0x80FF0004, 0x04000004, 0x80010006, 0x80550006, 0x80000006,
-	0x8000000A, 0x0300000B, 0x8001000D, 0x8055000C, 0x80000006, 0x0300000B, 0x8002000D, 0x8000000C,
-	0x80000007, 0x03000002, 0x80020009, 0x80550009, 0xA0FF000A, 0x02000001, 0x8003000C, 0x80E1000D,
-	0x00000027, 0x03000002, 0x80030006, 0x8CE4000C, 0xA0FF000A, 0x02000007, 0x80020006, 0x80550006,
-	0x02000006, 0x80020006, 0x80550006, 0x04000004, 0x80030007, 0x8BE4000C, 0xA0AA000D, 0xA0FF000D,
-	0x04000004, 0x80010008, 0x80550007, 0x81550006, 0xA155000D, 0x03000005, 0x80020006, 0x80550006,
-	0x80550007, 0x04000058, 0x80020006, 0x8055000C, 0x80550006, 0x80000008, 0x02000007, 0x80010006,
-	0x80000006, 0x02000006, 0x80010006, 0x80000006, 0x04000004, 0x80020007, 0x80000007, 0x81000006,
-	0xA155000D, 0x03000005, 0x80010006, 0x80000006, 0x80000007, 0x04000058, 0x80010006, 0x8000000C,
-	0x80000006, 0x80550007, 0x04000004, 0x80020006, 0x80FF0005, 0x81000009, 0x80550006, 0x0300000B,
-	0x80010007, 0x80550006, 0xA1FF000D, 0x0300000A, 0x80020006, 0x80000007, 0xA0FF000D, 0x04000004,
-	0x80020006, 0x80FF0005, 0x80000009, 0x80550006, 0x03000002, 0x80020006, 0x80550006, 0x80550006,
-	0x04000004, 0x80010007, 0x80FF0005, 0x81000009, 0x80550006, 0x03000005, 0x80020007, 0x80FF0005,
-	0x80000009, 0x04000004, 0x80020007, 0x80550007, 0xA0FF000C, 0xA0AA000C, 0x02000013, 0x80020007,
-	0x80550007, 0x04000004, 0x80020007, 0x80550007, 0xA000000D, 0xA055000D, 0x02000025, 0x8002000A,
-	0x80550007, 0x04000004, 0x80020006, 0x80550006, 0x8055000A, 0x80FF0008, 0x04000004, 0x80010007,
-	0x80000007, 0xA0FF000C, 0xA0AA000C, 0x02000013, 0x80010007, 0x80000007, 0x04000004, 0x80010007,
-	0x80000007, 0xA000000D, 0xA055000D, 0x02000025, 0x8001000B, 0x80000007, 0x03000002, 0x80020006,
-	0x80550006, 0x8100000B, 0x04000004, 0x80010006, 0x80FF0005, 0x81000009, 0x81000006, 0x0300000B,
-	0x80010007, 0x80000006, 0xA1FF000D, 0x0300000A, 0x80010006, 0x80000007, 0xA0FF000D, 0x04000004,
-	0x80010006, 0x80FF0005, 0x80000009, 0x80000006, 0x03000002, 0x80010006, 0x80000006, 0x80000006,
-	0x04000004, 0x80080005, 0x80FF0005, 0x81000009, 0x80000006, 0x04000004, 0x80080005, 0x80FF0005,
-	0xA0FF000C, 0xA0AA000C, 0x02000013, 0x80080005, 0x80FF0005, 0x04000004, 0x80080005, 0x80FF0005,
-	0xA000000D, 0xA055000D, 0x02000025, 0x80010009, 0x80FF0005, 0x04000004, 0x80080005, 0x80000006,
-	0x8055000A, 0x80FF0008, 0x03000002, 0x80080005, 0x81000009, 0x80FF0005, 0x03000005, 0x80010006,
-	0x80550006, 0xA0FF000E, 0x04000004, 0x80080005, 0x80FF0005, 0xA0FF000E, 0x80000006, 0x02000006,
-	0x80010006, 0x80AA0008, 0x03000002, 0x80020006, 0x81000006, 0xA0FF000A, 0x04000004, 0x80010006,
-	0x80550006, 0xA0AA000B, 0x80000006, 0x04000004, 0x80020005, 0x80000006, 0x80FF0005, 0x80550005,
-	0x03000002, 0x80040005, 0x80AA0005, 0xA0FF000A, 0x00000027, 0x03000005, 0x80010001, 0x80550005,
-	0xA000000F, 0x0300000B, 0x80010000, 0x80000001, 0xA0AA000A, 0x0000002B, 0x0000002B, 0x03000005,
-	0x800C0000, 0x80AA0001, 0xA0B4000A, 0x02000001, 0x800F0800, 0x80D80000, 0x0000FFFF,
+	0xFFFF0300, 0x0072FFFE, 0x42415443, 0x0000001C, 0x0000019B, 0xFFFF0300, 0x0000000B, 0x0000001C,
+	0x00008100, 0x00000194, 0x000000F8, 0x00070002, 0x001E0001, 0x00000104, 0x00000000, 0x00000114,
+	0x00000002, 0x00020001, 0x00000104, 0x00000000, 0x0000011B, 0x00010002, 0x00060001, 0x00000104,
+	0x00000000, 0x00000122, 0x00040002, 0x00120001, 0x00000104, 0x00000000, 0x0000012B, 0x00050002,
+	0x00160001, 0x00000104, 0x00000000, 0x00000135, 0x00020002, 0x000A0001, 0x00000104, 0x00000000,
+	0x0000013C, 0x00030002, 0x000E0001, 0x00000104, 0x00000000, 0x00000144, 0x00060002, 0x001A0001,
+	0x00000104, 0x00000000, 0x0000014A, 0x00000003, 0x00020001, 0x00000154, 0x00000000, 0x00000164,
+	0x00010003, 0x00060001, 0x0000016C, 0x00000000, 0x0000017C, 0x00020003, 0x000A0001, 0x00000184,
+	0x00000000, 0x6F435F63, 0x6361746E, 0xABAB0074, 0x00030001, 0x00040001, 0x00000001, 0x00000000,
+	0x75465F63, 0x63006C6C, 0x6C61485F, 0x5F630066, 0x61726150, 0x6300736D, 0x7261505F, 0x32736D61,
+	0x505F6300, 0x006A6F72, 0x72505F63, 0x00326A6F, 0x75535F63, 0x5F73006E, 0x74706544, 0xABAB0068,
+	0x000C0004, 0x00010001, 0x00000001, 0x00000000, 0x65475F73, 0xABAB006F, 0x000C0004, 0x00010001,
+	0x00000001, 0x00000000, 0x61485F73, 0x005A666C, 0x000C0004, 0x00010001, 0x00000001, 0x00000000,
+	0x335F7370, 0x4D00305F, 0x6F726369, 0x74666F73, 0x29522820, 0x534C4820, 0x6853204C, 0x72656461,
+	0x6D6F4320, 0x656C6970, 0x30312072, 0xAB00312E, 0x05000051, 0xA00F0008, 0xBF800000, 0x3F800000,
+	0x41880000, 0x41F80000, 0x05000051, 0xA00F0009, 0x3D897143, 0x3BBF4590, 0x00000000, 0x4253EE82,
+	0x05000051, 0xA00F000A, 0x40000000, 0x00000000, 0x3F800000, 0x3CA3D70A, 0x05000051, 0xA00F000B,
+	0xBDA3D70A, 0x41480000, 0x00000000, 0x3D800000, 0x05000051, 0xA00F000C, 0x3E2AAAAB, 0x3F000000,
+	0x40C90FDB, 0xC0490FDB, 0x05000051, 0xA00F000D, 0x3E22F983, 0x3F000000, 0x3D4CCCCD, 0x3F800000,
+	0x05000051, 0xA00F000E, 0xBE20574B, 0x3FC90FDB, 0xBFC90FDB, 0x3E800000, 0x05000051, 0xA00F000F,
+	0x3EAAAAAB, 0x00000000, 0x00000000, 0x00000000, 0x05000051, 0xA00F0010, 0xBF800000, 0x80000000,
+	0xBF000000, 0x3F000000, 0x05000051, 0xA00F0011, 0x3F800000, 0x00000000, 0x3FC00000, 0x3F000000,
+	0x05000051, 0xA00F0012, 0x3D4CCCCD, 0x3FA66666, 0x00000000, 0x00000000, 0x05000051, 0xA00F0013,
+	0x3F000000, 0x00000000, 0x40800000, 0xC0800000, 0x05000030, 0xF00F0000, 0x00000010, 0x00000000,
+	0x00000000, 0x00000000, 0x05000030, 0xF00F0001, 0x00000003, 0x00000000, 0x00000000, 0x00000000,
+	0x05000030, 0xF00F0002, 0x00000006, 0x00000000, 0x00000000, 0x00000000, 0x0200001F, 0x80000000,
+	0x90031000, 0x0200001F, 0x90000000, 0xA00F0800, 0x0200001F, 0x90000000, 0xA00F0801, 0x0200001F,
+	0x90000000, 0xA00F0802, 0x03000002, 0x80030000, 0xA0000013, 0x90E41000, 0x03000005, 0x80030000,
+	0x80E40000, 0xA0EE0001, 0x02000001, 0x800C0000, 0xA0550013, 0x0300005F, 0x800F0001, 0x80F40000,
+	0xA0E40802, 0x0300005F, 0x800F0000, 0x80E40000, 0xA0E40801, 0x02030029, 0x81FF0000, 0xA0550013,
+	0x02000001, 0x80030002, 0xA0550008, 0x0000002A, 0x02000006, 0x80040003, 0xA0AA0002, 0x02000006,
+	0x80010003, 0xA0FF0002, 0x02000001, 0x80040004, 0x80000001, 0x03000002, 0x80060001, 0xA0F80008,
+	0x90D01000, 0x0400005A, 0x80080000, 0x80E90001, 0xA0E40009, 0xA0AA0009, 0x02000013, 0x80080000,
+	0x80FF0000, 0x03000005, 0x80080000, 0x80FF0000, 0xA0FF0009, 0x02000013, 0x80080000, 0x80FF0000,
+	0x03000002, 0x80080000, 0x80FF0000, 0xA0FF0003, 0x02000013, 0x80080000, 0x80FF0000, 0x02000001,
+	0x800F0005, 0xA0E40013, 0x03000005, 0x80030006, 0x80EE0005, 0xA0EE0000, 0x02000001, 0x80030007,
+	0xA0E40008, 0x03000002, 0x800C0006, 0x80440007, 0xA1440003, 0x03000005, 0x800F0006, 0x80220003,
+	0x80E40006, 0x04000004, 0x80060001, 0x90D01000, 0x80D00006, 0x80F80006, 0x03000005, 0x80030004,
+	0x80000001, 0x80E90001, 0x02000024, 0x80070008, 0x81E40004, 0x02030029, 0xA1FF0006, 0x80550005,
+	0x02000001, 0x80020002, 0xA0550008, 0x0000002A, 0x02000001, 0x80010009, 0xA000000A, 0x04000004,
+	0x800F000A, 0x90441000, 0x80000009, 0xA0E40010, 0x03000005, 0x8003000B, 0x80EE000A, 0xA0EE0000,
+	0x02000001, 0x800C000B, 0xA0550013, 0x0300005F, 0x800F000B, 0x80E4000B, 0xA0E40800, 0x03000002,
+	0x80020001, 0x8000000B, 0xA1000002, 0x02000006, 0x80020001, 0x80550001, 0x02000001, 0x800C0001,
+	0xA0E40000, 0x0400005A, 0x80020005, 0x8000000A, 0x80AA0001, 0xA1000003, 0x0400005A, 0x80040005,
+	0x8055000A, 0x81FF0001, 0xA1550003, 0x03000002, 0x800A0003, 0x80A40005, 0xA0600008, 0x03000005,
+	0x800A0003, 0x80280003, 0x80E40003, 0x04000004, 0x80080004, 0xA0550002, 0x81550001, 0x80000001,
+	0x03000005, 0x8001000A, 0x80550001, 0xA0550002, 0x03000005, 0x8006000A, 0x80F40003, 0x8000000A,
+	0x03000002, 0x800E0005, 0x80480004, 0x8190000A, 0x04000004, 0x800F000A, 0x90441000, 0x80000009,
+	0xA0E40011, 0x03000005, 0x8003000B, 0x80EE000A, 0xA0EE0000, 0x02000001, 0x800C000B, 0xA0550013,
+	0x0300005F, 0x800F000B, 0x80E4000B, 0xA0E40800, 0x03000002, 0x80020001, 0x8000000B, 0xA1000002,
+	0x02000006, 0x80020001, 0x80550001, 0x04000004, 0x80020003, 0xA0550002, 0x80550001, 0x81000001,
+	0x03000002, 0x80020003, 0x8CFF0004, 0x8B550003, 0x0400005A, 0x80020009, 0x8000000A, 0x80AA0001,
+	0xA1000003, 0x0400005A, 0x80040009, 0x8055000A, 0x81FF0001, 0xA1550003, 0x03000002, 0x800C0007,
+	0x80940009, 0xA0440008, 0x03000005, 0x800C0007, 0x80240003, 0x80E40007, 0x04000058, 0x80020003,
+	0x80550003, 0xA055000A, 0xA0AA000A, 0x03000005, 0x8001000A, 0x80550001, 0xA0550002, 0x03000005,
+	0x8006000A, 0x80F80007, 0x8000000A, 0x03000002, 0x800E0009, 0x81480004, 0x8090000A, 0x03000002,
+	0x80050007, 0x80000007, 0xA0D40000, 0x04000004, 0x80050007, 0x90D41000, 0xA000000A, 0x81E40007,
+	0x04000058, 0x80020001, 0x80000007, 0xA0550013, 0x80550003, 0x03000002, 0x800A0003, 0xA1000013,
+	0x90601000, 0x04000058, 0x800A0003, 0x80E40003, 0xA055000A, 0xA0AA000A, 0x03000002, 0x80020001,
+	0x80550001, 0x80550003, 0x04000058, 0x800E0005, 0x81550001, 0x80E40005, 0x80E40009, 0x04000004,
+	0x800F000A, 0x90441000, 0x80000009, 0xA0B10011, 0x03000005, 0x8003000B, 0x80EE000A, 0xA0EE0000,
+	0x02000001, 0x800C000B, 0xA0550013, 0x0300005F, 0x800F000B, 0x80E4000B, 0xA0E40800, 0x0400005A,
+	0x8004000A, 0x8000000A, 0x80AA0001, 0xA1000003, 0x0400005A, 0x8001000A, 0x8055000A, 0x81FF0001,
+	0xA1550003, 0x03000002, 0x80090007, 0x80A4000A, 0xA0250008, 0x03000005, 0x80090007, 0x80A40003,
+	0x80E40007, 0x03000002, 0x80020001, 0x8000000B, 0xA1000002, 0x02000006, 0x80020001, 0x80550001,
+	0x04000004, 0x80020003, 0xA0550002, 0x80550001, 0x81000001, 0x03000005, 0x8002000A, 0x80550001,
+	0xA0550002, 0x03000005, 0x8005000A, 0x80F40007, 0x8055000A, 0x03000002, 0x800E0009, 0x81240004,
+	0x8090000A, 0x04000004, 0x800F000A, 0x90441000, 0x80000009, 0xA0B10010, 0x03000005, 0x8003000B,
+	0x80EE000A, 0xA0EE0000, 0x02000001, 0x800C000B, 0xA0550013, 0x0300005F, 0x800F000B, 0x80E4000B,
+	0xA0E40800, 0x03000002, 0x80020001, 0x8000000B, 0xA1000002, 0x02000006, 0x80020001, 0x80550001,
+	0x04000004, 0x80080004, 0xA0550002, 0x81550001, 0x80000001, 0x03000002, 0x80020003, 0x8B550003,
+	0x8CFF0004, 0x04000058, 0x80020003, 0x80550003, 0xA055000A, 0xA0AA000A, 0x04000058, 0x80020003,
+	0x80AA0007, 0xA0550013, 0x80550003, 0x03000002, 0x80020003, 0x80550003, 0x80FF0003, 0x0400005A,
+	0x80040007, 0x8000000A, 0x80AA0001, 0xA1000003, 0x0400005A, 0x80010007, 0x8055000A, 0x81FF0001,
+	0xA1550003, 0x03000002, 0x800C0001, 0x80840007, 0xA0140008, 0x03000005, 0x800C0001, 0x80840003,
+	0x80E40001, 0x03000005, 0x8002000A, 0x80550001, 0xA0550002, 0x03000005, 0x8005000A, 0x80F60001,
+	0x8055000A, 0x03000002, 0x800E0001, 0x80240004, 0x8190000A, 0x04000058, 0x800E0001, 0x81550003,
+	0x80E40001, 0x80E40009, 0x03000005, 0x800E0003, 0x80E40001, 0x80E40005, 0x04000004, 0x800E0001,
+	0x809C0005, 0x80780001, 0x81E40003, 0x02000024, 0x80070009, 0x80F90001, 0x03000008, 0x80020001,
+	0x80E40009, 0x80E40004, 0x04000058, 0x800E0001, 0x81550001, 0x80900009, 0x81900009, 0x03000008,
+	0x80020003, 0x80F90001, 0xA0E40006, 0x02030029, 0xA0FF000A, 0x80550003, 0x02000001, 0x80020002,
+	0xA0550008, 0x0000002A, 0x03000005, 0x80020003, 0x80000001, 0xA0FF0000, 0x0400005A, 0x80010003,
+	0x80550003, 0x80000003, 0xA0550013, 0x03000008, 0x80120003, 0x80F90001, 0x80E40008, 0x02000006,
+	0x80040003, 0x80550003, 0x03000002, 0x80020003, 0x80550003, 0xA000000B, 0x04000058, 0x80020003,
+	0x80550003, 0x80AA0003, 0xA055000B, 0x03000005, 0x80010003, 0x80550003, 0x80000003, 0x03000005,
+	0x80020003, 0x80000003, 0xA0000013, 0x04000004, 0x800E0001, 0x80E40001, 0x80550003, 0x80900004,
+	0x03000002, 0x80010003, 0x80000003, 0x80000003, 0x04000004, 0x80010003, 0xA0FF0007, 0x80000001,
+	0x80000003, 0x02000006, 0x80020003, 0xA0FF0006, 0x02000001, 0x80020009, 0xA0550008, 0x02000001,
+	0x800C000A, 0xA0550013, 0x02000001, 0x800C0003, 0xA064000A, 0x02000001, 0x80080004, 0xA0550013,
+	0x01000026, 0xF0E40000, 0x03000002, 0x80020005, 0x80FF0000, 0x80FF0003, 0x03000005, 0x80020005,
+	0x80550005, 0xA0FF0006, 0x03000005, 0x80020005, 0x80550005, 0xA0FF000B, 0x04000004, 0x800D0007,
+	0xA0940006, 0x80550005, 0x80E50001, 0x02040029, 0x80FF0007, 0xA0000012, 0x02000001, 0x80080004,
+	0xA0550013, 0x0205002D, 0xA0550008, 0xA1550008, 0x0000002B, 0x03000005, 0x800C0005, 0x80840007,
+	0xA0E40002, 0x02000006, 0x80010007, 0x80FF0007, 0x04000004, 0x800C0005, 0x80E40005, 0x80000007,
+	0xA0440003, 0x04000004, 0x800C0005, 0x80E40005, 0xA0140008, 0xA0550008, 0x03000005, 0x800C0005,
+	0x80E40005, 0xA0440000, 0x04000058, 0x80050007, 0x80F60005, 0xA055000A, 0xA0AA000A, 0x03000002,
+	0x80010007, 0x80AA0007, 0x80000007, 0x04000058, 0x80010007, 0x81000007, 0xA055000A, 0xA0AA000A,
+	0x04000004, 0x800C0009, 0x80E40005, 0x80000005, 0xA1440000, 0x04000058, 0x800C0009, 0x80E40009,
+	0xA0AA000A, 0xA055000A, 0x03000002, 0x80010007, 0x80000007, 0x80AA0009, 0x04000058, 0x80010007,
+	0x81000007, 0xA055000A, 0xA0AA000A, 0x03000002, 0x80010007, 0x80FF0009, 0x80000007, 0x02040029,
+	0x81000007, 0xA0550013, 0x02000001, 0x80080004, 0xA0550013, 0x0205002D, 0xA0550008, 0xA1550008,
+	0x0000002B, 0x04000004, 0x800C0005, 0x80E40005, 0xA0000013, 0xA0000013, 0x02000013, 0x80050007,
+	0x80F60005, 0x03000002, 0x800C0005, 0x80E40005, 0x81840007, 0x03000002, 0x800C0005, 0x80E40005,
+	0xA0000013, 0x03000005, 0x8003000A, 0x80EE0005, 0xA0EE0000, 0x0300005F, 0x800F000B, 0x80E4000A,
+	0xA0E40800, 0x04000004, 0x80040005, 0xA0550007, 0x80FF0007, 0xA0000007, 0x03000002, 0x80040005,
+	0x80000003, 0x80AA0005, 0x03000002, 0x80080005, 0x8000000B, 0xA1000002, 0x02000006, 0x80080005,
+	0x80FF0005, 0x04000004, 0x80080005, 0xA0550002, 0x81FF0005, 0x80FF0007, 0x03000002, 0x80040005,
+	0x81AA0005, 0x80FF0005, 0x04000058, 0x80040005, 0x80AA0005, 0xA055000A, 0xA0AA000A, 0x03000002,
+	0x80080005, 0x80000003, 0x81FF0005, 0x04000058, 0x80040005, 0x80FF0005, 0xA0550013, 0x80AA0005,
+	0x02050029, 0x80AA0005, 0x81AA0005, 0x03000005, 0x80020005, 0x80550003, 0x80550005, 0x04000004,
+	0x80020005, 0x80550005, 0x81550005, 0xA0550008, 0x04000004, 0x80040003, 0xA0AA0007, 0x81550005,
+	0x80550007, 0x02000001, 0x80080004, 0xA0550008, 0x0205002D, 0xA0550008, 0xA1550008, 0x0000002B,
+	0x02000001, 0x80080004, 0x80AA0005, 0x03000002, 0x80010009, 0x80FF0003, 0xA0550008, 0x02000001,
+	0x800C0003, 0x80140009, 0x00000027, 0x04000058, 0x80020002, 0x81FF0004, 0xA0550008, 0x80AA0003,
+	0x0000002B, 0x0000002B, 0x03000005, 0x80020001, 0xA0550004, 0xA0000004, 0x02000006, 0x80040001,
+	0x80000001, 0x03000005, 0x80020001, 0x80AA0001, 0x80550001, 0x0300000A, 0x80010003, 0xA0AA0004,
+	0x80550001, 0x03000002, 0x80020001, 0x80000003, 0xA100000A, 0x04000058, 0x80020001, 0x80550001,
+	0xA055000A, 0xA0AA000A, 0x02000001, 0x80060003, 0xA0E4000A, 0x04000058, 0x80040001, 0xA1000005,
+	0x80AA0003, 0x80550003, 0x03000002, 0x80020001, 0x80550001, 0x80AA0001, 0x02040029, 0x81550001,
+	0xA0550013, 0x02000001, 0x80040002, 0xA0550008, 0x04000058, 0x80030002, 0x81550001, 0xA0550008,
+	0x80E60002, 0x0000002A, 0x03000005, 0x80020001, 0x80000003, 0xA0000013, 0x0400005A, 0x80040001,
+	0x90E41000, 0xA0E40009, 0xA0AA0009, 0x02000013, 0x80040001, 0x80AA0001, 0x03000005, 0x80040001,
+	0x80AA0001, 0xA0FF0009, 0x02000013, 0x80040001, 0x80AA0001, 0x03000002, 0x80040001, 0x80AA0001,
+	0xA0AA0003, 0x02000013, 0x80040001, 0x80AA0001, 0x03000005, 0x80080001, 0xA0000004, 0xA0FF0004,
+	0x02000006, 0x80080001, 0x80FF0001, 0x02000001, 0x80090003, 0xA0E40004, 0x04000004, 0x80010003,
+	0x80FF0003, 0x81000003, 0x80000003, 0x04000004, 0x80010003, 0x80000003, 0x80FF0001, 0xA0550008,
+	0x02000006, 0x80020003, 0x80550001, 0x03000005, 0x80020003, 0x80550003, 0xA0550012, 0x02000001,
+	0x800C0007, 0xA0550013, 0x02000001, 0x800C0009, 0xA0550013, 0x02000001, 0x800C0003, 0xA0550013,
+	0x01000026, 0xF0E40001, 0x03000002, 0x80080004, 0x80AA0001, 0x80FF0003, 0x04000004, 0x80080004,
+	0x80FF0004, 0xA000000C, 0xA055000C, 0x02000013, 0x80080004, 0x80FF0004, 0x04000004, 0x80080004,
+	0x80FF0004, 0xA0AA000C, 0xA0FF000C, 0x02000025, 0x8003000A, 0x80FF0004, 0x0400005A, 0x80080004,
+	0x80E4000A, 0x80E40008, 0xA0550013, 0x03000005, 0x800E0005, 0x80900008, 0x80FF0004, 0x04000004,
+	0x800E0005, 0x8010000A, 0xA068000A, 0x81E40005, 0x03000005, 0x8007000B, 0x80C90008, 0x80E70005,
+	0x04000004, 0x8007000B, 0x80DE0005, 0x80D20008, 0x81E4000B, 0x02000024, 0x8007000C, 0x80E4000B,
+	0x03000008, 0x80080004, 0x80E40000, 0x80E4000C, 0x04000004, 0x8007000B, 0x80E4000C, 0x81FF0004,
+	0x80E40000, 0x03000008, 0x80080004, 0x80F90005, 0x80E4000B, 0x03000008, 0x80020005, 0x80E4000B,
+	0x80E4000B, 0x02000007, 0x80020005, 0x80550005, 0x03000008, 0x80040005, 0x80E4000B, 0x80E40008,
+	0x03000005, 0x80140005, 0x80550005, 0x80AA0005, 0x04000058, 0x80080005, 0x80FF0004, 0xA155000A,
+	0xA1AA000A, 0x04000058, 0x80080004, 0x81FF0004, 0xA055000A, 0xA0AA000A, 0x03000002, 0x80080004,
+	0x80FF0005, 0x80FF0004, 0x03000002, 0x80080005, 0x81AA0005, 0xA0550008, 0x02000007, 0x80080005,
+	0x80FF0005, 0x02000006, 0x80080005, 0x80FF0005, 0x04000004, 0x80080008, 0x80AA0005, 0xA000000E,
+	0xA055000E, 0x03000005, 0x80080005, 0x80FF0005, 0x80FF0008, 0x03000005, 0x8003000A, 0x80E4000A,
+	0xA0E10008, 0x04000004, 0x800C000A, 0x80FF0004, 0x80FF0005, 0xA094000E, 0x04000004, 0x800C000A,
+	0x80E4000A, 0xA000000D, 0xA055000D, 0x02000013, 0x800C000A, 0x80E4000A, 0x04000004, 0x800C000A,
+	0x80E4000A, 0xA0AA000C, 0xA0FF000C, 0x02000025, 0x8001000B, 0x80AA000A, 0x02000025, 0x8001000C,
+	0x80FF000A, 0x02000001, 0x8002000D, 0x8000000B, 0x02000001, 0x8001000D, 0x8000000C, 0x02000001,
+	0x80080008, 0xA0550013, 0x01000026, 0xF0E40002, 0x03000002, 0x8004000A, 0x80FF0000, 0x80FF0008,
+	0x03000005, 0x8004000A, 0x80AA000A, 0xA000000C, 0x04000004, 0x8004000A, 0x80AA000A, 0x80AA000A,
+	0x80550003, 0x03000005, 0x8004000A, 0x80550001, 0x80AA000A, 0x04000004, 0x800C000A, 0x8044000A,
+	0x80AA000A, 0xA0000013, 0x02000013, 0x8006000B, 0x80F8000A, 0x03000002, 0x800C000A, 0x80E4000A,
+	0x8194000B, 0x03000002, 0x8006000B, 0x81F8000A, 0x90D01000, 0x04000004, 0x8006000C, 0x80E4000B,
+	0x80D00006, 0x80F80006, 0x03000002, 0x8006000B, 0x80E4000B, 0xA0000013, 0x03000005, 0x80030009,
+	0x80E9000B, 0xA0EE0001, 0x0300005F, 0x800F000E, 0x80E40009, 0xA0E40802, 0x03000005, 0x8003000F,
+	0x80E9000C, 0x8000000E, 0x02000001, 0x8004000F, 0x8000000E, 0x03000002, 0x800E000C, 0x81900004,
+	0x8090000F, 0x03000008, 0x80010009, 0x80F9000C, 0x80E40008, 0x03000008, 0x80020009, 0x80F9000C,
+	0x80F9000C, 0x02000007, 0x80020009, 0x80550009, 0x02000006, 0x8008000B, 0x80550009, 0x04000004,
+	0x8018000B, 0x80FF000B, 0x81FF0001, 0x80000003, 0x04000004, 0x80010009, 0x80000009, 0x80550009,
+	0x8100000C, 0x04000004, 0x8006000B, 0x80E4000B, 0xA0F80001, 0x81000005, 0x03000002, 0x8006000B,
+	0x8BE4000B, 0xA1000013, 0x04000058, 0x8006000B, 0x80E4000B, 0xA055000A, 0xA0AA000A, 0x03000005,
+	0x80020009, 0x80AA000B, 0x8055000B, 0x04000058, 0x80020009, 0x81550009, 0xA0550013, 0x80FF000B,
+	0x04000004, 0x80010009, 0x80550009, 0x80000009, 0x8000000C, 0x03000002, 0x800C000A, 0x80E4000A,
+	0x90441000, 0x03000002, 0x8006000B, 0x80F8000A, 0xA0000013, 0x03000005, 0x80030007, 0x80E9000B,
+	0xA0EE0001, 0x0300005F, 0x800F000E, 0x80E40007, 0xA0E40802, 0x04000004, 0x80030007, 0x80EE000A,
+	0x80E40006, 0x80EE0006, 0x03000005, 0x8003000F, 0x8000000E, 0x80E40007, 0x02000001, 0x8004000F,
+	0x8000000E, 0x03000002, 0x800E000C, 0x81900004, 0x8090000F, 0x03000008, 0x80010007, 0x80F9000C,
+	0x80E40008, 0x04000004, 0x800C000A, 0x8094000B, 0xA0E40001, 0x81000005, 0x03000002, 0x800C000A,
+	0x8BE4000A, 0xA1000013, 0x04000058, 0x800C000A, 0x80E4000A, 0xA055000A, 0xA0AA000A, 0x03000005,
+	0x80020007, 0x80FF000A, 0x80AA000A, 0x03000008, 0x80020009, 0x80F9000C, 0x80F9000C, 0x02000007,
+	0x80020009, 0x80550009, 0x04000004, 0x80010007, 0x80000007, 0x80550009, 0x8100000B, 0x02000006,
+	0x80020009, 0x80550009, 0x04000004, 0x80120009, 0x80550009, 0x81FF0001, 0x80000003, 0x04000058,
+	0x80020007, 0x81550007, 0xA0550013, 0x80550009, 0x04000004, 0x80010007, 0x80550007, 0x80000007,
+	0x8000000B, 0x0300000B, 0x8001000E, 0x8055000D, 0x80000007, 0x0300000B, 0x8002000E, 0x8000000D,
+	0x80000009, 0x03000002, 0x80080008, 0x80FF0008, 0xA0550008, 0x02000001, 0x8003000D, 0x80E1000E,
+	0x00000027, 0x03000002, 0x80030007, 0x8CE4000D, 0xA0550008, 0x02000007, 0x80020007, 0x80550007,
+	0x02000006, 0x80020007, 0x80550007, 0x04000004, 0x80030009, 0x8BE4000D, 0xA000000E, 0xA055000E,
+	0x04000004, 0x80080008, 0x80550009, 0x81550007, 0xA1FF000C, 0x03000005, 0x80020007, 0x80550007,
+	0x80550009, 0x04000058, 0x80020007, 0x8055000D, 0x80550007, 0x80FF0008, 0x02000007, 0x80010007,
+	0x80000007, 0x02000006, 0x80010007, 0x80000007, 0x04000004, 0x80080008, 0x80000009, 0x81000007,
+	0xA1FF000C, 0x03000005, 0x80010007, 0x80000007, 0x80000009, 0x04000058, 0x80010007, 0x8000000D,
+	0x80000007, 0x80FF0008, 0x04000004, 0x80020007, 0x80FF0004, 0x81FF0005, 0x80550007, 0x0300000B,
+	0x80080008, 0x80550007, 0xA0AA000E, 0x0300000A, 0x80020007, 0x80FF0008, 0xA055000E, 0x04000004,
+	0x80020007, 0x80FF0004, 0x80FF0005, 0x80550007, 0x03000002, 0x80020007, 0x80550007, 0x80550007,
+	0x04000004, 0x80080008, 0x80FF0004, 0x81FF0005, 0x80550007, 0x03000005, 0x80010009, 0x80FF0004,
+	0x80FF0005, 0x04000004, 0x80010009, 0x80000009, 0xA000000D, 0xA055000D, 0x02000013, 0x80010009,
+	0x80000009, 0x04000004, 0x80010009, 0x80000009, 0xA0AA000C, 0xA0FF000C, 0x02000025, 0x8002000A,
+	0x80000009, 0x04000004, 0x80020007, 0x80550007, 0x8055000A, 0x80AA0005, 0x04000004, 0x80080008,
+	0x80FF0008, 0xA000000D, 0xA055000D, 0x02000013, 0x80080008, 0x80FF0008, 0x04000004, 0x80080008,
+	0x80FF0008, 0xA0AA000C, 0xA0FF000C, 0x02000025, 0x8001000B, 0x80FF0008, 0x03000002, 0x80020007,
+	0x80550007, 0x8100000B, 0x04000004, 0x80010007, 0x80FF0004, 0x81FF0005, 0x81000007, 0x0300000B,
+	0x80080008, 0x80000007, 0xA0AA000E, 0x0300000A, 0x80010007, 0x80FF0008, 0xA055000E, 0x04000004,
+	0x80010007, 0x80FF0004, 0x80FF0005, 0x80000007, 0x03000002, 0x80010007, 0x80000007, 0x80000007,
+	0x04000004, 0x80080004, 0x80FF0004, 0x81FF0005, 0x80000007, 0x04000004, 0x80080004, 0x80FF0004,
+	0xA000000D, 0xA055000D, 0x02000013, 0x80080004, 0x80FF0004, 0x04000004, 0x80080004, 0x80FF0004,
+	0xA0AA000C, 0xA0FF000C, 0x02000025, 0x8001000B, 0x80FF0004, 0x04000004, 0x80080004, 0x80000007,
+	0x8055000A, 0x80AA0005, 0x03000002, 0x80080004, 0x8100000B, 0x80FF0004, 0x03000005, 0x80040005,
+	0x80550007, 0xA0FF000E, 0x04000004, 0x80080004, 0x80FF0004, 0xA0FF000E, 0x80AA0005, 0x02000006,
+	0x80020005, 0x80550005, 0x04000012, 0x80010007, 0xA0AA000D, 0xA0FF000D, 0x80550005, 0x04000004,
+	0x80040003, 0x80000007, 0x80FF0004, 0x80AA0003, 0x03000002, 0x80080003, 0x80FF0003, 0xA0550008,
+	0x00000027, 0x03000005, 0x80010000, 0x80AA0003, 0xA000000F, 0x0300000B, 0x80010002, 0x80000000,
+	0xA0550013, 0x0000002B, 0x0000002B, 0x03000005, 0x800C0002, 0x80000001, 0xA064000A, 0x02000001,
+	0x800F0800, 0x80D80002, 0x0000FFFF,
 };
 
 /* PS_Blur (ps_3_0)
@@ -949,9 +969,10 @@ static const DWORD kAoBlurNarrowPs[] = {
 //
 
     ps_3_0
-    def c3, 0.5, 0, 3.5, 1.5
-    def c4, 0.0500000007, 0.00999999978, 0.00100000005, 0.998000026
-    def c6, -2.5, 0, 1, -1
+    def c3, 0.5, 3.5, 0, 1.5
+    def c4, 0.00499999989, 0.00999999978, 0.0500000007, 0.00100000005
+    def c6, 0.999499977, 0.998000026, 0, 0
+    def c7, -2.5, 0, 1, -1
     dcl vPos.xy
     dcl_2d s0
     dcl_2d s1
@@ -959,122 +980,154 @@ static const DWORD kAoBlurNarrowPs[] = {
     dcl_2d s3
     add r0.xy, c3.x, vPos
     mul r0.xy, r0, c0.zwzw
-    mov r1.xzw, c3
-    if_lt r1.x, c8.x
-      mov r0.z, c3.y
-      texldl r2, r0.xyzz, s2
-    else
-      mov r2.xyz, c3.y
-    endif
-    if_lt r1.x, c8.y
-      mov r0.w, c3.y
-      texldl r3, r0.xyww, s3
-    else
-      mov r3.xyz, c3.y
-    endif
-    if_lt r1.z, c5.y
-      mov oC0.xyz, r3
-      mov oC0.w, c6.z
-    else
-      mov r4.xyz, c6
-      add r0.z, r4.x, c5.y
-      cmp r0.z, r0.z, c6.y, c6.z
-      add r0.w, r1.w, -c5.y
-      cmp r0.z, r0.w, c3.y, r0.z
-      mov r5.w, c6.z
-      cmp r5.xyz, -r0.z, r3, r2
-      if_ne r0.z, -r0.z
-        mov oC0, r5
+    mov r1.xyw, c3
+    if_lt r1.y, c5.y
+      if_lt r1.x, c8.y
+        mov r0.z, c3.z
+        texldl r2, r0.xyzz, s3
       else
-        mul r0, r0.xyxx, c6.zzyy
-        texldl r0, r0, s0
-        add r0.y, r0.x, c6.w
-        add r0.z, r1.x, -c5.y
-        if_ge r0.x, c6.z
-          cmp r0.w, r0.z, c6.y, c6.z
-          cmp oC0, r0.y, r0.w, r5
+        mov r2.xyz, c3.z
+      endif
+      mov oC0.xyz, r2
+      mov oC0.w, c7.z
+    else
+      mov r2.xyz, c7
+      add r0.z, r2.x, c5.y
+      cmp r0.z, r0.z, c7.y, c7.z
+      add r1.y, r1.w, -c5.y
+      cmp r0.z, r1.y, c3.z, r0.z
+      if_ne r0.z, -r0.z
+        if_lt r1.x, c8.x
+          mov r0.w, c3.z
+          texldl r3, r0.xyww, s2
         else
-          add r0.x, r0.x, -c2.x
+          mov r3.xyz, c3.z
+        endif
+        mov oC0.xyz, r3
+        mov oC0.w, c7.z
+      else
+        add r0.z, r1.x, -c5.y
+        cmp r0.w, r0.z, c7.y, c7.z
+        mul r3, r0.xyxx, c7.zzyy
+        texldl r4, r3.xyww, s0
+        add r0.x, r4.x, c7.w
+        cmp r5, r0.x, r0.w, c3.z
+        if_ge r4.x, c7.z
+          mov oC0, r5
+        else
+          add r0.x, r4.x, -c2.x
           rcp r0.x, r0.x
           mul r0.y, r0.x, c2.y
-          mul r0.y, r0.y, c4.x
-          rcp r0.y, r0.y
-          mul r1.xy, c3.x, vPos
-          frc r1.zw, r1.xyxy
-          add r1.xy, -r1.zwzw, r1
-          add r1.zw, r1.xyxy, c3.x
-          mad r5.xy, r1.zwzw, c1.zwzw, c1.zwzw
-          mov r0.w, c1.w
-          mad r6.w, r1.w, c1.w, r0.w
-          mov r6.z, c3.y
-          mov r5.zw, c3.y
-          texldl r5, r5, s1
-          mov r7.w, r5.y
-          mul r6.xy, r1.zwzw, c1.zwzw
-          texldl r8, r6.xwzz, s1
-          mov r7.z, r8.y
-          mad r9.xy, c1.z, r4.zyzw, r6
-          mov r9.zw, c3.y
-          texldl r9, r9, s1
-          mov r7.y, r9.y
-          texldl r6, r6.xyzz, s1
-          mov r7.x, r6.y
-          mad r7, c2.y, -r0.x, r7
-          mad_sat r10, r7_abs, -r0.y, c6.z
-          dp4 r0.x, r10, c6.z
-          mul r11, r0.y, r7_abs
-          if_lt -r0.x, c3.y
-            mad r0.xw, vPos.xyzy, c3.x, -r1.xyzy
-            mul r1.w, r0.w, r0.x
-            add r10, r10, c4.z
-            add r4.yz, -r0.xwxw, c6.z
-            mul r1.yz, r0.xxww, r4
-            mul r1.x, r4.y, r4.z
-            add r1, r1, c4.y
-            mul r1, r10, r1
-            mov r10.x, r6.x
-            mov r10.y, r9.x
-            mov r10.z, r8.x
-            mov r10.w, r5.x
-            dp4 r0.x, r1, r10
-            mov r8.x, r6.z
-            mov r8.y, r9.z
-            mov r8.w, r5.z
-            dp4 r0.w, r1, r8
-            dp4 r1.x, r1, c6.z
-            rcp r1.x, r1.x
-            mul_sat r10.x, r0.w, r1.x
-            mul r10.y, r0.x, r1.x
-            mov_sat r10.y, r10.y
+          mad r1.yz, vPos.xxyw, c3.x, c3.x
+          mul r4.xy, r1.yzzw, c1.zwzw
+          mov r4.zw, c3.z
+          texldl r4, r4, s1
+          mad r0.w, c2.y, -r0.x, r4.y
+          mul r1.y, r0.y, c4.x
+          mul r1.zw, c3.x, vPos.xyxy
+          if_lt r0_abs.w, r1.y
+            mov_sat r5.x, r4.z
+            mov_sat r4.x, r4.x
           else
-            min r0.xw, r11.yyzw, r11.xyzz
-            min r1.x, r0.w, r0.x
-            mad r0.xyw, r7_abs.xyzz, r0.y, -r1.x
-            cmp r1.xy, -r0_abs.w, r8.xzzw, r5.xzzw
-            cmp r0.yw, -r0_abs.y, r9.xxzz, r1.xxzy
-            cmp r10.xy, -r0_abs.x, r6.zxzw, r0.wyzw
-            mov_sat r10.x, r10.x
-            mov_sat r10.y, r10.y
+            frc r4.yz, r1.xzww
+            add r1.yz, r1.xzww, -r4
+            mul r0.y, r0.y, c4.z
+            rcp r0.y, r0.y
+            mad r4.yz, vPos.xxyw, c3.x, -r1
+            mul r6.w, r4.z, r4.y
+            add r1.yz, r1, c3.x
+            mad r7.xy, r1.yzzw, c1.zwzw, c1.zwzw
+            mov r0.w, c1.w
+            mad r8.w, r1.z, c1.w, r0.w
+            mov r8.z, c3.z
+            mov r7.zw, c3.z
+            texldl r7, r7, s1
+            mov r9.w, r7.y
+            mul r8.xy, r1.yzzw, c1.zwzw
+            texldl r10, r8.xwzz, s1
+            mov r9.z, r10.y
+            mad r11.xy, c1.z, r2.zyzw, r8
+            mov r11.zw, c3.z
+            texldl r11, r11, s1
+            mov r9.y, r11.y
+            texldl r8, r8.xyzz, s1
+            mov r9.x, r8.y
+            mad r9, c2.y, -r0.x, r9
+            mul r12, r0.y, r9_abs
+            min r0.xw, r12.yyzw, r12.xyzz
+            min r1.y, r0.w, r0.x
+            mad r1.yzw, r9_abs.xxyz, r0.y, -r1.y
+            cmp r0.xw, -r1_abs.w, r10.xyzz, r7.xyzz
+            cmp r0.xw, -r1_abs.z, r11.xyzz, r0
+            add r1.zw, -r4.xyzy, c7.z
+            mul r6.yz, r1.xzww, r4
+            mul r6.x, r1.z, r1.w
+            add r6, r6, c4.y
+            mad_sat r9, r9_abs, -r0.y, c7.z
+            add r12, r9, c4.w
+            mul r6, r6, r12
+            mov r12.x, r8.z
+            mov r12.y, r11.z
+            mov r12.z, r10.z
+            mov r12.w, r7.z
+            dp4 r0.y, r6, r12
+            cmp r12.xy, -r1_abs.y, r8.xzzw, r0.xwzw
+            mov r8.y, r11.x
+            mov r8.z, r10.x
+            mov r8.w, r7.x
+            dp4 r0.x, r6, r8
+            dp4 r0.w, r6, c7.z
+            rcp r0.w, r0.w
+            mul_sat r6.y, r0.w, r0.y
+            mul r6.x, r0.w, r0.x
+            mov_sat r12.z, r12.y
+            dp4 r0.x, r9, c7.z
+            cmp r5.xy, -r0.x, r12.zxzw, r6.yxzw
+            mov r4.x, r5.y
+            mov_sat r4.x, r4.x
           endif
-          log r0.x, r10.y
-          mul r0.x, r0.x, c5.x
-          add r0.y, -r10.x, c6.z
-          mul r1.xyz, r0.y, r3
-          exp r3.xyz, r0.x
-          add r0.x, -r3.z, c6.z
-          mad r0.xyw, r2.xyzz, r0.x, r1.xyzz
-          mul r1.xyz, r0.xyww, c4.w
-          mov r1.w, c3.y
-          mov r3.w, c6.z
-          cmp r0, r0.z, r1, r3
-          add r1.x, -r4.x, -c5.y
-          mov r10.y, c6.z
-          cmp oC0, r1.x, r0, r10.xxxy
+          add r0.x, -r2.x, -c5.y
+          mov r5.y, c7.z
+          cmp r6, r0.x, r5.w, r5.xxxy
+          if_lt -r2.x, c5.y
+            mov oC0, r6
+          else
+            log r0.x, r4.x
+            mul r0.x, r0.x, c5.x
+            exp r2.xyz, r0.x
+            if_lt r1.x, c5.y
+              mov r2.w, c7.z
+              cmp oC0, r0.z, r6.zzzw, r2
+            else
+              if_lt r2.z, c6.x
+                if_lt r1.x, c8.x
+                  texldl r0, r3.xyww, s2
+                else
+                  mov r0.xyz, c3.z
+                endif
+                add r0.w, -r2.z, c7.z
+                mul r0.xyz, r0.w, r0
+              else
+                mov r0.xyz, c3.z
+              endif
+              if_lt r5.x, c6.x
+                if_lt r1.x, c8.y
+                  texldl r1, r3, s3
+                else
+                  mov r1.xyz, c3.z
+                endif
+                add r0.w, -r5.x, c7.z
+                mad r0.xyz, r1, r0.w, r0
+              endif
+              mul oC0.xyz, r0, c6.y
+              mov oC0.w, c3.z
+            endif
+          endif
         endif
       endif
     endif
 
-// approximately 135 instruction slots used (14 texture, 121 arithmetic)
+// approximately 182 instruction slots used (20 texture, 162 arithmetic)
 */
 static const DWORD kAoCompositePs[] = {
 	0xFFFF0300, 0x0068FFFE, 0x42415443, 0x0000001C, 0x00000173, 0xFFFF0300, 0x00000009, 0x0000001C,
@@ -1090,61 +1143,72 @@ static const DWORD kAoCompositePs[] = {
 	0x00000000, 0x6E495F73, 0x65726964, 0xAB007463, 0x000C0004, 0x00010001, 0x00000001, 0x00000000,
 	0x75535F73, 0xABAB006E, 0x000C0004, 0x00010001, 0x00000001, 0x00000000, 0x335F7370, 0x4D00305F,
 	0x6F726369, 0x74666F73, 0x29522820, 0x534C4820, 0x6853204C, 0x72656461, 0x6D6F4320, 0x656C6970,
-	0x30312072, 0xAB00312E, 0x05000051, 0xA00F0003, 0x3F000000, 0x00000000, 0x40600000, 0x3FC00000,
-	0x05000051, 0xA00F0004, 0x3D4CCCCD, 0x3C23D70A, 0x3A83126F, 0x3F7F7CEE, 0x05000051, 0xA00F0006,
-	0xC0200000, 0x00000000, 0x3F800000, 0xBF800000, 0x0200001F, 0x80000000, 0x90031000, 0x0200001F,
-	0x90000000, 0xA00F0800, 0x0200001F, 0x90000000, 0xA00F0801, 0x0200001F, 0x90000000, 0xA00F0802,
-	0x0200001F, 0x90000000, 0xA00F0803, 0x03000002, 0x80030000, 0xA0000003, 0x90E41000, 0x03000005,
-	0x80030000, 0x80E40000, 0xA0EE0000, 0x02000001, 0x800D0001, 0xA0E40003, 0x02040029, 0x80000001,
-	0xA0000008, 0x02000001, 0x80040000, 0xA0550003, 0x0300005F, 0x800F0002, 0x80A40000, 0xA0E40802,
-	0x0000002A, 0x02000001, 0x80070002, 0xA0550003, 0x0000002B, 0x02040029, 0x80000001, 0xA0550008,
-	0x02000001, 0x80080000, 0xA0550003, 0x0300005F, 0x800F0003, 0x80F40000, 0xA0E40803, 0x0000002A,
-	0x02000001, 0x80070003, 0xA0550003, 0x0000002B, 0x02040029, 0x80AA0001, 0xA0550005, 0x02000001,
-	0x80070800, 0x80E40003, 0x02000001, 0x80080800, 0xA0AA0006, 0x0000002A, 0x02000001, 0x80070004,
-	0xA0E40006, 0x03000002, 0x80040000, 0x80000004, 0xA0550005, 0x04000058, 0x80040000, 0x80AA0000,
-	0xA0550006, 0xA0AA0006, 0x03000002, 0x80080000, 0x80FF0001, 0xA1550005, 0x04000058, 0x80040000,
-	0x80FF0000, 0xA0550003, 0x80AA0000, 0x02000001, 0x80080005, 0xA0AA0006, 0x04000058, 0x80070005,
-	0x81AA0000, 0x80E40003, 0x80E40002, 0x02050029, 0x80AA0000, 0x81AA0000, 0x02000001, 0x800F0800,
-	0x80E40005, 0x0000002A, 0x03000005, 0x800F0000, 0x80040000, 0xA05A0006, 0x0300005F, 0x800F0000,
-	0x80E40000, 0xA0E40800, 0x03000002, 0x80020000, 0x80000000, 0xA0FF0006, 0x03000002, 0x80040000,
-	0x80000001, 0xA1550005, 0x02030029, 0x80000000, 0xA0AA0006, 0x04000058, 0x80080000, 0x80AA0000,
-	0xA0550006, 0xA0AA0006, 0x04000058, 0x800F0800, 0x80550000, 0x80FF0000, 0x80E40005, 0x0000002A,
-	0x03000002, 0x80010000, 0x80000000, 0xA1000002, 0x02000006, 0x80010000, 0x80000000, 0x03000005,
-	0x80020000, 0x80000000, 0xA0550002, 0x03000005, 0x80020000, 0x80550000, 0xA0000004, 0x02000006,
-	0x80020000, 0x80550000, 0x03000005, 0x80030001, 0xA0000003, 0x90E41000, 0x02000013, 0x800C0001,
-	0x80440001, 0x03000002, 0x80030001, 0x81EE0001, 0x80E40001, 0x03000002, 0x800C0001, 0x80440001,
-	0xA0000003, 0x04000004, 0x80030005, 0x80EE0001, 0xA0EE0001, 0xA0EE0001, 0x02000001, 0x80080000,
-	0xA0FF0001, 0x04000004, 0x80080006, 0x80FF0001, 0xA0FF0001, 0x80FF0000, 0x02000001, 0x80040006,
-	0xA0550003, 0x02000001, 0x800C0005, 0xA0550003, 0x0300005F, 0x800F0005, 0x80E40005, 0xA0E40801,
-	0x02000001, 0x80080007, 0x80550005, 0x03000005, 0x80030006, 0x80EE0001, 0xA0EE0001, 0x0300005F,
-	0x800F0008, 0x80AC0006, 0xA0E40801, 0x02000001, 0x80040007, 0x80550008, 0x04000004, 0x80030009,
-	0xA0AA0001, 0x80E60004, 0x80E40006, 0x02000001, 0x800C0009, 0xA0550003, 0x0300005F, 0x800F0009,
-	0x80E40009, 0xA0E40801, 0x02000001, 0x80020007, 0x80550009, 0x0300005F, 0x800F0006, 0x80A40006,
-	0xA0E40801, 0x02000001, 0x80010007, 0x80550006, 0x04000004, 0x800F0007, 0xA0550002, 0x81000000,
-	0x80E40007, 0x04000004, 0x801F000A, 0x8BE40007, 0x81550000, 0xA0AA0006, 0x03000009, 0x80010000,
-	0x80E4000A, 0xA0AA0006, 0x03000005, 0x800F000B, 0x80550000, 0x8BE40007, 0x02040029, 0x81000000,
-	0xA0550003, 0x04000004, 0x80090000, 0x90641000, 0xA0000003, 0x81640001, 0x03000005, 0x80080001,
-	0x80FF0000, 0x80000000, 0x03000002, 0x800F000A, 0x80E4000A, 0xA0AA0004, 0x03000002, 0x80060004,
-	0x81CC0000, 0xA0AA0006, 0x03000005, 0x80060001, 0x80F00000, 0x80E40004, 0x03000005, 0x80010001,
-	0x80550004, 0x80AA0004, 0x03000002, 0x800F0001, 0x80E40001, 0xA0550004, 0x03000005, 0x800F0001,
-	0x80E4000A, 0x80E40001, 0x02000001, 0x8001000A, 0x80000006, 0x02000001, 0x8002000A, 0x80000009,
-	0x02000001, 0x8004000A, 0x80000008, 0x02000001, 0x8008000A, 0x80000005, 0x03000009, 0x80010000,
-	0x80E40001, 0x80E4000A, 0x02000001, 0x80010008, 0x80AA0006, 0x02000001, 0x80020008, 0x80AA0009,
-	0x02000001, 0x80080008, 0x80AA0005, 0x03000009, 0x80080000, 0x80E40001, 0x80E40008, 0x03000009,
-	0x80010001, 0x80E40001, 0xA0AA0006, 0x02000006, 0x80010001, 0x80000001, 0x03000005, 0x8011000A,
-	0x80FF0000, 0x80000001, 0x03000005, 0x8002000A, 0x80000000, 0x80000001, 0x02000001, 0x8012000A,
-	0x8055000A, 0x0000002A, 0x0300000A, 0x80090000, 0x80E5000B, 0x80A4000B, 0x0300000A, 0x80010001,
-	0x80FF0000, 0x80000000, 0x04000004, 0x800B0000, 0x8BA40007, 0x80550000, 0x81000001, 0x04000058,
-	0x80030001, 0x8CFF0000, 0x80E80008, 0x80E80005, 0x04000058, 0x800A0000, 0x8C550000, 0x80A00009,
-	0x80600001, 0x04000058, 0x8003000A, 0x8C000000, 0x80E20006, 0x80E70000, 0x02000001, 0x8011000A,
-	0x8000000A, 0x02000001, 0x8012000A, 0x8055000A, 0x0000002B, 0x0200000F, 0x80010000, 0x8055000A,
-	0x03000005, 0x80010000, 0x80000000, 0xA0000005, 0x03000002, 0x80020000, 0x8100000A, 0xA0AA0006,
-	0x03000005, 0x80070001, 0x80550000, 0x80E40003, 0x0200000E, 0x80070003, 0x80000000, 0x03000002,
-	0x80010000, 0x81AA0003, 0xA0AA0006, 0x04000004, 0x800B0000, 0x80A40002, 0x80000000, 0x80A40001,
-	0x03000005, 0x80070001, 0x80F40000, 0xA0FF0004, 0x02000001, 0x80080001, 0xA0550003, 0x02000001,
-	0x80080003, 0xA0AA0006, 0x04000058, 0x800F0000, 0x80AA0000, 0x80E40001, 0x80E40003, 0x03000002,
-	0x80010001, 0x81000004, 0xA1550005, 0x02000001, 0x8002000A, 0xA0AA0006, 0x04000058, 0x800F0800,
-	0x80000001, 0x80E40000, 0x8040000A, 0x0000002B, 0x0000002B, 0x0000002B, 0x0000FFFF,
+	0x30312072, 0xAB00312E, 0x05000051, 0xA00F0003, 0x3F000000, 0x40600000, 0x00000000, 0x3FC00000,
+	0x05000051, 0xA00F0004, 0x3BA3D70A, 0x3C23D70A, 0x3D4CCCCD, 0x3A83126F, 0x05000051, 0xA00F0006,
+	0x3F7FDF3B, 0x3F7F7CEE, 0x00000000, 0x00000000, 0x05000051, 0xA00F0007, 0xC0200000, 0x00000000,
+	0x3F800000, 0xBF800000, 0x0200001F, 0x80000000, 0x90031000, 0x0200001F, 0x90000000, 0xA00F0800,
+	0x0200001F, 0x90000000, 0xA00F0801, 0x0200001F, 0x90000000, 0xA00F0802, 0x0200001F, 0x90000000,
+	0xA00F0803, 0x03000002, 0x80030000, 0xA0000003, 0x90E41000, 0x03000005, 0x80030000, 0x80E40000,
+	0xA0EE0000, 0x02000001, 0x800B0001, 0xA0E40003, 0x02040029, 0x80550001, 0xA0550005, 0x02040029,
+	0x80000001, 0xA0550008, 0x02000001, 0x80040000, 0xA0AA0003, 0x0300005F, 0x800F0002, 0x80A40000,
+	0xA0E40803, 0x0000002A, 0x02000001, 0x80070002, 0xA0AA0003, 0x0000002B, 0x02000001, 0x80070800,
+	0x80E40002, 0x02000001, 0x80080800, 0xA0AA0007, 0x0000002A, 0x02000001, 0x80070002, 0xA0E40007,
+	0x03000002, 0x80040000, 0x80000002, 0xA0550005, 0x04000058, 0x80040000, 0x80AA0000, 0xA0550007,
+	0xA0AA0007, 0x03000002, 0x80020001, 0x80FF0001, 0xA1550005, 0x04000058, 0x80040000, 0x80550001,
+	0xA0AA0003, 0x80AA0000, 0x02050029, 0x80AA0000, 0x81AA0000, 0x02040029, 0x80000001, 0xA0000008,
+	0x02000001, 0x80080000, 0xA0AA0003, 0x0300005F, 0x800F0003, 0x80F40000, 0xA0E40802, 0x0000002A,
+	0x02000001, 0x80070003, 0xA0AA0003, 0x0000002B, 0x02000001, 0x80070800, 0x80E40003, 0x02000001,
+	0x80080800, 0xA0AA0007, 0x0000002A, 0x03000002, 0x80040000, 0x80000001, 0xA1550005, 0x04000058,
+	0x80080000, 0x80AA0000, 0xA0550007, 0xA0AA0007, 0x03000005, 0x800F0003, 0x80040000, 0xA05A0007,
+	0x0300005F, 0x800F0004, 0x80F40003, 0xA0E40800, 0x03000002, 0x80010000, 0x80000004, 0xA0FF0007,
+	0x04000058, 0x800F0005, 0x80000000, 0x80FF0000, 0xA0AA0003, 0x02030029, 0x80000004, 0xA0AA0007,
+	0x02000001, 0x800F0800, 0x80E40005, 0x0000002A, 0x03000002, 0x80010000, 0x80000004, 0xA1000002,
+	0x02000006, 0x80010000, 0x80000000, 0x03000005, 0x80020000, 0x80000000, 0xA0550002, 0x04000004,
+	0x80060001, 0x90D01000, 0xA0000003, 0xA0000003, 0x03000005, 0x80030004, 0x80E90001, 0xA0EE0001,
+	0x02000001, 0x800C0004, 0xA0AA0003, 0x0300005F, 0x800F0004, 0x80E40004, 0xA0E40801, 0x04000004,
+	0x80080000, 0xA0550002, 0x81000000, 0x80550004, 0x03000005, 0x80020001, 0x80550000, 0xA0000004,
+	0x03000005, 0x800C0001, 0xA0000003, 0x90441000, 0x02040029, 0x8BFF0000, 0x80550001, 0x02000001,
+	0x80110005, 0x80AA0004, 0x02000001, 0x80110004, 0x80000004, 0x0000002A, 0x02000013, 0x80060004,
+	0x80F80001, 0x03000002, 0x80060001, 0x80F80001, 0x81E40004, 0x03000005, 0x80020000, 0x80550000,
+	0xA0AA0004, 0x02000006, 0x80020000, 0x80550000, 0x04000004, 0x80060004, 0x90D01000, 0xA0000003,
+	0x81E40001, 0x03000005, 0x80080006, 0x80AA0004, 0x80550004, 0x03000002, 0x80060001, 0x80E40001,
+	0xA0000003, 0x04000004, 0x80030007, 0x80E90001, 0xA0EE0001, 0xA0EE0001, 0x02000001, 0x80080000,
+	0xA0FF0001, 0x04000004, 0x80080008, 0x80AA0001, 0xA0FF0001, 0x80FF0000, 0x02000001, 0x80040008,
+	0xA0AA0003, 0x02000001, 0x800C0007, 0xA0AA0003, 0x0300005F, 0x800F0007, 0x80E40007, 0xA0E40801,
+	0x02000001, 0x80080009, 0x80550007, 0x03000005, 0x80030008, 0x80E90001, 0xA0EE0001, 0x0300005F,
+	0x800F000A, 0x80AC0008, 0xA0E40801, 0x02000001, 0x80040009, 0x8055000A, 0x04000004, 0x8003000B,
+	0xA0AA0001, 0x80E60002, 0x80E40008, 0x02000001, 0x800C000B, 0xA0AA0003, 0x0300005F, 0x800F000B,
+	0x80E4000B, 0xA0E40801, 0x02000001, 0x80020009, 0x8055000B, 0x0300005F, 0x800F0008, 0x80A40008,
+	0xA0E40801, 0x02000001, 0x80010009, 0x80550008, 0x04000004, 0x800F0009, 0xA0550002, 0x81000000,
+	0x80E40009, 0x03000005, 0x800F000C, 0x80550000, 0x8BE40009, 0x0300000A, 0x80090000, 0x80E5000C,
+	0x80A4000C, 0x0300000A, 0x80020001, 0x80FF0000, 0x80000000, 0x04000004, 0x800E0001, 0x8B900009,
+	0x80550000, 0x81550001, 0x04000058, 0x80090000, 0x8CFF0001, 0x80A4000A, 0x80A40007, 0x04000058,
+	0x80090000, 0x8CAA0001, 0x80A4000B, 0x80E40000, 0x03000002, 0x800C0001, 0x81640004, 0xA0AA0007,
+	0x03000005, 0x80060006, 0x80F80001, 0x80E40004, 0x03000005, 0x80010006, 0x80AA0001, 0x80FF0001,
+	0x03000002, 0x800F0006, 0x80E40006, 0xA0550004, 0x04000004, 0x801F0009, 0x8BE40009, 0x81550000,
+	0xA0AA0007, 0x03000002, 0x800F000C, 0x80E40009, 0xA0FF0004, 0x03000005, 0x800F0006, 0x80E40006,
+	0x80E4000C, 0x02000001, 0x8001000C, 0x80AA0008, 0x02000001, 0x8002000C, 0x80AA000B, 0x02000001,
+	0x8004000C, 0x80AA000A, 0x02000001, 0x8008000C, 0x80AA0007, 0x03000009, 0x80020000, 0x80E40006,
+	0x80E4000C, 0x04000058, 0x8003000C, 0x8C550001, 0x80E80008, 0x80EC0000, 0x02000001, 0x80020008,
+	0x8000000B, 0x02000001, 0x80040008, 0x8000000A, 0x02000001, 0x80080008, 0x80000007, 0x03000009,
+	0x80010000, 0x80E40006, 0x80E40008, 0x03000009, 0x80080000, 0x80E40006, 0xA0AA0007, 0x02000006,
+	0x80080000, 0x80FF0000, 0x03000005, 0x80120006, 0x80FF0000, 0x80550000, 0x03000005, 0x80010006,
+	0x80FF0000, 0x80000000, 0x02000001, 0x8014000C, 0x8055000C, 0x03000009, 0x80010000, 0x80E40009,
+	0xA0AA0007, 0x04000058, 0x80030005, 0x81000000, 0x80E2000C, 0x80E10006, 0x02000001, 0x80010004,
+	0x80550005, 0x02000001, 0x80110004, 0x80000004, 0x0000002B, 0x03000002, 0x80010000, 0x81000002,
+	0xA1550005, 0x02000001, 0x80020005, 0xA0AA0007, 0x04000058, 0x800F0006, 0x80000000, 0x80FF0005,
+	0x80400005, 0x02040029, 0x81000002, 0xA0550005, 0x02000001, 0x800F0800, 0x80E40006, 0x0000002A,
+	0x0200000F, 0x80010000, 0x80000004, 0x03000005, 0x80010000, 0x80000000, 0xA0000005, 0x0200000E,
+	0x80070002, 0x80000000, 0x02040029, 0x80000001, 0xA0550005, 0x02000001, 0x80080002, 0xA0AA0007,
+	0x04000058, 0x800F0800, 0x80AA0000, 0x80EA0006, 0x80E40002, 0x0000002A, 0x02040029, 0x80AA0002,
+	0xA0000006, 0x02040029, 0x80000001, 0xA0000008, 0x0300005F, 0x800F0000, 0x80F40003, 0xA0E40802,
+	0x0000002A, 0x02000001, 0x80070000, 0xA0AA0003, 0x0000002B, 0x03000002, 0x80080000, 0x81AA0002,
+	0xA0AA0007, 0x03000005, 0x80070000, 0x80FF0000, 0x80E40000, 0x0000002A, 0x02000001, 0x80070000,
+	0xA0AA0003, 0x0000002B, 0x02040029, 0x80000005, 0xA0000006, 0x02040029, 0x80000001, 0xA0550008,
+	0x0300005F, 0x800F0001, 0x80E40003, 0xA0E40803, 0x0000002A, 0x02000001, 0x80070001, 0xA0AA0003,
+	0x0000002B, 0x03000002, 0x80080000, 0x81000005, 0xA0AA0007, 0x04000004, 0x80070000, 0x80E40001,
+	0x80FF0000, 0x80E40000, 0x0000002B, 0x03000005, 0x80070800, 0x80E40000, 0xA0550006, 0x02000001,
+	0x80080800, 0xA0AA0003, 0x0000002B, 0x0000002B, 0x0000002B, 0x0000002B, 0x0000002B, 0x0000FFFF,
 };
 
 /* PS_DepthCopy (ps_2_0)

@@ -147,12 +147,14 @@ struct PsInfo
 		return nearFar >= 0 && rangeMin >= 0 && rangeMax >= 0 && scaleX >= 0 && scaleY >= 0 && offsetX >= 0 && offsetY >= 0 &&
 			fade >= 0 && shadowSampler >= 0;
 	}
-	bool Any() const { return Shadow() || (cloudUV >= 0 && cloudSampler >= 0); }
+	bool Cloud() const { return cloudUV >= 0 && cloudSampler >= 0; }
+	bool Any() const { return Shadow() || Cloud(); }
 };
 
 static CRITICAL_SECTION g_mapLock;
 static std::unordered_map<void*, VsInfo> g_vsInfo;
 static std::unordered_map<void*, PsInfo> g_psInfo;
+static volatile bool g_cloudShaders = false; // the game has made a sun shadow shader with cloud shadows
 
 static void InitLock()
 {
@@ -214,6 +216,8 @@ void Vol_OnCreatePixelShader(IDirect3DPixelShader9* ps, const DWORD* code)
 			*m.reg = t.Register(m.name, core::RS_FLOAT4, m.minCount);
 	}
 	EnterCriticalSection(&g_mapLock);
+	if (info.Shadow() && info.Cloud())
+		g_cloudShaders = true;
 	if (info.Any())
 		g_psInfo[ps] = info;
 	else
@@ -243,6 +247,7 @@ struct FrameData
 	IDirect3DBaseTexture9* cloudTex;
 };
 static FrameData g_frame;
+static IDirect3DPixelShader9* g_cloudTried; // the shader LookForClouds last looked at this frame
 
 static void ReleaseFrameRefs()
 {
@@ -259,9 +264,11 @@ static void ResetFrame()
 	g_frame.cam = g_frame.light = g_frame.shadow = g_frame.sun = g_frame.fog = g_frame.cloud = false;
 	g_frame.eyeConstOk = false;
 	g_frame.camera.ok = false;
+	g_cloudTried = nullptr;
 }
 
-// Cloud shadow parameters come with the shadow ones (same shaders), so they don't hold this up.
+// Cloud shadow parameters mostly come with the shadow ones (same shaders), so they don't hold this
+// up; if the shadow shader that completed it has none, LookForClouds goes on looking for them.
 // (The sun and the fog colour come from the scene tracker, core/scene.h.)
 static bool FrameComplete() { return g_frame.cam && g_frame.light && g_frame.shadow; }
 
@@ -271,6 +278,38 @@ static IDirect3DPixelShader9* g_curPs;
 static bool GetPs(IDirect3DDevice9* dev, int reg, float* v)
 {
 	return reg >= 0 && SUCCEEDED(dev->GetPixelShaderConstantF(reg, v, 1));
+}
+
+static void CaptureClouds(IDirect3DDevice9* dev, const PsInfo& pi)
+{
+	if (g_frame.cloud || !pi.Cloud() || !GetPs(dev, pi.cloudUV, g_frame.cloudUV))
+		return;
+	g_frame.cloud = true; // seen; the texture only matters while the scale is non-zero
+	IDirect3DBaseTexture9* tex = nullptr;
+	if ((g_frame.cloudUV[0] != 0 || g_frame.cloudUV[1] != 0) && SUCCEEDED(dev->GetTexture(pi.cloudSampler, &tex)) && tex)
+	{
+		if (tex->GetType() == D3DRTYPE_TEXTURE)
+			g_frame.cloudTex = tex;
+		else
+			tex->Release();
+	}
+}
+
+// Everything but the clouds is known: they are taken from the first sun shadow shader that has them
+// in the rest of the pass. Each shader is looked up as it comes, not at each of its draws.
+static void LookForClouds(IDirect3DDevice9* dev)
+{
+	if (g_curPs == g_cloudTried)
+		return;
+	g_cloudTried = g_curPs;
+	PsInfo pi;
+	EnterCriticalSection(&g_mapLock);
+	auto it = g_psInfo.find(g_curPs);
+	if (it != g_psInfo.end())
+		pi = it->second;
+	LeaveCriticalSection(&g_mapLock);
+	if (pi.Shadow())
+		CaptureClouds(dev, pi);
 }
 
 static void CaptureFromDraw(IDirect3DDevice9* dev)
@@ -335,18 +374,7 @@ static void CaptureFromDraw(IDirect3DDevice9* dev)
 				tex->Release();
 		}
 	}
-	if (!g_frame.cloud && pi.cloudUV >= 0 && pi.cloudSampler >= 0 && GetPs(dev, pi.cloudUV, g_frame.cloudUV))
-	{
-		g_frame.cloud = true; // seen; the texture only matters while the scale is non-zero
-		IDirect3DBaseTexture9* tex = nullptr;
-		if ((g_frame.cloudUV[0] != 0 || g_frame.cloudUV[1] != 0) && SUCCEEDED(dev->GetTexture(pi.cloudSampler, &tex)) && tex)
-		{
-			if (tex->GetType() == D3DRTYPE_TEXTURE)
-				g_frame.cloudTex = tex;
-			else
-				tex->Release();
-		}
-	}
+	CaptureClouds(dev, pi);
 }
 
 // ---- Device resources --------------------------------------------------------------------------
@@ -354,11 +382,12 @@ static void CaptureFromDraw(IDirect3DDevice9* dev)
 static const core::DeviceFns& D = core::Orig();
 
 static core::RenderTarget g_fog[2], g_shaft[2];
+static core::RenderTarget g_fogZ; // the view depth each fog pixel stands for (the march's second output)
 static UINT g_w, g_h, g_lw, g_lh, g_sw, g_sh, g_div;
 static core::PassState g_state;
-// What the passes set (Apply): samplers 0-6, c0-c31 and multisampling off.
+// What the passes set (Apply): samplers 0-7, c0-c31 and multisampling off.
 static const D3DRENDERSTATETYPE kPassRenderStates[] = { D3DRS_MULTISAMPLEANTIALIAS };
-static const core::PassStateDesc kPassState = { 7, 32, kPassRenderStates, 1 };
+static const core::PassStateDesc kPassState = { 8, 32, kPassRenderStates, 1 };
 static IDirect3DVertexShader9* g_vs;
 static IDirect3DPixelShader9 *g_psMarch, *g_psBlur, *g_psMask, *g_psRadial, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -387,6 +416,7 @@ static void ReleaseTargets()
 		g_fog[i].Release();
 		g_shaft[i].Release();
 	}
+	g_fogZ.Release();
 	g_state.Release();
 	g_w = g_h = 0;
 }
@@ -406,9 +436,9 @@ static bool Retry(const char* what, HRESULT hr)
 	return false;
 }
 
-static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, core::RenderTarget& t)
+static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, core::RenderTarget& t, D3DFORMAT fmt = D3DFMT_A16B16G16R16F)
 {
-	HRESULT hr = t.Create(dev, w, h, D3DFMT_A16B16G16R16F);
+	HRESULT hr = t.Create(dev, w, h, fmt);
 	if (FAILED(hr))
 		return Retry("could not create its render targets", hr);
 	dev->ColorFill(t.surf, NULL, 0); // nothing undefined (NaN) is ever sampled
@@ -454,6 +484,8 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	for (int i = 0; i < 2; i++)
 		if (!MakeTarget(dev, lw, lh, g_fog[i]) || !MakeTarget(dev, sw, sh, g_shaft[i]))
 			return false;
+	if (!MakeTarget(dev, lw, lh, g_fogZ, D3DFMT_G16R16F)) // (half floats: filterable on every GPU, R32F isn't)
+		return false;
 	HRESULT hr = g_state.Create(dev, kPassState);
 	if (FAILED(hr))
 		return Retry("could not create a state block", hr);
@@ -487,6 +519,12 @@ enum
 static volatile LONG g_noiseJob = NOISE_IDLE;
 static std::vector<std::vector<uint8_t>>* g_noiseData; // the worker's result (owned by whoever holds it)
 static double g_noiseShownAt = -1.0; // NoiseClock() when the volume was first used (for the fade in)
+// How far the wind has carried the noise (metres): added up from frame to frame, so a new wind speed
+// or direction only changes where it goes from here on. The wind times the time since the start would
+// throw the whole pattern somewhere else at each change.
+static double g_noiseDrift[3];
+static double g_noiseDriftAt = -1.0;       // NoiseClock() at the last step (-1: none yet)
+static const double kMaxDriftStep = 0.25;  // seconds: a longer gap (a pause, a load, the fog switched off) counts as this
 
 static void MakeNoiseData()
 {
@@ -746,6 +784,8 @@ void Vol_BeforeDraw(IDirect3DDevice9* dev)
 		g_passDraws++;
 		if (!FrameComplete())
 			CaptureFromDraw(dev);
+		else if (!g_frame.cloud && g_cloudShaders)
+			LookForClouds(dev);
 		return;
 	}
 	if (g_phase != BETWEEN || core::Scene().rt0 != g_scene)
@@ -910,6 +950,7 @@ static void Apply(IDirect3DDevice9* dev)
 	Sampler(dev, 3, D3DTEXF_POINT, D3DTADDRESS_CLAMP);  // fog
 	Sampler(dev, 4, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP); // scene colour
 	Sampler(dev, 5, D3DTEXF_LINEAR, D3DTADDRESS_BORDER); // shafts
+	Sampler(dev, 7, D3DTEXF_POINT, D3DTADDRESS_CLAMP);  // the fog's depth
 	for (DWORD i = 0; i < 8; i++)
 		dev->SetTexture(i, nullptr);
 
@@ -962,16 +1003,19 @@ static void Apply(IDirect3DDevice9* dev)
 	}
 	if (noise)
 	{
-		// uvw = (P - wind x time) / cube size, as the noise at the camera plus the ray's offset from it:
-		// the large world coordinates and the ever-growing time are wrapped here in double precision,
+		// uvw = (P - drift) / cube size, as the noise at the camera plus the ray's offset from it: the
+		// large world coordinates and the ever-growing drift are wrapped here in double precision,
 		// so the shader only adds small numbers.
 		const double tile = kNoiseTile * g_set.noiseSize, time = NoiseClock(), dirRad = g_set.windDirection * (3.14159265358979 / 180.0);
 		// The noise also rises slowly (a quarter of the wind speed), so it changes shape as it drifts
 		// instead of sliding past like a picture.
 		const double wind[3] = { cos(dirRad) * g_set.windSpeed, sin(dirRad) * g_set.windSpeed, 0.25 * g_set.windSpeed };
+		const double gap = g_noiseDriftAt < 0.0 ? 0.0 : time - g_noiseDriftAt, dt = gap < kMaxDriftStep ? gap : kMaxDriftStep;
+		g_noiseDriftAt = time;
 		for (int k = 0; k < 3; k++)
 		{
-			const double u = (C.eye[k] - wind[k] * time) / tile;
+			g_noiseDrift[k] += wind[k] * dt;
+			const double u = (C.eye[k] - g_noiseDrift[k]) / tile;
 			c[30][k] = (float)(u - floor(u));
 		}
 		// Fades in over a second the first time it's used (the fog ran without it while it was made).
@@ -1013,13 +1057,16 @@ static void Apply(IDirect3DDevice9* dev)
 		if (noise)
 		{
 			Sampler(dev, 6, D3DTEXF_LINEAR, D3DTADDRESS_WRAP);
-			dev->SetSamplerState(6, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+			dev->SetSamplerState(6, D3DSAMP_MIPFILTER, D3DTEXF_POINT); // the shader dithers the level
 			dev->SetSamplerState(6, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
 			dev->SetTexture(6, g_noise);
 		}
 		core::SetTarget(dev, g_fog[0].surf, g_lw, g_lh);
+		D.SetRenderTarget(dev, 1, g_fogZ.surf);
 		D.SetPixelShader(dev, g_psMarch);
 		core::DrawFullscreen(dev);
+		D.SetRenderTarget(dev, 1, nullptr);
+		dev->SetTexture(7, g_fogZ.tex);
 		dev->SetTexture(1, nullptr);
 		dev->SetTexture(2, nullptr);
 		dev->SetTexture(6, nullptr);
@@ -1058,6 +1105,8 @@ static void Apply(IDirect3DDevice9* dev)
 	// Composite: scene = scene * transmittance + scattered light + shafts (colour channels only).
 	core::SetTarget(dev, g_scene, g_w, g_h);
 	dev->SetTexture(3, g_fog[0].tex);
+	Sampler(dev, 3, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP);
+	Sampler(dev, 7, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP);
 	dev->SetTexture(5, g_shaft[0].tex);
 	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
 	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);

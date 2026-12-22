@@ -69,6 +69,25 @@ void BuildTiles(float waveSize, float windDeg, Tile& a, Tile& b);
 // A wave's phase at `time` (seconds of wave time), in [0, 2 pi).
 float WavePhase(const Wave& w, double time);
 
+// The waves' time: real time times the wave speed, added up from frame to frame, so a new speed (the
+// menu, another location's) only changes how fast the waves run from here on. Real time since the
+// start times the speed would move every wave to another phase at each change. A long gap (a pause,
+// a load, no water in view, the water switched off) counts as kMaxStep: the waves go on from where
+// they were.
+struct WaveClock
+{
+	static constexpr double kMaxStep = 0.25; // seconds
+	double time = 0;  // seconds of wave time
+	double last = -1; // `now` at the last call (-1: none yet)
+	double Advance(double now, double speed)
+	{
+		const double dt = last < 0 ? 0.0 : now - last;
+		last = now;
+		time += (dt < 0 ? 0.0 : dt > kMaxStep ? kMaxStep : dt) * speed;
+		return time;
+	}
+};
+
 // What PS_Waves draws into mip level `level` of a tile at `time`: its c0 (c_WaveParams) and per wave
 // (kx, ky, amplitude, phase). The levels aren't made by shrinking the one above (StretchRect): each is
 // drawn from the waves themselves, every wave's amplitude times how much of it a Gaussian over the

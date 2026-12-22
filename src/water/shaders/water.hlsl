@@ -295,10 +295,11 @@ float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph, float jit)
 	float3 Q = Pv + Rv * tEnd;
 	float iz0 = 1.0 / -Pv.z, iz1 = 1.0 / -Q.z;
 	float2 uv0 = Pv.xy * Ph * iz0 + 0.5, uv1 = Q.xy * Ph * iz1 + 0.5; // Ph: see Water()
-	// Clipped where the line leaves the screen.
+	// Clipped where the line leaves the screen: the way to the edge it heads for over its speed that
+	// way. Both are positive, so a line that hardly moves along an axis (calm water, a level camera)
+	// never leaves that way, whichever sign the rounding gives it.
 	float2 d = uv1 - uv0;
-	float2 dSafe = abs(d) > 1e-6 ? d : 1e-6;
-	float2 sExit = ((d >= 0 ? 1.0 : 0.0) - uv0) / dSafe;
+	float2 sExit = (d >= 0 ? 1.0 - uv0 : uv0) / max(abs(d), 1e-6);
 	float sEnd = saturate(min(sExit.x, sExit.y));
 	float sPrev = 0.0, sHit = -1.0, zPrev = -Pv.z;
 	[loop] for (int k = 1; k <= SSR_STEPS; k++)
@@ -310,8 +311,9 @@ float4 TraceSsr(float3 Pv, float3 Rv, float2 Ph, float jit)
 #endif
 		float zr = 1.0 / lerp(iz0, iz1, sk);
 		float zs = SceneViewZ(lerp(uv0, uv1, sk));
-		float thick = c_Ssr.z + c_Ssr.w * zr + (zr - zPrev);
-		if (zr > zs && zr - zs < thick)
+		// The step's depths, zPrev to zr, reach into the surface's zs to zs + thickness. (For a ray
+		// coming back towards the camera zr is the nearer end.)
+		if (zr > zs && min(zr, zPrev) - zs < c_Ssr.z + c_Ssr.w * zr)
 		{
 			sHit = sk;
 			break;

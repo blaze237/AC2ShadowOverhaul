@@ -40,6 +40,8 @@ static volatile float g_radius = 1.0f, g_strength = 0.5f, g_csLength = 0.5f, g_c
 static volatile int g_view = 0;
 
 bool AO_Enabled() { return g_enabled; }
+bool AO_Configured() { return g_aoConfigured; }
+bool CS_Configured() { return g_csConfigured; }
 bool AO_Outputs() { return g_enabled || g_ssgiConfigured; }
 void AO_NoteSsgi(bool configured) { g_ssgiConfigured = configured; }
 bool AO_ShadingNormals() { return g_normalsOn; }
@@ -107,6 +109,7 @@ static const core::DeviceFns& D = core::Orig();
 static core::RenderTarget g_indirect, g_sun; // full size: the opaque pass's indirect and sun light
 static core::RenderTarget g_ao[2];           // half size: r = AO, g = view z, b = contact shadow
 static UINT g_w, g_h, g_hw, g_hh;
+static bool g_removed = false; // AO took light off this frame's scene colour (AO_PutBack can add it again)
 static core::PassState g_state;
 // What the passes set (Composite, and the geometry prep's c0-c6 and samplers 0-2): samplers 0-3, c0-c8.
 static const core::PassStateDesc kPassState = { 4, 9 };
@@ -125,6 +128,7 @@ static void ReleaseTargets()
 		g_ao[i].Release();
 	g_state.Release();
 	g_w = g_h = 0;
+	g_removed = false;
 }
 
 static void Fail(const char* what, HRESULT hr)
@@ -401,7 +405,7 @@ bool AO_BeforePresent(IDirect3DDevice9* dev)
 				D.SetRenderTarget(dev, i, nullptr);
 		g_inPass = false;
 	}
-	g_done = g_cleared = g_pending = false;
+	g_done = g_cleared = g_pending = g_removed = false;
 	g_camOk = false;
 	g_passDraws = 0;
 	return applied;
@@ -500,6 +504,7 @@ static void Composite(IDirect3DDevice9* dev)
 	// GTAO -> ao[0]; blur across -> ao[1]; blur down -> ao[0]
 	D.SetTexture(dev, 0, depthTex);
 	D.SetTexture(dev, 1, geo);
+	D.SetTexture(dev, 2, core::Geo_CurrentZ());
 	core::SetTarget(dev, g_ao[0].surf, g_hw, g_hh);
 	D.SetPixelShader(dev, g_psGtao);
 	core::DrawFullscreen(dev);
@@ -516,6 +521,7 @@ static void Composite(IDirect3DDevice9* dev)
 	// Composite: scene colour -= (1 - AO) x indirect + (1 - contact) x sun (colour channels only).
 	core::SetTarget(dev, g_colourSurf, g_w, g_h);
 	D.SetTexture(dev, 1, g_ao[0].tex);
+	core::SetSamplerClamp(dev, 1, D3DTEXF_LINEAR);
 	D.SetTexture(dev, 2, g_useIndirect ? g_indirect.tex : nullptr);
 	D.SetTexture(dev, 3, g_useSun ? g_sun.tex : nullptr);
 	if (g_view == 0)
@@ -528,6 +534,7 @@ static void Composite(IDirect3DDevice9* dev)
 	}
 	D.SetPixelShader(dev, g_psComposite);
 	core::DrawFullscreen(dev);
+	g_removed = g_view == 0 && aoStrength > 0.0f && g_useIndirect;
 
 	core::GpuTimer_End(core::GT_AO);
 	g_state.Restore(dev);
@@ -539,4 +546,37 @@ static void Composite(IDirect3DDevice9* dev)
 		first = false;
 		LogInfo("Ambient occlusion: first frame applied.");
 	}
+}
+
+// The composite once more, adding instead of subtracting. Its inputs (the AO, the indirect light, the
+// z/w target) stay as they are until the next frame's opaque pass.
+void AO_PutBack(IDirect3DDevice9* dev, IDirect3DSurface9* copy, IDirect3DSurface9* scene)
+{
+	if (!g_removed || scene != g_colourSurf || !g_state.Ready())
+		return;
+	IDirect3DTexture9* depthTex = nullptr;
+	if (FAILED(g_depthSurf->GetContainer(core::kIID_Texture9, (void**)&depthTex)) || !depthTex)
+		return;
+	g_state.Save(dev);
+	g_state.BeginPasses(dev, g_decl, g_vsFull);
+	for (DWORD s = 0; s < 4; s++)
+		core::SetSamplerClamp(dev, s, D3DTEXF_POINT);
+	dev->SetPixelShaderConstantF(0, &g_lastConsts[0][0], 8);
+	const float targets[4] = { 1.0f, 0.0f, 0, 0 }; // the indirect light only: the contact shadows stay
+	dev->SetPixelShaderConstantF(8, targets, 1);
+	core::SetTarget(dev, copy, g_w, g_h);
+	D.SetTexture(dev, 0, depthTex);
+	D.SetTexture(dev, 1, g_ao[0].tex);
+	core::SetSamplerClamp(dev, 1, D3DTEXF_LINEAR);
+	D.SetTexture(dev, 2, g_indirect.tex);
+	D.SetTexture(dev, 3, nullptr);
+	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+	dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+	D.SetPixelShader(dev, g_psComposite);
+	core::DrawFullscreen(dev);
+	g_state.Restore(dev);
+	depthTex->Release();
 }

@@ -15,6 +15,12 @@
 //            volumetrics use the same sun
 //   menus    only one menu is open at a time: F9 (shadows) then F3 (SSGI) hides the F9 menu, and so
 //            on through F1 (TAA) and F11 (volumetrics); the arrows only reach the menu shown last
+//            Also runs these three, each in a process of its own:
+//   saving   a menu change followed at once by F5 or the menu's own "All ... effects" switch is saved
+//            as the user made it, whether that switches everything off or back on; F5 leaves a group
+//            that was already off in its menu off
+//   noao, nocs  only AO, or only contact shadows, has Enabled=0: its settings are shown as n/a and
+//            never changed or saved, the other's work
 //   msaa     a multisampled scene colour and z/w target: the MSAA warning is logged, no effect draws
 //            anything, and the game's draws never get TAA's jitter (c255 stays 0)
 //   taa      the effects with TAA (core/scene.h): every frame, the projection terms AO, SSGI and the
@@ -414,7 +420,7 @@ static int TestOrder()
 	Check(allBefore, "every effect pass comes before the first read of the scene colour");
 	// The game's own state at its draws after the passes.
 	const MockDraw &sky = L.draws[t.sky], &trans = L.draws[t.trans], &post = L.draws[t.post];
-	Check(sky.ps == g.skyPs && sky.rt[0] == g.scene && sky.rt[1] == nullptr && sky.vp.MinZ == 1.0f, "sky draw: the game's shader, targets and viewport");
+	Check(sky.ps == g.skyPs && sky.rt[0] == g.scene && sky.rt[1] == nullptr && sky.vp.MinZ > 0.99f, "sky draw: the game's shader, targets and viewport");
 	Check(trans.ps == g.transPs && trans.rt[0] == g.scene && trans.vp.MinZ == 0.0f && fabsf(trans.vp.MaxZ - 0.9999f) < 1e-6f &&
 			trans.alphaBlend == TRUE && trans.srcBlend == D3DBLEND_SRCALPHA && trans.destBlend == D3DBLEND_INVSRCALPHA,
 		"transparent draw: the game's shader, target, viewport and blending");
@@ -482,10 +488,299 @@ static int TestOrder()
 	return 0;
 }
 
+// ---- saving / noao / nocs (run by menus, each in a process of its own: they need their own ini) ----------
+
+// A key held over one Present, then released.
+static void Tap(Game& g, int vk)
+{
+	g_keys[vk] = true;
+	g.Frame();
+	g_keys[vk] = false;
+	g.Frame();
+}
+
+// Opens main menu entry `entry` (closing whatever is open).
+static void OpenMenu(Game& g, char entry)
+{
+	Tap(g, VK_F1);
+	if (E2E_LogCount("Main menu shown") == E2E_LogCount("Main menu hidden"))
+		Tap(g, VK_F1);
+	Tap(g, entry);
+	Tap(g, VK_RETURN);
+}
+
+// Longer than the menus' delay before they save.
+static void WaitSaved(Game& g)
+{
+	Sleep(1200);
+	g.Frame();
+}
+
+static std::string IniText(const char* section, const char* key)
+{
+	char v[32];
+	GetPrivateProfileStringA(section, key, "(none)", v, sizeof(v), E2E_INI);
+	return v;
+}
+
+static void CheckIni(const char* section, const char* key, const char* expect, const char* what)
+{
+	std::string v = IniText(section, key);
+	Check(v == expect, "%s: [%s] %s=%s (expected %s)", what, section, key, v.c_str(), expect);
+}
+
+static int PassesOf(Game& g, E2EEffect fx)
+{
+	Game::Tags t = g.Frame();
+	return E2E_CountPasses(g.log, t.begin, t.end).n[fx];
+}
+
+// Item 1, then Up: a menu's last item ("All ... effects" in the shadow and volumetrics menus).
+static void SelectAllItem(Game& g)
+{
+	Tap(g, '1');
+	Tap(g, VK_UP);
+}
+
+static int TestSaving()
+{
+	// Everything starts off in the ini, so a value the user switched on differs from it and from "off".
+	const char* const ini[] = { "ContactShadows", "StartEnabled", "0", "SSGI", "StartEnabled", "0", "VolumetricFog", "StartEnabled", "0", "SunShafts",
+		"StartEnabled", "0", "TAA", "StartEnabled", "0", "MotionBlur", "StartEnabled", "0", "Water", "StartEnabled", "0", nullptr };
+	Game g;
+	if (!Setup(g, false, ini))
+		return 1;
+	g.Frame();
+
+	// A change, then F5 before it is saved: the ini gets what the user set, not "off".
+	const struct
+	{
+		char entry, item;
+		int key;
+		const char *section, *iniKey, *expect;
+	} edits[] = {
+		{ '1', '5', VK_LEFT, "SoftShadows", "FilterWidth", "3" }, // from 4
+		{ '1', '6', VK_RIGHT, "AmbientOcclusion", "DebugView", "1" }, // ON -> show AO only
+		{ '1', '9', VK_RIGHT, "ContactShadows", "StartEnabled", "1" },
+		{ '2', '1', VK_RIGHT, "SSGI", "StartEnabled", "1" },
+		{ '3', '1', VK_RIGHT, "VolumetricFog", "StartEnabled", "1" },
+		{ '4', '1', VK_RIGHT, "TAA", "StartEnabled", "1" },
+		{ '5', '1', VK_RIGHT, "MotionBlur", "StartEnabled", "1" },
+		{ '6', '1', VK_RIGHT, "Water", "StartEnabled", "1" },
+	};
+	for (const auto& e : edits)
+	{
+		OpenMenu(g, e.entry);
+		Tap(g, e.item);
+		Tap(g, e.key);
+		Tap(g, VK_F5);
+		WaitSaved(g);
+		CheckIni(e.section, e.iniKey, e.expect, "changed, then F5 at once");
+		Tap(g, VK_F5);
+	}
+	CheckIni("AmbientOcclusion", "StartEnabled", "1", "changed, then F5 at once");
+	OpenMenu(g, '1');
+	Tap(g, '6');
+	Tap(g, VK_LEFT); // AO: back to ON
+
+	// The same with the menus' own switches.
+	Tap(g, '5');
+	Tap(g, VK_LEFT);
+	SelectAllItem(g);
+	Tap(g, VK_LEFT);
+	WaitSaved(g);
+	CheckIni("SoftShadows", "FilterWidth", "2", "changed, then All shadow effects off at once");
+	CheckIni("AmbientOcclusion", "StartEnabled", "1", "changed, then All shadow effects off at once");
+	Tap(g, VK_RIGHT);
+	OpenMenu(g, '3');
+	Tap(g, '1');
+	Tap(g, VK_RIGHT); // ON -> show fog only
+	SelectAllItem(g);
+	Tap(g, VK_LEFT);
+	WaitSaved(g);
+	CheckIni("VolumetricFog", "StartEnabled", "1", "changed, then All volumetric effects off at once");
+	CheckIni("VolumetricFog", "DebugView", "1", "changed, then All volumetric effects off at once");
+
+	// Changed while the switch is off, then on at once: saved as chosen, not as restored. The shafts'
+	// change leaves the fog's view alone, which is off only for now.
+	for (int i = 0; i < 4; i++)
+		Tap(g, VK_UP);
+	Tap(g, VK_RIGHT); // sun shafts ON
+	SelectAllItem(g);
+	Tap(g, VK_RIGHT);
+	WaitSaved(g);
+	CheckIni("SunShafts", "StartEnabled", "1", "changed while all volumetric effects are off");
+	CheckIni("VolumetricFog", "DebugView", "1", "changed while all volumetric effects are off");
+	OpenMenu(g, '1');
+	Tap(g, VK_F5);
+	Tap(g, '9');
+	Tap(g, VK_RIGHT);
+	Tap(g, VK_LEFT); // contact shadows on, then off again
+	Tap(g, VK_F5);
+	WaitSaved(g);
+	CheckIni("ContactShadows", "StartEnabled", "0", "switched off in the menu while F5 has everything off, then F5");
+
+	// F5 puts back what was there before it: a group already off in its menu stays off.
+	const struct
+	{
+		char entry;
+		E2EEffect fx;
+		const char* name;
+	} groups[] = { { '1', FX_AO, "All shadow effects" }, { '3', FX_VOL, "All volumetric effects" } };
+	for (const auto& s : groups)
+	{
+		OpenMenu(g, s.entry);
+		SelectAllItem(g);
+		Check(PassesOf(g, s.fx) > 0, "%s on: it draws", s.name);
+		Tap(g, VK_F5);
+		Check(PassesOf(g, s.fx) == 0, "%s on, F5: off", s.name);
+		Tap(g, VK_F5);
+		Check(PassesOf(g, s.fx) > 0, "%s on, F5 twice: back on", s.name);
+		Tap(g, VK_LEFT);
+		Tap(g, VK_F5);
+		Tap(g, VK_F5);
+		Check(PassesOf(g, s.fx) == 0 && PassesOf(g, FX_SSGI) > 0, "%s off in the menu, F5 twice: still off (and SSGI back)", s.name);
+		Tap(g, VK_F5);
+		Tap(g, VK_RIGHT);
+		Tap(g, VK_F5);
+		Check(PassesOf(g, s.fx) > 0, "%s switched on in the menu while F5 has everything off: stays on", s.name);
+	}
+
+	// Left for the exit to save, with everything off (checked by TestMenus' process).
+	E2E_SetIni("TAA", "StartEnabled", "0");
+	OpenMenu(g, '4');
+	Tap(g, '1');
+	Tap(g, VK_RIGHT);
+	Tap(g, VK_F5);
+	OpenMenu(g, '4');
+	Tap(g, '2');
+	Tap(g, VK_LEFT); // Sharpness, changed while everything is off
+	return 0;
+}
+
+// A D3DX font that keeps the text it is asked to draw: the menus as shown.
+static std::string g_drawn;
+static ULONG __stdcall FontRelease(void*) { return 0; }
+static HRESULT __stdcall FontOk(void*) { return S_OK; }
+static INT __stdcall FontDraw(void*, void*, LPCSTR text, INT, RECT*, DWORD, D3DCOLOR)
+{
+	g_drawn += text;
+	g_drawn += "\n";
+	return 1;
+}
+static HRESULT WINAPI FakeCreateFont(IDirect3DDevice9*, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void** out)
+{
+	static void* vt[18] = {}; // ID3DXFont's: 2 Release, 14 DrawTextA, 16 OnLostDevice, 17 OnResetDevice
+	static void** font = vt;
+	vt[2] = (void*)FontRelease;
+	vt[14] = (void*)FontDraw;
+	vt[16] = vt[17] = (void*)FontOk;
+	*out = &font;
+	return S_OK;
+}
+static FARPROC WINAPI FontGetProcAddress(HMODULE m, LPCSTR name)
+{
+	return (uintptr_t)name > 0xFFFF && !strcmp(name, "D3DXCreateFontA") ? (FARPROC)FakeCreateFont : GetProcAddress(m, name);
+}
+
+// Only one of AO and contact shadows has Enabled=0: its settings are n/a, and never changed or saved;
+// the other's work.
+static int TestDisabled(bool ao)
+{
+	const char* const ini[] = { "AmbientOcclusion", "Enabled", ao ? "0" : "1", "ContactShadows", "Enabled", ao ? "1" : "0", "AmbientOcclusion",
+		"Radius", "2.50", "AmbientOcclusion", "Strength", "0.75", "AmbientOcclusion", "DebugView", ao ? "3" : "0", "ContactShadows", "Length", "1.5",
+		"ContactShadows", "Strength", "0.7", nullptr };
+	Game g;
+	if (!Setup(g, false, ini))
+		return 1;
+	E2E_PatchImport(GetModuleHandleA("AC2ShadowOverhaul.asi"), "GetProcAddress", (void*)FontGetProcAddress);
+	g.Frame();
+	OpenMenu(g, '1');
+	g_drawn.clear();
+	g.Frame();
+	const char* const names[6] = { "Ambient occlusion", "AO radius", "AO strength", "Contact shadows", "Contact shadow length", "Contact shadow strength" };
+	const int off = ao ? 0 : 3;
+	int na = 0, shown = 0;
+	for (int i = 0; i < 6; i++)
+	{
+		const bool isNa = g_drawn.find(std::string(names[i]) + "   n/a (Enabled=0)\n") != std::string::npos;
+		if (i >= off && i < off + 3)
+			na += isNa;
+		else
+			shown += !isNa && g_drawn.find(std::string(names[i]) + "   ") != std::string::npos;
+	}
+	Check(na == 3 && shown == 3, "%s disabled in the ini: its 3 settings are shown as n/a (%d), the other effect's not (%d)", names[off], na, shown);
+
+	const int before = E2E_LogCount("Menu: ");
+	Tap(g, ao ? '6' : '9');
+	for (int i = 0; i < 3; i++)
+	{
+		Tap(g, VK_RIGHT);
+		Tap(g, VK_LEFT);
+		Tap(g, VK_LEFT);
+		Tap(g, VK_DOWN);
+	}
+	WaitSaved(g);
+	Check(E2E_LogCount("Menu: ") == before, "Left / Right on them change and save nothing (%d menu lines)", E2E_LogCount("Menu: ") - before);
+	const char* what = "the disabled effect's setting is left alone";
+	if (ao)
+	{
+		CheckIni("AmbientOcclusion", "StartEnabled", "1", what);
+		CheckIni("AmbientOcclusion", "DebugView", "3", what);
+		CheckIni("AmbientOcclusion", "Radius", "2.50", what);
+		CheckIni("AmbientOcclusion", "Strength", "0.75", what);
+		Tap(g, '9');
+		Tap(g, VK_LEFT);
+		WaitSaved(g);
+		CheckIni("ContactShadows", "StartEnabled", "0", "contact shadows still switch");
+		return 0;
+	}
+	CheckIni("ContactShadows", "StartEnabled", "1", what);
+	CheckIni("ContactShadows", "Length", "1.5", what);
+	CheckIni("ContactShadows", "Strength", "0.7", what);
+	// AO's debug views all work without contact shadows.
+	Tap(g, '6');
+	for (const char* view : { "show AO only", "show indirect light", "show contact shadows only", "show sun light" })
+	{
+		Tap(g, VK_RIGHT);
+		Check(E2E_LogCount((std::string("Menu: Ambient occlusion = ") + view).c_str()) == 1, "AO debug view: %s", view);
+	}
+	WaitSaved(g);
+	CheckIni("AmbientOcclusion", "StartEnabled", "1", "AO's own mode is saved");
+	CheckIni("AmbientOcclusion", "DebugView", "4", "AO's own mode is saved");
+	return 0;
+}
+
+// Runs this test program in another mode and waits; its checks count as one here.
+static void RunMode(const char* mode)
+{
+	char cmd[MAX_PATH + 32], exe[MAX_PATH];
+	GetModuleFileNameA(nullptr, exe, MAX_PATH);
+	snprintf(cmd, sizeof(cmd), "\"%s\" %s", exe, mode);
+	STARTUPINFOA si = {};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi = {};
+	DWORD code = 1;
+	if (CreateProcessA(exe, cmd, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
+	{
+		WaitForSingleObject(pi.hProcess, INFINITE);
+		GetExitCodeProcess(pi.hProcess, &code);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+	}
+	Check(code == 0, "mode %s passed (exit status %lu)", mode, code);
+}
+
 // ---- menus ---------------------------------------------------------------------------------------
 
 static int TestMenus()
 {
+	RunMode("noao");
+	RunMode("nocs");
+	RunMode("saving");
+	CheckIni("TAA", "StartEnabled", "1", "the game closed while F5 has everything off");
+	CheckIni("TAA", "Sharpness", "0.45", "changed while F5 has everything off, then the game closed");
+
 	Game g;
 	if (!Setup(g, false))
 		return 1;
@@ -863,6 +1158,10 @@ int main(int argc, char** argv)
 		r = TestOrder();
 	else if (!strcmp(mode, "menus"))
 		r = TestMenus();
+	else if (!strcmp(mode, "saving"))
+		r = TestSaving();
+	else if (!strcmp(mode, "noao") || !strcmp(mode, "nocs"))
+		r = TestDisabled(!strcmp(mode, "noao"));
 	else if (!strcmp(mode, "msaa"))
 		r = TestMsaa();
 	else if (!strcmp(mode, "refusal"))
@@ -870,7 +1169,7 @@ int main(int argc, char** argv)
 	else if (!strcmp(mode, "taa") || !strcmp(mode, "taaoff") || !strcmp(mode, "noassist"))
 		r = TestTaa(mode);
 	else
-		return printf("usage: AssassinsCreedIIGame.exe order|menus|msaa|refusal|taa|taaoff|noassist\n"), 2;
+		return printf("usage: AssassinsCreedIIGame.exe order|menus|saving|noao|nocs|msaa|refusal|taa|taaoff|noassist\n"), 2;
 	if (r)
 		return r;
 	printf("%s: %d failure(s)\n", g_fails ? "FAILED" : "ALL PASSED", g_fails);

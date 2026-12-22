@@ -53,6 +53,11 @@ struct MockDraw
 	float c255[4]; // vertex shader constant 255 (the TAA jitter)
 	DWORD lodBias0; // sampler 0's mip bias
 	bool up;       // DrawPrimitiveUP
+	// Depth (core/reversez_test.cpp).
+	IDirect3DSurface9* ds;
+	DWORD zEnable, zFunc, depthBias, slopeBias;
+	float c254[4]; // vertex shader constant 254 (the reversed depth's mix)
+	float vsConst[4][4]; // c0-c3
 };
 
 struct MockLog
@@ -64,6 +69,8 @@ struct MockLog
 	// Calls on the mock's surfaces (all of them): how often the plugin inspects a binding.
 	int surfaceGetDescs = 0;
 	int surfaceGetContainers = 0;
+	float lastClearZ = -1; // of the last Clear of a depth buffer
+	IDirect3DSurface9* lastClearDs = nullptr;
 };
 
 typedef MockAoStats*(WINAPI* PFN_MockGetStats)();

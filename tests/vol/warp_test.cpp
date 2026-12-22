@@ -399,29 +399,34 @@ struct Pass
 	std::vector<std::pair<int, UINT>> texSlots;   // our sampler register (s0..s6) -> SM4 texture slot (packed in compatibility mode)
 	UINT cbSize = 0;
 	int noiseSampler = -1; // SM4 sampler slot of s_Noise (the others keep the slots they always had)
+	std::vector<UINT> fogSamplers; // SM4 sampler slots of s_Fog and s_FogZ
+	bool writesZ = false;          // the march: FogZ goes to a second target
 };
 
 static Pass MakePass(const char* entry, const std::string* src = nullptr)
 {
 	Pass p;
+	p.writesZ = !strcmp(entry, "PS_FogMarch");
 	ID3DBlob* code = CompileEntry(entry, "ps_4_0", src ? *src : g_src);
 	if (!code)
 		return p;
 	g_dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &p.ps);
 	ID3D11ShaderReflection* refl = nullptr;
 	g_reflect(code->GetBufferPointer(), code->GetBufferSize(), kIID_Reflection, (void**)&refl);
-	static const char* const kSamplers[7] = { "s_Depth", "s_Shadow", "s_Cloud", "s_Fog", "s_Scene", "s_Shafts", "s_Noise" };
+	static const char* const kSamplers[8] = { "s_Depth", "s_Shadow", "s_Cloud", "s_Fog", "s_Scene", "s_Shafts", "s_Noise", "s_FogZ" };
 	D3D11_SHADER_DESC sdesc = {};
 	if (refl && SUCCEEDED(refl->GetDesc(&sdesc)))
 		for (UINT i = 0; i < sdesc.BoundResources; i++)
 		{
 			D3D11_SHADER_INPUT_BIND_DESC b;
 			refl->GetResourceBindingDesc(i, &b);
-			for (int k = 0; k < 7; k++)
+			for (int k = 0; k < 8; k++)
 				if (b.Type == D3D_SIT_TEXTURE && !strcmp(b.Name, kSamplers[k]))
 					p.texSlots.push_back({ k, b.BindPoint });
 			if (b.Type == D3D_SIT_SAMPLER && !strcmp(b.Name, "s_Noise"))
 				p.noiseSampler = (int)b.BindPoint;
+			if (b.Type == D3D_SIT_SAMPLER && (!strcmp(b.Name, "s_Fog") || !strcmp(b.Name, "s_FogZ")))
+				p.fogSamplers.push_back(b.BindPoint);
 		}
 	ID3D11ShaderReflectionConstantBuffer* cb = refl ? refl->GetConstantBufferByName("$Globals") : nullptr;
 	D3D11_SHADER_BUFFER_DESC bd = {};
@@ -563,8 +568,10 @@ static std::vector<float> ReadBack32(const Tex& t)
 
 static ID3D11VertexShader* g_vs;
 static ID3D11SamplerState* g_samplers[6];
-static ID3D11SamplerState* g_noiseSampler; // linear, mip linear, wrap (the plugin's s6)
+static ID3D11SamplerState* g_noiseSampler; // linear, nearest mip, wrap (the plugin's s6)
 static ID3D11BlendState *g_blendComposite, *g_blendOff;
+
+static Tex g_fogZ; // the march's second target, FogZ (the plugin's s7)
 
 static void Run(Pass& p, const float c[32][4], const Tex& target, ID3D11ShaderResourceView* const srvs[7], bool composite = false)
 {
@@ -574,21 +581,24 @@ static void Run(Pass& p, const float c[32][4], const Tex& target, ID3D11ShaderRe
 			memcpy(&buf[ro.second], c[ro.first], 16);
 	if (p.cb)
 		g_ctx->UpdateSubresource(p.cb, 0, nullptr, buf.data(), 0, 0);
-	ID3D11ShaderResourceView* none[7] = {};
-	g_ctx->PSSetShaderResources(0, 7, none);
-	g_ctx->OMSetRenderTargets(1, &target.rtv, nullptr);
+	ID3D11ShaderResourceView* none[8] = {};
+	g_ctx->PSSetShaderResources(0, 8, none);
+	ID3D11RenderTargetView* rts[2] = { target.rtv, p.writesZ ? g_fogZ.rtv : nullptr };
+	g_ctx->OMSetRenderTargets(p.writesZ ? 2 : 1, rts, nullptr);
 	D3D11_VIEWPORT vp = { 0, 0, (float)target.w, (float)target.h, 0, 1 };
 	g_ctx->RSSetViewports(1, &vp);
 	g_ctx->VSSetShader(g_vs, nullptr, 0);
 	g_ctx->PSSetShader(p.ps, nullptr, 0);
 	g_ctx->PSSetConstantBuffers(0, 1, &p.cb);
-	ID3D11ShaderResourceView* packed[7] = {};
+	ID3D11ShaderResourceView* packed[8] = {};
 	for (auto& ts : p.texSlots)
-		packed[ts.second] = srvs[ts.first];
-	g_ctx->PSSetShaderResources(0, 7, packed);
+		packed[ts.second] = ts.first == 7 ? g_fogZ.srv : srvs[ts.first];
+	g_ctx->PSSetShaderResources(0, 8, packed);
 	g_ctx->PSSetSamplers(0, 6, g_samplers);
 	if (p.noiseSampler >= 0)
 		g_ctx->PSSetSamplers((UINT)p.noiseSampler, 1, &g_noiseSampler);
+	for (UINT s : p.fogSamplers) // bilinear in the composite, as the plugin sets them
+		g_ctx->PSSetSamplers(s, 1, &g_samplers[composite ? 4 : 0]);
 	float bf[4] = {};
 	g_ctx->OMSetBlendState(composite ? g_blendComposite : g_blendOff, bf, 0xFFFFFFFF);
 	g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -931,8 +941,10 @@ static void CheckShortMarch(const Settings& s, const char* view)
 // short - steps by the ray's length, rising rays ending above the fog, stopping once opaque - which
 // changes the march's samples): without TAA nothing may change, not one bit. (Recorded on WARP; a different
 // WARP version could round differently, in which case the shaders of that commit give the new numbers.)
-static const uint64_t kToday[6] = { 0x9CC82BC3EB7FB4A5ull, 0x908E88C941475737ull, 0x347FD6AE8DA82362ull, 0x56E006BA879FB3CDull,
-	0x5D6694122DD5C052ull, 0xCE0C0BA56F4C8371ull };
+// The blurred fog and composite hashes were recorded again (2026-12-22) when FogZ got a target of its own and
+// the composite its single bilinear read; the march gave the same bits.
+static const uint64_t kToday[6] = { 0x9CC82BC3EB7FB4A5ull, 0x27028D51FF8AF7C3ull, 0xEC880D0424AE72F1ull, 0x56E006BA879FB3CDull,
+	0x023867CB9E69D308ull, 0x5472968AC590DEB4ull };
 
 int main(int argc, char** argv)
 {
@@ -1000,7 +1012,7 @@ int main(int argc, char** argv)
 	}
 	{
 		D3D11_SAMPLER_DESC d = {};
-		d.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		d.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 		d.AddressU = d.AddressV = d.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
 		d.MaxLOD = D3D11_FLOAT32_MAX;
 		d.ComparisonFunc = D3D11_COMPARISON_NEVER;
@@ -1055,6 +1067,8 @@ int main(int argc, char** argv)
 	for (int i = 0; i < 2; i++)
 	{
 		g_fogT[i] = MakeTex(LW, LH, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+		if (!i)
+			g_fogZ = MakeTex(LW, LH, DXGI_FORMAT_R16G16_FLOAT, true);
 		g_shaftT[i] = MakeTex(SW, SH, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
 	}
 

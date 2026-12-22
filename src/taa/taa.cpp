@@ -113,11 +113,7 @@ bool Taa_Init()
 	VsLock(); // made here, on the main thread, before the game's loading threads create shaders
 	const char* S = "TAA";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
-	if (!g_enabled)
-	{
-		LogInfo("TAA: off ([TAA] Enabled=0).");
-		return false;
-	}
+	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
 	g_feedback = Clamp(IniFloat(S, "Feedback", 0.95f), 0.0f, 0.98f);
 	g_motionFeedback = Clamp(IniFloat(S, "MotionFeedback", 0.8f), 0.0f, 0.98f);
@@ -135,6 +131,11 @@ bool Taa_Init()
 		g_debugView = 0; // the menu names only views 0-3
 	g_waterResponse = Clamp(IniFloat(S, "WaterResponse", 0.75f), 0.0f, 1.0f);
 	g_assist = IniInt(S, "AssistEffects", 1) != 0;
+	if (!g_enabled)
+	{
+		LogInfo("TAA: off ([TAA] Enabled=0).");
+		return false;
+	}
 	LogInfo("TAA: feedback %.2f (moving %.2f at %.0f px), motion sharpness %.2f, sharpness %.2f (overshoot %.2f), mip bias %.2f, jitter %.2f, clip box %.2f, depth tolerance %.3f, water response %.2f%s%s%s%s.",
 		(double)g_feedback, (double)g_motionFeedback, (double)g_motionPixels, (double)g_motionSharpness, (double)g_sharpness, (double)g_sharpenOvershoot, (double)g_mipBias, (double)g_jitterScale, (double)g_clipGamma,
 		(double)g_depthTolerance, (double)g_waterResponse, g_on ? "" : " (starting off)", g_debugView ? ", debug view on" : "",
@@ -162,13 +163,13 @@ static CRITICAL_SECTION& VsLock()
 	return lock.cs;
 }
 
-bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info)
+bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, unsigned otherParts)
 {
 	std::string reason;
-	bool ok = VsJitter_Rewrite(code, out, info, reason);
+	bool ok = VsJitter_Rewrite(code, out, info, reason, VS_JITTER | otherParts);
 	CRITICAL_SECTION& lock = VsLock();
 	EnterCriticalSection(&lock);
-	if (ok)
+	if (info.jitter)
 		g_vsRewritten++;
 	else
 	{
@@ -597,8 +598,11 @@ void Taa_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfa
 		g_jitterFrame = false;
 		UpdateJitter(dev);
 	}
-	// The other effects run between here and the resolve: tell them TAA resolves this frame.
-	core::Scene_TaaFrame(g_historyValid, g_frame, g_assist);
+	// The other effects run between here and the resolve: tell them TAA resolves this frame. Not while
+	// its targets can't be made (g_retry waiting): nothing would average the noise they vary per frame.
+	// So they are made here, before anyone is told, not at the resolve.
+	if (EnsureResources(dev, w, h))
+		core::Scene_TaaFrame(g_historyValid, g_frame, g_assist);
 }
 
 static void Resolve(IDirect3DDevice9* dev);
@@ -703,6 +707,21 @@ void Taa_OnDeviceDestroyed()
 
 // ---- The passes --------------------------------------------------------------------------------
 
+// The resolve's Gaussian through the 3x3 samples around a pixel (taa.hlsl c_Weights), which sit at
+// (k % 3 - 1, k / 3 - 1) - jitter; normalised.
+static void JitterWeights(float jx, float jy, float w[12])
+{
+	float sum = 0;
+	for (int k = 0; k < 9; k++)
+	{
+		const float dx = (float)(k % 3 - 1) - jx, dy = (float)(k / 3 - 1) - jy;
+		sum += w[k] = expf(-2.29f * (dx * dx + dy * dy));
+	}
+	for (int k = 0; k < 9; k++)
+		w[k] /= sum;
+	w[9] = w[10] = w[11] = 0;
+}
+
 static void Resolve(IDirect3DDevice9* dev)
 {
 	g_resolved = true;
@@ -745,7 +764,7 @@ static void Resolve(IDirect3DDevice9* dev)
 	const float jx = g_jitterFrame ? g_jitterPx[0] : 0.0f, jy = g_jitterFrame ? g_jitterPx[1] : 0.0f;
 	// The water's mask, if the water drew into it this frame (core/scene.h).
 	IDirect3DTexture9* waterMask = core::Scene().waterMask;
-	const float c[12][4] = {
+	float c[15][4] = {
 		{ W, H, 1.0f / W, 1.0f / H },
 		{ jx, jy, valid ? 1.0f : 0.0f, (float)g_debugView },
 		{ reproj[0][0], reproj[0][1], reproj[0][2], reproj[0][3] },
@@ -759,7 +778,8 @@ static void Resolve(IDirect3DDevice9* dev)
 		{ g_waterResponse, waterMask ? 1.0f : 0.0f, 0, 0 },
 		{ g_motionSharpness, g_sharpEdgeHistory ? 1.0f : 0.0f, g_sharpenOvershoot, 0 },
 	};
-	dev->SetPixelShaderConstantF(0, &c[0][0], 12);
+	JitterWeights(jx, jy, c[12]);
+	dev->SetPixelShaderConstantF(0, &c[0][0], 15);
 
 	// Resolve: scene + previous history -> new history.
 	core::SetTarget(dev, g_hist[cur].surf, g_sceneW, g_sceneH);

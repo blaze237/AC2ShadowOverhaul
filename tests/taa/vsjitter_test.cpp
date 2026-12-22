@@ -454,6 +454,76 @@ static void TestShader(const char* name, const DWORD* code, int expect, bool ver
 	}
 }
 
+// The reversed depth's part (c254), with and without the jitter in the same rewrite: z becomes
+// z (1 + c254.y) + w c254.x + c254.z, c254 = 0 changes nothing, and nothing but the position moves.
+// `world`: 1 / 0 = goes through a matrix or not, -1 = either.
+static int g_depthChecked = 0;
+static void TestDepth(const char* name, const DWORD* code, int world, bool expect = true)
+{
+	for (unsigned parts : { (unsigned)VS_DEPTH, (unsigned)(VS_DEPTH | VS_JITTER) })
+	{
+		std::vector<DWORD> out;
+		VsJitterInfo info;
+		std::string reason;
+		const bool ok = VsJitter_Rewrite(code, out, info, reason, parts) && info.depth;
+		CHECK(ok == expect, "%s: depth part %s (%s)", name, ok ? "added" : "missing", reason.c_str());
+		if (!ok)
+			return;
+		CHECK(world < 0 || info.world == (world == 1), "%s: taken for a %s shader", name, info.world ? "world" : "full-screen");
+		CHECK(!info.jitter || (parts & VS_JITTER), "%s: jitter added without being asked for", name);
+		CHECK(!Disassemble(out).empty(), "%s: the depth rewrite doesn't disassemble", name);
+		if (g_dev)
+		{
+			IDirect3DVertexShader9* vs = nullptr;
+			HRESULT hr = g_dev->CreateVertexShader(out.data(), &vs);
+			CHECK(SUCCEEDED(hr), "%s: Direct3D 9 rejected the depth rewrite (0x%08lX)", name, hr);
+			if (vs)
+				vs->Release();
+			g_devChecked++;
+		}
+		for (int trial = 0; trial < 32; trial++)
+		{
+			Machine a, b;
+			for (auto& v : a.v)
+				for (float& f : v)
+					f = Rand(-2, 2);
+			for (auto& c : a.c)
+				for (float& f : c)
+					f = Rand(-1, 1);
+			for (int k = 0; k < 16; k++)
+			{
+				a.b[k] = Rand(0, 1) < 0.5f;
+				a.i[k][0] = (int)Rand(0, 4);
+			}
+			memset(a.c[kJitterReg], 0, 16);
+			// Off, from w alone (as the scene is drawn), w - z (everything else), anything.
+			const float mixes[4][3] = { { 0, 0, 0 }, { -5.6e-5f, -1, 0.1f }, { 1, -2, 0 }, { Rand(-1, 1), Rand(-1, 1), Rand(-1, 1) } };
+			const float* m = mixes[trial % 4];
+			memcpy(a.c[kDepthReg], m, 12);
+			b = a;
+			Interp ia(code, a), ib(out.data(), b);
+			if (!ia.Run() || !ib.Run())
+			{
+				CHECK(false, "%s: interpreter: %s", name, (a.error + b.error).c_str());
+				return;
+			}
+			float* pa = info.posType == 6 ? a.o[info.posReg] : a.rast[0];
+			float* pb = info.posType == 6 ? b.o[info.posReg] : b.rast[0];
+			const int k = trial % 4;
+			const float z = k == 0 ? pa[2] : k == 1 ? pa[3] * m[0] + m[2] : k == 2 ? pa[3] - pa[2] : pa[2] * (1 + m[1]) + pa[3] * m[0] + m[2];
+			bool good = SameFloat(pb[0], pa[0], 0) && SameFloat(pb[1], pa[1], 0) && SameFloat(pb[3], pa[3], 0) &&
+				SameFloat(pb[2], z, k < 2 ? 0 : 1e-6f); // off and from w alone: to the bit
+			for (int o = 0; o < 16; o++)
+				for (int j = 0; j < 4; j++)
+					good = good && ((info.posType == 6 && o == info.posReg) || SameFloat(a.o[o][j], b.o[o][j], 0));
+			CHECK(good, "%s: depth mix %d: z %.9g w %.9g -> %.9g, expected %.9g (or another output changed)", name, k, pa[2], pa[3], pb[2], z);
+			if (!good)
+				return;
+		}
+	}
+	g_depthChecked++;
+}
+
 static std::vector<DWORD> Compile(const char* src, const char* entry, const char* profile)
 {
 	ID3DBlob *code = nullptr, *err = nullptr;
@@ -576,10 +646,10 @@ int main(int argc, char** argv)
 		pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
 		pp.BackBufferFormat = D3DFMT_UNKNOWN;
 		pp.hDeviceWindow = wnd;
-		const D3DDEVTYPE types[] = { D3DDEVTYPE_HAL, D3DDEVTYPE_REF };
+		const D3DDEVTYPE types[] = { D3DDEVTYPE_HAL, D3DDEVTYPE_REF, D3DDEVTYPE_NULLREF }; // the last needs no GPU
 		for (D3DDEVTYPE t : types)
 			if (!g_dev && SUCCEEDED(d3d->CreateDevice(0, t, wnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &g_dev)))
-				printf("Direct3D 9 device (%s) available: rewritten shaders are created on it too.\n", t == D3DDEVTYPE_HAL ? "HAL" : "REF");
+				printf("Direct3D 9 device (%s) available: rewritten shaders are created on it too.\n", t == D3DDEVTYPE_HAL ? "HAL" : t == D3DDEVTYPE_REF ? "REF" : "NULLREF");
 	}
 	if (!g_dev)
 		printf("No Direct3D 9 device on this machine: bytecode checked by disassembly and interpretation only.\n");
@@ -597,6 +667,16 @@ int main(int argc, char** argv)
 	TestShader("Rect2D (vs_2_0)", Compile(kSynthetic, "Rect2D", "vs_2_0").data(), 0, true);
 	TestShader("ColumnMajor (vs_3_0)", Compile(kSynthetic, "ColumnMajor", "vs_3_0").data(), 1, true);
 	TestShader("UsesC255 (vs_3_0)", Compile(kSynthetic, "UsesC255", "vs_3_0").data(), 0, true);
+
+	printf("== the reversed depth's part (c254)\n");
+	for (const char* e : { "Basic", "Branchy", "Skinned", "ColumnMajor", "UsesC255" })
+		TestDepth(e, Compile(kSynthetic, e, "vs_3_0").data(), 1);
+	for (const char* e : { "Fullscreen", "FullscreenOffset", "Rect2D" })
+		TestDepth(e, Compile(kSynthetic, e, "vs_3_0").data(), 0);
+	TestDepth("Basic (vs_2_0)", Compile(kSynthetic, "Basic", "vs_2_0").data(), 1);
+	TestDepth("Subroutine", WithSubroutine().data(), 1);
+	TestDepth("UsesC254", Compile("float4x4 m : register(c0); float4 bad : register(c254); float4 main(float4 p : POSITION) : POSITION { return mul(p, m) + bad; }",
+		"main", "vs_3_0").data(), 1, false);
 
 	// Which shaders need the game's own c255 at their draws (taa.cpp): only the ones that read it.
 	struct
@@ -640,12 +720,14 @@ int main(int argc, char** argv)
 			if (!ok)
 				printf("%-28s left alone: %s\n", fd.cFileName, reason.c_str());
 			TestShader(fd.cFileName, code.data(), -1, false);
+			TestDepth(fd.cFileName, code.data(), -1);
 			real++;
 			rewritten += ok && g_failures == before;
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
 		printf("%d game shaders: %d rewritten and verified\n", real, rewritten);
 	}
+	printf("%d shaders with the reversed depth's part verified\n", g_depthChecked);
 	if (g_dev)
 		printf("%d rewritten shaders accepted by Direct3D 9\n", g_devChecked);
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);

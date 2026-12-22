@@ -56,7 +56,7 @@ struct FxPassthroughScope
 // Startup: reads the ini of every merged effect and their menus. Returns true if any of them
 // needs the device hooks.
 bool Fx_Init();
-void Fx_Flush(); // at exit: saves pending menu changes
+void Fx_Flush(); // at exit and before the all-effects key: saves pending menu changes
 
 void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DWORD behaviourFlags, const D3DPRESENT_PARAMETERS* pp);
 void Fx_OnLostDevice();                                   // before Reset
@@ -80,8 +80,13 @@ void Fx_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps);
 
 // Shaders. RewriteVS returns true with `out` set when the vertex shader should be created from it
-// (TAA jitter). OnCreateVertexShader gets the game's code either way.
-bool Fx_RewriteVS(const DWORD* code, std::vector<DWORD>& out);
+// (TAA jitter, and with `depth` the reversed depth buffer's part; `given` says what it got).
+// OnCreateVertexShader gets the game's code either way.
+struct VsGiven
+{
+	bool depth = false, world = false; // core/reversez.h
+};
+bool Fx_RewriteVS(const DWORD* code, std::vector<DWORD>& out, bool depth, VsGiven& given);
 void Fx_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode);
 // The opaque shaders get the SSGI bounce light (litshader.h; framedump.cpp's CreatePs does the
 // rewrite, AO's and SSGI's parts in one go). NoteGiRewrite logs how that went for one shader.

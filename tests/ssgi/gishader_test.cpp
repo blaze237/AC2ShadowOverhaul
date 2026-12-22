@@ -7,12 +7,21 @@
 //  4. the GI texture is read once, at (Q . c216, Q . c217) / (Q . c218) with Q = (oC1.x, vPos, 1);
 //     with the z/w copy, with coord.z = (Q . c219) / (Q . c218) (1 / the view z the texel should
 //     hold), and its last level is read too and used instead when the texel's alpha isn't that z;
+//     The albedo expected in all of this is not the rewriter's own choice (that would hide a wrong
+//     one, as it did until 2026-12-22, when most shaders took N.L x sun colour x albedo): it is read
+//     from the game's shader, at the instruction found by hand in its disassembly (kAlbedos);
+//  3b. the bounce light must not depend on the sun: with the sun behind the surface (N.L = 0), black,
+//     or changed, the albedo the rewrite reads is the same to the bit and 3. still holds;
+//  3c. for any shader, known or not: the bounce light has the same colour as the shader's own response
+//     to white ambient light (both are albedo x a grey factor);
 //  5. at a silhouette (the filtered z matches neither side, issue #12): with the z/w copy, the texel
 //     at either corner of the filter footprint whose z matches (read at its centre, from the GI
 //     texture's size in c215), the last level only where neither does.
 // Built with WITH_OVERHAUL (tests/run_tests.sh does, with src/softshadows.cpp and src/litshader.cpp):
 //  - the same checks on the soft shadow + AO rewritten shaders (the AO outputs and the bounce light
-//    as two separate rewrites, one on top of the other);
+//    as two separate rewrites, one on top of the other). The plugin never makes them that way: a
+//    shader without the temp registers for two sets of ours on the soft shadows' may refuse the
+//    second, counted at the end, but must take the merged rewrite below;
 //  - the reverse order: the AO output must still be found on our code (and then includes the bounce);
 //  - merged, as the plugin does it (Lit_RewritePS with both parts, on the soft shadow rewrite):
 //    oC0 / oC1 bit-identical to the original with the GI texture black; oC2 = exactly the game's
@@ -49,6 +58,7 @@ static bool Disassemble(const std::vector<DWORD>& code, std::string& text)
 #ifdef WITH_OVERHAUL
 #include "ao.h"
 #include "litshader.h"
+#include "softshadows.h"
 bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& out, std::string& reason);
 #endif
 
@@ -70,6 +80,8 @@ static Inputs RandomInputs()
 			f = floorf(Rand() * 100);
 	for (bool& bb : in.b)
 		bb = Rand() < 0.5f;
+	for (int& rounds : in.i)
+		rounds = (int)(Rand() * 5); // 0-4: the game's omni light loops
 	in.texSeed = (uint32_t)(Rand() * 4e9);
 	return in;
 }
@@ -95,6 +107,85 @@ static bool Same(const Outputs& a, const Outputs& b, bool exact, float& worst)
 	return true;
 }
 
+// The game's diffuse albedo in each shader of the dump, read from the disassemblies by hand: the temp
+// register holding it (.xyz) before the instruction with this number (from 0, the "ps_3_0" line and
+// comments not counted). `ao`: the bounce light also carries the baked vertex AO, v1.x, as those
+// shaders' ambient light does: the sun's side is built in a branch there and can't be followed, so the
+// ambient light's own factor is used.
+struct KnownAlbedo
+{
+	const char* shader;
+	int before, reg;
+	bool ao;
+};
+static const KnownAlbedo kAlbedos[] = {
+	{ "0EA4A4F6", 73, 2, false }, { "17FB9606", 140, 6, false }, { "204AE44E", 63, 0, true }, { "21CFAAA7", 121, 5, false },
+	{ "22AC61C7", 57, 4, true }, { "34164E06", 63, 4, true }, { "35B955F2", 75, 3, true },
+	{ "2EB40375", 131, 4, false }, { "43916A94", 46, 2, true }, { "44484DF3", 124, 5, false }, { "4F9556FA", 78, 2, false },
+	{ "53C1FB49", 117, 3, false }, { "57893359", 139, 7, false }, { "664C4F0A", 136, 7, false }, { "66BAD1F5", 52, 2, true },
+	{ "81DFCBE3", 103, 3, false }, { "95F1E246", 118, 4, false }, { "97FBB7F1", 47, 2, true }, { "A4B1E625", 119, 4, false },
+	{ "A5192FCE", 60, 5, true }, { "A9938F1E", 139, 4, false }, { "B2D4230C", 58, 4, true }, { "B999F94F", 89, 3, false },
+	{ "BBC28052", 116, 4, false }, { "C8879615", 96, 2, false }, { "C88DDBC9", 82, 3, false }, { "CB9D6368", 120, 2, false },
+	{ "326EA771", 44, 2, true }, { "9F334CD4", 39, 0, true }, { "A5EF44E5", 49, 2, true }, { "F2C860BE", 50, 0, true },
+	{ "D0590CEB", 122, 5, false }, { "D130E315", 131, 4, false }, { "E60CE93A", 117, 6, false }, { "EF96BECF", 127, 4, false },
+};
+
+// The shader as the game made it, for what must not come from the rewriter.
+struct Game
+{
+	std::vector<DWORD> code;
+	const KnownAlbedo* known = nullptr;
+	int sunReg = -1, sunCount = 0, cubeReg = -1, cubeCount = 0, lmSampler = -1;
+
+	Game(const std::vector<DWORD>& c, const char* name, const KnownAlbedo* given = nullptr) : code(c), known(given)
+	{
+		for (const KnownAlbedo& k : kAlbedos)
+			if (name && !strncmp(k.shader, name, 8))
+				known = &k;
+		core::ConstantTable vars;
+		core::ReadConstantTable(code.data(), vars);
+		if (const core::ShaderConstant* v = vars.Find("g_ShadowedDirect", core::RS_FLOAT4))
+			sunReg = v->reg, sunCount = v->count;
+		if (const core::ShaderConstant* v = vars.Find("g_AmbientCube", core::RS_FLOAT4))
+			cubeReg = v->reg, cubeCount = v->count;
+		if (const core::ShaderConstant* v = vars.Find("g_WorldLightMapSampler", core::RS_SAMPLER))
+			lmSampler = v->reg;
+	}
+
+	// Sets inj up to add the true albedo x gi at the combine. Without a known one, the rewriter's.
+	bool InjectAlbedo(Inputs& inj, DWORD chosen, size_t chosenAt, std::string& err) const
+	{
+		if (!known)
+		{
+			inj.injectAlb = chosen;
+			inj.captureAt = chosenAt;
+			return true;
+		}
+		Inputs in = inj;
+		in.injectAt = in.captureAt = 0;
+		in.observeBefore = known->before;
+		in.observeReg = known->reg;
+		Outputs o;
+		if (!Run(code, in, o, err))
+			return false;
+		inj.injectGiven = true;
+		for (int k = 0; k < 3; k++)
+			inj.injectValue[k] = o.observed[k] * (known->ao ? in.v[1][0] : 1.0f);
+		return true;
+	}
+
+	// The same inputs under another sun: 0 behind the surface (N.L = 0), 1 black, 2 any other.
+	void ChangeSun(Inputs& in, int how) const
+	{
+		for (int r = sunReg; r >= 0 && r < sunReg + sunCount; r++)
+			for (int k = 0; k < 3; k++)
+				if (how == 2)
+					in.c[r][k] = Rand() * 3 - (r == sunReg + 1 ? 0 : 1.5f);
+				else if (r == sunReg + how)
+					in.c[r][k] = 0;
+	}
+};
+
 struct Result
 {
 	bool rewritten = false, failed = false;
@@ -104,7 +195,7 @@ struct Result
 };
 
 // Checks the GI rewrite of `code` (the game's shader, possibly rewritten by AC2ShadowOverhaul first).
-static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode = nullptr)
+static Result Check(const std::vector<DWORD>& code, const Game& game, std::vector<DWORD>* outCode = nullptr)
 {
 	Result R;
 	std::vector<DWORD> out;
@@ -128,6 +219,7 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		return R;
 	}
 	int trials = 0, blackBad = 0, giBad = 0, uvBad = 0, readsBad = 0, fallbackBad = 0, edgeTrials = 0, edgeBad = 0, stillBad = 0;
+	int sunMoves = 0, sunBad = 0, darkTrials = 0, tintBad = 0, tintTrials = 0;
 	float worst = 0;
 	std::string err;
 	for (int n = 0; n < 400 && trials < 150; n++)
@@ -189,9 +281,7 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		Outputs gotG, expG;
 		Inputs inj = g;
 		inj.injectAt = L.combineAt;
-		inj.injectAlb = L.albedo;
-		inj.captureAt = L.albedoAt;
-		if (!Run(out, g, gotG, err) || !Run(code, inj, expG, err))
+		if (!game.InjectAlbedo(inj, L.albedo, L.albedoAt, err) || !Run(out, g, gotG, err) || !Run(code, inj, expG, err))
 		{
 			R.failed = true;
 			R.text = "interpreter (GI): " + err;
@@ -199,6 +289,70 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 		}
 		if (!Same(expG, gotG, false, worst))
 			giBad++;
+		// 3b. another sun: the same albedo, the same bounce light added.
+		Inputs seen = in;
+		seen.injectAlb = L.albedo;
+		seen.captureAt = L.albedoAt;
+		Outputs before, after;
+		if (!Run(code, seen, before, err))
+			return R.failed = true, R.text = "interpreter (albedo): " + err, R;
+		for (int how = 0; how < 3 && game.sunReg >= 0; how++)
+		{
+			Inputs s = seen, sg = g, si = inj;
+			game.ChangeSun(s, how);
+			memcpy(sg.c, s.c, sizeof(s.c));
+			memcpy(si.c, s.c, sizeof(s.c));
+			Outputs none;
+			if (!Run(code, s, after, err) || !Run(out, sg, gotG, err) || !Run(code, si, expG, err) || !Run(code, s, none, err))
+				return R.failed = true, R.text = "interpreter (another sun): " + err, R;
+			sunMoves += memcmp(before.captured, after.captured, 12) != 0;
+			if (Bad(none.oC[0][0]) || Bad(none.oC[0][1]) || Bad(none.oC[0][2]))
+				continue; // (a power of 0)
+			sunBad += !Same(expG, gotG, false, worst);
+			if (how == 0)
+				for (int k = 0; k < 3; k++)
+					if (fabsf(gotG.oC[0][k] - none.oC[0][k]) > 1e-3f)
+					{
+						darkTrials++; // bounce light seen on a surface facing away from the sun
+						break;
+					}
+		}
+		// 3c. the colour of the bounce light against the shader's own answer to ambient light.
+		if (game.cubeReg >= 0)
+		{
+			Inputs lit = in, bounce = in;
+			lit.lmSampler = game.lmSampler;
+			lit.noLightmapColour = true;
+			for (int r = game.cubeReg; r < game.cubeReg + game.cubeCount; r++)
+				for (int k = 0; k < 4; k++)
+					lit.c[r][k] = k < 3 ? 4.0f : 1.0f;
+			Inputs dark = lit;
+			for (int r = game.cubeReg; r < game.cubeReg + game.cubeCount; r++)
+				memset(dark.c[r], 0, sizeof(dark.c[r]));
+			for (int k = 0; k < 3; k++)
+				bounce.gi[k] = bounce.giCoarse[k] = 4.0f;
+			Outputs ol, od, ob;
+			if (!Run(code, lit, ol, err) || !Run(code, dark, od, err) || !Run(out, bounce, ob, err))
+				return R.failed = true, R.text = "interpreter (ambient): " + err, R;
+			float x[3], y[3], lx = 0, ly = 0; // lx, ly: the largest, with its sign (the random vertex AO's)
+			for (int k = 0; k < 3; k++)
+			{
+				x[k] = ol.oC[0][k] - od.oC[0][k];
+				y[k] = ob.oC[0][k] - b.oC[0][k];
+				lx = fabsf(x[k]) > fabsf(lx) ? x[k] : lx;
+				ly = fabsf(y[k]) > fabsf(ly) ? y[k] : ly;
+			}
+			if (fabsf(lx) > 0.05f && fabsf(ly) > 0.05f) // (not all fog, not a black albedo)
+			{
+				tintTrials++;
+				for (int k = 0; k < 3; k++)
+					if (!(fabsf(x[k] / lx - y[k] / ly) < 2e-3f))
+					{
+						tintBad++;
+						break;
+					}
+			}
+		}
 		// 5. the texel shows another surface: the last level's light instead (with the z/w copy).
 		g.giDepth = 2;
 		if (L.depthExact)
@@ -281,23 +435,28 @@ static Result Check(const std::vector<DWORD>& code, std::vector<DWORD>* outCode 
 	}
 	if (L.edgeTexels && !edgeTrials)
 		edgeBad++;
-	char buf[384];
+	const bool sunUntested = game.sunReg >= 0 && !darkTrials, tintUntested = game.cubeReg >= 0 && !tintTrials;
+	char buf[512];
 	static const char* forms[] = { "sun*albedo + indirect", "ambient*albedo + sun", "sun + indirect" };
-	if (blackBad || giBad || uvBad || readsBad || fallbackBad || edgeBad || stillBad || !trials)
+	if (blackBad || giBad || uvBad || readsBad || fallbackBad || edgeBad || stillBad || sunMoves || sunBad || tintBad || sunUntested || tintUntested || !trials)
 	{
 		R.failed = true;
-		snprintf(buf, sizeof(buf), "FAILED (%d trials: %d changed with black GI, %d wrong with GI (worst %g), %d wrong with the fallback, %d wrong uv, %d bad read counts, %d of %d wrong at a silhouette, %d wrong with the still texel)",
-			trials, blackBad, giBad, worst, fallbackBad, uvBad, readsBad, edgeBad, edgeTrials, stillBad);
+		snprintf(buf, sizeof(buf), "FAILED (%d trials: %d changed with black GI, %d wrong with GI (worst %g), %d wrong with the fallback, %d wrong uv, %d bad read counts, %d of %d wrong at a silhouette, %d wrong with the still texel; "
+			"ALBEDO r%d: moved with the sun %d times, %d wrong under another sun, %d of %d of another colour than the ambient light's%s%s)",
+			trials, blackBad, giBad, worst, fallbackBad, uvBad, readsBad, edgeBad, edgeTrials, stillBad, RegNum(L.albedo), sunMoves, sunBad, tintBad,
+			tintTrials, sunUntested ? ", no bounce at N.L = 0" : "", game.known ? "" : ", NOT KNOWN BY HAND");
 	}
 	else
-		snprintf(buf, sizeof(buf), "bounce light added (%s, albedo r%d%s, z/w %s), %d trials ok (%d at a silhouette)", forms[L.form], RegNum(L.albedo),
-			L.albedoCopied ? " copied early" : "", L.depthExact ? (L.edgeTexels ? "copied, edge texels" : "copied") : "NOT FOUND (rotation-only reprojection)", trials,
-			edgeTrials);
+		snprintf(buf, sizeof(buf), "bounce light added (%s, albedo r%d%s%s, z/w %s), %d trials ok (%d at a silhouette, %d lit at N.L = 0, %d colours)",
+			forms[L.form], RegNum(L.albedo), L.albedoCopied ? " copied early" : "", game.known ? "" : " NOT KNOWN BY HAND", L.depthExact ? (L.edgeTexels ? "copied, edge texels" : "copied") : "NOT FOUND (rotation-only reprojection)", trials,
+			edgeTrials, darkTrials, tintTrials);
 	R.text = buf;
 	return R;
 }
 
 #ifdef WITH_OVERHAUL
+static const char* const kNoTemps = "no free temp register";
+
 // Their AO output on top of our code: must still be found, and oC2 (the indirect light AO darkens)
 // must carry the bounce light: its change with GI = g must equal the colour's change.
 static std::string CheckReverse(const std::vector<DWORD>& giCode, bool expectAo, bool& failed)
@@ -317,6 +476,8 @@ static std::string CheckReverse(const std::vector<DWORD>& giCode, bool expectAo,
 		failed = expectAo;
 		return "their AO rewrite refused: " + why;
 	}
+	if (matched != expectAo && why == kNoTemps)
+		return "their AO has no temps left on ours (separate rewrites only)";
 	if (matched != expectAo)
 	{
 		failed = true;
@@ -365,7 +526,7 @@ static std::string CheckReverse(const std::vector<DWORD>& giCode, bool expectAo,
 }
 
 // Merged, as the plugin creates the shaders: see the top.
-static std::string CheckMerged(const std::vector<DWORD>& code, bool expectAo, bool& failed)
+static std::string CheckMerged(const std::vector<DWORD>& code, const Game& game, bool expectAo, bool& failed)
 {
 	failed = false;
 	std::vector<DWORD> both;
@@ -435,10 +596,19 @@ static std::string CheckMerged(const std::vector<DWORD>& code, bool expectAo, bo
 		g.giDepth = 1;
 		Inputs inj = g;
 		inj.injectAt = LG.combineAt;
-		inj.injectAlb = LG.albedo;
-		inj.captureAt = LG.albedoAt;
+		if (n & 1)
+		{
+			// Half the time with the sun behind the surface, where only the bounce and ambient light it.
+			game.ChangeSun(g, 0);
+			game.ChangeSun(inj, 0);
+			Inputs g0 = g; // (GI black: what oC2 and oC3 are under this sun)
+			memset(g0.gi, 0, sizeof(g0.gi));
+			g0.giDepth = 0;
+			if (!Run(both, g0, b, err))
+				return failed = true, "merged: interpreter: " + err;
+		}
 		Outputs bg, eg;
-		if (!Run(both, g, bg, err) || !Run(code, inj, eg, err))
+		if (!game.InjectAlbedo(inj, LG.albedo, LG.albedoAt, err) || !Run(both, g, bg, err) || !Run(code, inj, eg, err))
 		{
 			failed = true;
 			return "merged: interpreter: " + err;
@@ -467,6 +637,35 @@ static std::string CheckMerged(const std::vector<DWORD>& code, bool expectAo, bo
 }
 #endif
 
+#ifdef WITH_OVERHAUL
+// The shader with r0-r19 all in use from its start to its end: the soft shadow filters take r20-r29
+// and leave the lighting rewrite two temps above them.
+static std::vector<DWORD> Crowded(const std::vector<DWORD>& code)
+{
+	std::vector<Inst> insts;
+	size_t end = 0;
+	int maxTemp;
+	bool constUsed[256];
+	Parse(code.data(), insts, end);
+	RegisterUsage(code.data(), insts, core::ConstantTable(), maxTemp, constUsed);
+	std::vector<DWORD> first, last;
+	for (int n = maxTemp + 1; n < 20; n++)
+	{
+		Emitter{ first }.I(OP_MOV, { Dst(REG_TEMP, n, 0xF), Src(REG_CONST, 128, kIdentity) });
+		Emitter{ last }.I(OP_ADD, { Dst(REG_TEMP, 19, 0xF), Src(REG_TEMP, 19, kIdentity), Src(REG_TEMP, n, kIdentity) });
+	}
+	std::vector<DWORD> v = code;
+	v.insert(v.begin() + end, last.begin(), last.end());
+	for (const Inst& in : insts)
+		if (in.op != OP_COMMENT && in.op != OP_DCL && in.op != OP_DEF && in.op != OP_DEFI && in.op != OP_DEFB)
+		{
+			v.insert(v.begin() + in.pos, first.begin(), first.end());
+			break;
+		}
+	return v;
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	const char* dir = argc > 1 ? argv[1] : "../../re/shaders/dump";
@@ -488,7 +687,7 @@ int main(int argc, char** argv)
 		printf("no .cso files in %s\n", dir);
 		return 1;
 	}
-	int shaders = 0, rewritten = 0, exact = 0, failures = 0;
+	int shaders = 0, rewritten = 0, exact = 0, failures = 0, handChecked = 0, variants = 0, noRooms = 0, crowded = 0;
 	do
 	{
 		char path[MAX_PATH];
@@ -499,7 +698,9 @@ int main(int argc, char** argv)
 		fclose(f);
 		shaders++;
 		std::vector<DWORD> giCode;
-		Result r = Check(code, &giCode);
+		const Game game(code, fd.cFileName);
+		handChecked += game.known != nullptr;
+		Result r = Check(code, game, &giCode);
 		rewritten += r.rewritten;
 		exact += r.rewritten && r.depthExact;
 		bool fail = r.failed;
@@ -520,10 +721,12 @@ int main(int argc, char** argv)
 			ao.push_back(0);
 			base = &ao;
 		}
-		Result r2 = Check(*base);
-		if (r2.rewritten != r.rewritten || r2.failed)
+		Result r2 = Check(*base, game);
+		const bool noRoom = r.rewritten && !r2.rewritten && r2.text.find(kNoTemps) != std::string::npos;
+		noRooms += noRoom;
+		if ((r2.rewritten != r.rewritten && !noRoom) || r2.failed)
 			fail = true;
-		line += " | after theirs: " + (r2.rewritten == r.rewritten ? r2.text : "MATCH DIFFERS: " + r2.text);
+		line += " | after theirs: " + (r2.rewritten == r.rewritten || noRoom ? r2.text : "MATCH DIFFERS: " + r2.text);
 		if (r.rewritten)
 		{
 			bool f3;
@@ -531,14 +734,68 @@ int main(int argc, char** argv)
 			fail |= f3;
 			line += " | theirs after ours: " + rev;
 			bool fm;
-			line += " | " + CheckMerged(soft.empty() ? code : soft, aoMatched, fm);
+			line += " | " + CheckMerged(soft.empty() ? code : soft, game, aoMatched, fm);
 			fail |= fm;
+			// ... and on the contact hardening shadows, which use the most temp registers.
+			std::vector<DWORD> pcss;
+			if (SoftShadows_RewritePcss(code.data(), SoftShadowsPcss(), pcss, why))
+			{
+				pcss.push_back(0);
+				line += " | contact hardening, " + CheckMerged(pcss, game, aoMatched, fm);
+				fail |= fm;
+			}
+			// ... and with few temps left above the shadow filter's: its own, dead by then, are reused.
+			const std::vector<DWORD> full = Crowded(code);
+			for (int hard = 0; hard < 2; hard++)
+				if (hard ? SoftShadows_RewritePcss(full.data(), SoftShadowsPcss(), pcss, why) : SoftShadows_Rewrite(full.data(), 3, pcss, why))
+				{
+					pcss.push_back(0);
+					line += std::string(" | crowded, ") + (hard ? "contact hardening, " : "") + CheckMerged(pcss, game, aoMatched, fm);
+					LitParts both;
+					both.ao = both.gi = true;
+					LitRewriteResult now, before;
+					std::vector<DWORD> lit;
+					Lit_RewritePS(code.data(), both, lit, before);
+					Lit_RewritePS(pcss.data(), both, lit, now);
+					if (now.normal != before.normal)
+						fm = true, line += " NORMAL LOST";
+					fail |= fm;
+					crowded++;
+				}
 		}
 #endif
 		failures += fail;
 		printf("%.8s %s%s\n", fd.cFileName, fail ? "** " : "", line.c_str());
 	} while (FindNextFileA(h, &fd));
 	FindClose(h);
-	printf("\n%d shaders: %d given bounce light (%d with exact depth reprojection), %d with failures\n", shaders, rewritten, exact, failures);
+	printf("\n");
+	for (const Variant& v : Variants(dir))
+	{
+		const KnownAlbedo known = { "", v.before, v.reg, v.ao };
+		Game game(v.code, nullptr, v.reg >= 0 ? &known : nullptr);
+		if (v.reg < 0)
+			game.cubeReg = -1; // its ambient light isn't multiplied by the albedo
+		Result r = Check(v.code, game);
+		bool fail = v.why ? r.rewritten || r.text.find(v.why) == std::string::npos : !r.rewritten || r.failed;
+#ifdef WITH_OVERHAUL
+		if (r.rewritten)
+		{
+			bool fm;
+			r.text += " | " + CheckMerged(v.code, game, true, fm);
+			fail |= fm;
+		}
+#endif
+		failures += fail;
+		variants++;
+		printf("variant (%s) %s%s\n", v.what, fail ? "** " : "", r.text.c_str());
+	}
+#ifdef WITH_OVERHAUL
+	printf("\n%d rewrites with few temps left checked", crowded);
+	failures += crowded == 0;
+#endif
+	if (noRooms)
+		printf("\n(%d too short of temp registers for separate AO and SSGI rewrites on soft shadows; the merged one fits)", noRooms);
+	printf("\n%d shaders: %d given bounce light (%d with exact depth reprojection), %d with the albedo known by hand; %d variants; %d with failures\n", shaders,
+		rewritten, exact, handChecked, variants, failures);
 	return failures ? 3 : 0;
 }

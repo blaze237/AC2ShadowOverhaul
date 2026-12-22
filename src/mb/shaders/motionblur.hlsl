@@ -110,7 +110,21 @@ float4 PS_Prep(VPOS_T vpos : VPOS) : COLOR0
 // 2K reads per tile instead of K x K (at 4K with the longest blur, 4096 one after the other: near
 // shader model 3's limit of executed instructions). Pixels past the screen's edge read the last
 // row or column, as one pass would; equal lengths keep the first found (rows top to bottom, each
-// left to right), so it's the same tile, bit for bit.
+// left to right), so it's the same velocity.
+//
+// z = the spread: no velocity in the tile (then, after PS_NeighborMax, in its neighbourhood) differs
+// from the longest by more than this. Kept as a running bound (Longest): when a longer one takes over,
+// everything seen so far is at most the old spread + the step to the new one away from it. A camera
+// turning gives nearly the same velocity everywhere, and there the gather can do with half the reads.
+
+// Takes v (longest velocity + spread) into best.
+void Longest(inout float3 best, inout float bestLen, float3 v)
+{
+	float l = dot(v.xy, v.xy), step = length(v.xy - best.xy);
+	bool longer = l > bestLen;
+	best = longer ? float3(v.xy, max(best.z + step, v.z)) : float3(best.xy, max(best.z, v.z + step));
+	bestLen = longer ? l : bestLen;
+}
 
 float4 PS_TileMax(VPOS_T vpos : VPOS) : COLOR0
 {
@@ -118,52 +132,47 @@ float4 PS_TileMax(VPOS_T vpos : VPOS) : COLOR0
 	float K = c_Blur.w;
 	float2 dir = c_TileDir.xy;
 	float2 base = t * (1.0 + dir * (K - 1.0)); // the tile's first pixel along dir, t across it
-	float2 best = 0;
-	float bestLen = 0;
-	[loop] for (int i = 0; i < 64; i++)
+	float3 best = Fetch(s_0, (min(base, c_Size.xy - 1.0) + 0.5) * c_TileDir.zw).xyz;
+	float bestLen = dot(best.xy, best.xy);
+	best.z *= dir.y; // the first run reads the prep, whose z is a depth
+	[loop] for (int i = 1; i < 64; i++)
 	{
 		if (i >= K)
 			break;
 		float2 px = min(base + dir * i, c_Size.xy - 1.0);
-		float2 v = Fetch(s_0, (px + 0.5) * c_TileDir.zw).xy;
-		float l = dot(v, v);
-		if (l > bestLen)
-		{
-			bestLen = l;
-			best = v;
-		}
+		float3 v = Fetch(s_0, (px + 0.5) * c_TileDir.zw).xyz;
+		v.z *= dir.y;
+		Longest(best, bestLen, v);
 	}
-	return float4(best, 0, 0);
+	return float4(best, 0);
 }
 
 // s_0 = tile max (point).
 float4 PS_NeighborMax(VPOS_T vpos : VPOS) : COLOR0
 {
 	float2 t = PIXEL(vpos);
-	float2 best = 0;
-	float bestLen = 0;
+	float3 best = Fetch(s_0, (t + 0.5) * c_Tiles.zw).xyz;
+	float bestLen = dot(best.xy, best.xy);
 	[unroll] for (int k = 0; k < 9; k++)
 	{
 		float2 n = clamp(t + float2(k % 3 - 1, k / 3 - 1), 0.0, c_Tiles.xy - 1.0);
-		float2 v = Fetch(s_0, (n + 0.5) * c_Tiles.zw).xy;
-		float l = dot(v, v);
-		if (l > bestLen)
-		{
-			bestLen = l;
-			best = v;
-		}
+		if (k != 4)
+			Longest(best, bestLen, Fetch(s_0, (n + 0.5) * c_Tiles.zw).xyz);
 	}
-	return float4(best, 0, 0);
+	return float4(best, 0);
 }
 
 // ---- Reconstruction ------------------------------------------------------------------------------
 // s_0 = scene colour copy (linear), s_1 = prep (point), s_2 = neighbour max (point).
 // c_Params.x = samples (at most 32), .y = soft depth extent (relative), .z = debug view.
 
-float Cone(float dist, float len) { return saturate(1.0 - dist / max(len, 1e-3)); }
-float Cylinder(float dist, float len) { return 1.0 - smoothstep(0.95 * len, 1.05 * len, dist); }
-// 1 where depth a is in front of (or level with) depth b, fading to 0 when it is further by ext.
-float InFront(float a, float b, float ext) { return saturate(1.0 - (a - b) / ext); }
+// How much of a blur reaches a distance of r times its length, all along it (soft-edged); the gather
+// also uses a cone, 1 - r.
+float Cylinder(float r)
+{
+	float t = saturate(r * 10.0 - 9.5); // 0 at 0.95, 1 at 1.05
+	return 1.0 - t * t * (3.0 - 2.0 * t);
+}
 
 // Velocity: hue = direction, brightness = length (K = full).
 float4 DebugView(float4 colour, float4 prep)
@@ -189,7 +198,8 @@ float4 PS_Reconstruct(VPOS_T vpos : VPOS) : COLOR0
 	// edges, where the neighbourhood's velocity jumps, become a fine dither instead of hard box
 	// outlines (Jimenez 2014).
 	float2 tile = clamp(floor((p + (n - 0.5) * 0.5 * c_Blur.w) / c_Blur.w), 0.0, c_Tiles.xy - 1.0);
-	float2 vMax = Fetch(s_2, (tile + 0.5) * c_Tiles.zw).xy;
+	float3 nmax = Fetch(s_2, (tile + 0.5) * c_Tiles.zw).xyz;
+	float2 vMax = nmax.xy;
 	float4 prep = Fetch(s_1, uv);
 	if (c_Params.z > 0.5)
 		return DebugView(cX, prep);
@@ -203,32 +213,48 @@ float4 PS_Reconstruct(VPOS_T vpos : VPOS) : COLOR0
 	float ext = max(c_Params.y * zX, 0.05);
 	// Shifts the sample positions per pixel so the steps don't band.
 	float j = n.x - 0.5;
-	float S = c_Params.x;
+	// No more samples than the streak has pixels to read: each of the two directions gets every other
+	// sample, over 2 x lenMax pixels, and more would only read the same pixels again. The pixel's own
+	// colour keeps its share of the total.
+	float S = min(c_Params.x, 2.0 * ceil(2.0 * lenMax) + 2.0);
 	// Every other sample follows the pixel's own motion instead of the neighbourhood's (where it has
 	// one): near things and far things streak by their own amounts, and the tiles don't all smear
 	// the same way (Jimenez 2014).
 	float2 vOwn = length(vX) > 0.5 ? vX : vMax;
 
-	float wX = 1.0 / lenX;
+	// Per pixel rather than per sample: 1 / the lengths and the depth extent the weights divide by, and
+	// the steps along the two directions.
+	float rLenX = 1.0 / lenX, rExt = 1.0 / ext;
+	float tStep = 2.0 / (S + 1.0), t = (j + 1.0) * tStep - 1.0;
+	float wX = rLenX * (S / c_Params.x);
+	// Everything around moves alike (by the spread of the neighbourhood, see Longest): no sample's own
+	// velocity or depth would change its weight visibly, so they aren't read (half of the reads).
+	bool alike = nmax.z < 0.5 + 0.15 * lenMax;
 	float3 sum = cX.rgb * wX;
 	float total = wX;
 	[loop] for (int i = 0; i < 32; i++)
 	{
 		if (i >= S)
 			break;
-		float t = lerp(-1.0, 1.0, (i + j + 1.0) / (S + 1.0));
 		float2 dir = frac(i * 0.5) > 0.25 ? vOwn : vMax; // odd samples
 		float2 pxY = clamp(floor(p + dir * t + 0.5), 0.0, c_Size.xy - 1.0);
+		t += tStep;
 		float2 uvY = PixUV(pxY);
-		float4 pY = Fetch(s_1, uvY);
 		float dist = length(pxY - p); // to the pixel read (a sample rounded onto the next pixel is a pixel away)
-		// At least half a pixel, like lenX: the near fade leaves velocities of exactly 0, and the sample
-		// on the pixel itself (dist 0) would make Cylinder's smoothstep 0 / 0. Below half a pixel the
-		// weights are the same either way (dist is 0 or at least 1).
-		float lenY = max(length(pY.xy), 0.5);
-		float f = InFront(pY.z, zX, ext); // Y in front of X: Y's blur reaches X if X is within Y's own motion
-		float b = InFront(zX, pY.z, ext); // Y behind X: X's blur shows Y if Y is within X's motion
-		float w = f * Cone(dist, lenY) + b * Cone(dist, lenX) + Cylinder(dist, lenY) * Cylinder(dist, lenX) * 2.0;
+		float rX = dist * rLenX, coneX = saturate(1.0 - rX), cylX = Cylinder(rX);
+		float w = 2.0 * (coneX + cylX * cylX);
+		[branch] if (!alike)
+		{
+			float4 pY = Fetch(s_1, uvY);
+			// At least half a pixel, like lenX: the near fade leaves velocities of exactly 0, and the sample
+			// on the pixel itself (dist 0) would make this 0 / 0. Below half a pixel the weights are the
+			// same either way (dist is 0 or at least 1).
+			float rY = dist / max(length(pY.xy), 0.5);
+			float dz = (pY.z - zX) * rExt;
+			float f = saturate(1.0 - dz); // Y in front of X: Y's blur reaches X if X is within Y's own motion
+			float b = saturate(1.0 + dz); // Y behind X: X's blur shows Y if Y is within X's motion
+			w = f * saturate(1.0 - rY) + b * coneX + Cylinder(rY) * cylX * 2.0;
+		}
 		sum += Fetch(s_0, uvY).rgb * w;
 		total += w;
 	}

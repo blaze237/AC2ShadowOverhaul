@@ -14,16 +14,19 @@
 //   - the next game draw has the game's state back: its pixel shader (the soft shadow variant the
 //     plugin itself swaps in), its textures on 1-3, its blend state
 //   - a second water draw in the same frame makes no new tiles or copy
+//   - with AO: the light it took off the scene is added back to the water's scene copy (and only there),
+//     without the contact shadows', so no AO shows through the water
 //
 // Usage: AssassinsCreedIIGame.exe <dir with ps_93A7C4A2.cso> [off | menu | all]
 //   (default) the water alone
 //   off       [Water] StartEnabled=0: the game's water shader draws as it was
 //   menu      starts on, F7 opens the water menu, Left switches it off (saved to the ini), Right on
 //             again; then Florence's settings chosen in the menu, a change saved in [Water.Florence]
-//             only, and back to auto (Other: the mock has no game world)
+//             only, and back to auto (Other: the mock has no game world); the waves go on from where
+//             they were over the switch to Florence's faster ones and over a pause
 //   all       every effect on
 #include "e2e_common.h"
-#include "water/waves.h"
+#include "water/waves.cpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dcompiler.h>
@@ -32,6 +35,7 @@
 #include <string>
 #include <vector>
 #include <stdlib.h>
+#include <math.h>
 
 static int g_failures = 0;
 #define CHECK(cond, ...)                    \
@@ -126,6 +130,16 @@ struct Game
 		dev->SetPixelShaderConstantF(0, c[0], 32);
 	}
 
+	// A camera at the origin 2 m up, looking along +y, for the effects that need one (AO).
+	void Camera()
+	{
+		const float n = 0.1f, f = 1779.0f, A = f / (f - n), B = -n * f / (f - n), P00 = 1.317f, P11 = P00 * 16 / 9;
+		const float wvp[16] = { P00, 0, 0, 0, 0, 0, P11, -2 * P11, 0, A, 0, B, 0, 1, 0, 0 };
+		const float world[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+		dev->SetVertexShaderConstantF(0, wvp, 4);
+		dev->SetVertexShaderConstantF(8, world, 4);
+	}
+
 	struct Tags
 	{
 		size_t opaque, water, water2, after, post;
@@ -204,6 +218,8 @@ int main(int argc, char** argv)
 		return 1;
 	E2E_SetIni("Water", "StartEnabled", off ? "0" : "1");
 	E2E_SetIni("Water", "DebugView", "0");
+	if (menu)
+		E2E_SetIni("Water.Florence", "WaveSpeed", "2.00");
 	HMODULE m = E2E_LoadPlugin();
 	printf("loaded AC2ShadowOverhaul.asi: %s\n", m ? "ok" : "FAILED");
 	if (!m)
@@ -315,15 +331,79 @@ int main(int argc, char** argv)
 		CHECK(a.zWrite == TRUE, "%s: the game's depth writes weren't put back", what);
 	};
 
+	// AO's composites up to the water: off the scene, then back onto the water's copy of it.
+	auto checkAo = [&](const Game::Tags& t, const char* what) {
+		MockLog& L = *g.log;
+		int off = 0, back = 0, other = 0;
+		for (size_t i = t.opaque; i < t.after; i++)
+		{
+			const MockDraw& d = L.draws[i];
+			if (!d.psCode || memcmp(d.psCode, kAoCompositePs, sizeof(kAoCompositePs)))
+				continue;
+			IDirect3DTexture9* target = nullptr;
+			d.rt[0]->GetContainer(__uuidof(IDirect3DTexture9), (void**)&target);
+			if (d.rt[0] == g.s2 && d.blendOp == D3DBLENDOP_REVSUBTRACT && !back)
+				off++;
+			else if (target && target == L.draws[t.water].tex[1] && d.alphaBlend && d.srcBlend == D3DBLEND_ONE && d.destBlend == D3DBLEND_ONE &&
+				d.blendOp == D3DBLENDOP_ADD && d.colorWrite == 7 && d.tex[0] == g.t6 && d.psConst[8][0] == 1 && d.psConst[8][1] == 0 && i < t.water)
+				back++;
+			else
+				other++;
+			if (target)
+				target->Release();
+		}
+		CHECK(off == all && back == all && other == 0, "%s: AO taken off the scene %d times, put back on the water's copy %d times, %d other (expected %d, %d, 0)",
+			what, off, back, other, all, all);
+	};
+	if (all)
+		g.Camera();
 	Game::Tags t = g.Frame(false);
 	checkFrame(t, !off, true, "frame 1");
+	checkAo(t, "frame 1");
 	t = g.Frame(true);
 	checkFrame(t, !off, true, "frame 2 (two water draws)");
+	checkAo(t, "frame 2 (two water draws)");
 	if (!off)
 	{
 		CHECK(E2E_LogCount("Water: first water drawn (shader 93A7C4A2)") == 1, "no first-water log line");
 		CHECK(E2E_LogCount("Water: targets created") == 1, "targets created %d times (expected once)", E2E_LogCount("Water: targets created"));
 	}
+
+	// How far the waves ran between two frames: at most `seconds` of their time (the phases of tile A's
+	// first level, c8.w on; the mock logs c0-c31).
+	const int kLoggedWaves = 32 - 8 < water::kWaves ? 32 - 8 : (int)water::kWaves;
+	auto wavesOf = [&](const Game::Tags& t) -> const MockDraw* {
+		for (size_t i = t.opaque; i < t.water; i++)
+			if (E2E_Effect(g.log->draws[i]) == FX_WATER)
+				return &g.log->draws[i];
+		return nullptr;
+	};
+	auto checkWaves = [&](const Game::Tags& from, const Game::Tags& to, double seconds, const char* what) {
+		const MockDraw *a = wavesOf(from), *b = wavesOf(to);
+		CHECK(a && b, "%s: no wave tile drawn", what);
+		if (!a || !b)
+			return;
+		water::Tile ta, tb;
+		water::BuildTiles(1.0f, 45.0f, ta, tb); // the shipped wave size and direction
+		int jumped = 0, still = 0;
+		for (int i = 0; i < kLoggedWaves; i++)
+		{
+			const double kTurn = 6.283185307179586;
+			double d = fmod((double)a->psConst[8 + i][3] - b->psConst[8 + i][3] + kTurn, kTurn);
+			if (d > kTurn - 1e-3)
+				d = 0; // rounding
+			jumped += d > ta.waves[i].omega * seconds + 1e-3;
+			still += d == 0;
+		}
+		CHECK(jumped == 0, "%s: %d of %d waves jumped (more than %.3f s of their time)", what, jumped, kLoggedWaves, seconds);
+		CHECK(still < kLoggedWaves, "%s: the waves stand still", what);
+	};
+	auto now = []() {
+		LARGE_INTEGER f, c;
+		QueryPerformanceFrequency(&f);
+		QueryPerformanceCounter(&c);
+		return (double)c.QuadPart / (double)f.QuadPart;
+	};
 
 	if (menu)
 	{
@@ -360,15 +440,18 @@ int main(int argc, char** argv)
 		frameWith(0);
 		frameWith(VK_RIGHT);
 		frameWith(0);
+		const double t0 = now();
+		const Game::Tags before = frameWith(0);
 		frameWith(VK_RIGHT);
-		frameWith(0);
+		checkWaves(before, frameWith(0), 2.0 * (now() - t0), "switched to Florence's faster waves");
 		CHECK(E2E_LogCount("Water: using the Florence settings (chosen in the menu)") == 1, "the menu didn't switch to Florence's settings");
 		frameWith(VK_DOWN);
 		frameWith(0);
 		frameWith(VK_RIGHT); // wave strength 1.00 -> 1.10
-		frameWith(0);
+		const Game::Tags paused = frameWith(0);
 		Sleep(1300);
 		t = frameWith(0);
+		checkWaves(paused, t, 2.0 * water::WaveClock::kMaxStep, "after a pause");
 		checkFrame(t, true, true, "with Florence's settings");
 		GetPrivateProfileStringA("Water.Florence", "WaveStrength", "?", v, sizeof(v), E2E_INI);
 		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveStrength is %s (expected 1.10)", v);

@@ -90,9 +90,9 @@ int GI_View();           // 0 = normal, 1 = GI light, 2 = raw trace, 3 = normals
 
 enum
 {
-	GI_FORM_SUN_ALBEDO,  // mad lit, sun, albedo, indirect
+	GI_FORM_SUN_ALBEDO,  // mad lit, directLight, shadow, indirect (albedo from the products making up either light)
 	GI_FORM_AMB_PRODUCT, // mad lit, ambient, albedo, sunLight
-	GI_FORM_ADD,         // add lit, sunLight, indirect (albedo from the sun or ambient product earlier)
+	GI_FORM_ADD,         // add lit, sunLight, indirect (albedo as in the first)
 };
 
 // The bounce light alone (Lit_RewritePS in litshader.h does it together with the AO outputs).
@@ -105,7 +105,7 @@ struct GiRewriteLayout
 {
 	int form = -1;
 	size_t combineAt = 0;    // token index (original code) of the combine
-	DWORD albedo = 0;        // source token of the albedo factor, as read by the instruction at albedoAt
+	DWORD albedo = 0;        // source token of the albedo factor, as read by the instruction at albedoAt (.xyz: r, g, b)
 	size_t albedoAt = 0;     // token index (original code): the combine or an earlier ambient / sun product
 	bool albedoCopied = false; // its register changes before the combine, so it is copied at albedoAt
 	bool depthExact = false; // z/w copied from the oC1 code (else reprojection assumes "far away")

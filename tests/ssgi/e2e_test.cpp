@@ -7,7 +7,9 @@
 // passes run once per frame right after the opaque pass and restore the game's state; s13 holds
 // black in the first frame and our GI texture after it, but not outside the scene colour; c216-c218
 // hold the reprojection rows for the camera's move between frames; the SSGI menu (F3) switches,
-// changes and saves settings; a device Reset works.
+// changes and saves settings; a device Reset works; the GI texture's last level starts black, and a
+// frame whose copy into it fails gives no GI. Alone, the menus of the water and motion blur (Enabled=0)
+// still show and step the ini's values, not the defaults.
 //
 // Usage: AssassinsCreedIIGame.exe [all]
 //   (default) SSGI alone: ambient occlusion, contact shadows, volumetrics and TAA Enabled=0 (the
@@ -120,6 +122,55 @@ static UINT TexWidth(IDirect3DBaseTexture9* t)
 	return d.Width;
 }
 
+// ---- The driver's copies and fills -----------------------------------------------------------------
+//
+// Put in the mock device's vtable before the plugin loads, so they are the original functions to it.
+
+static const UINT kLastLevelW = ((W + 1) / 2) >> (GI_LEVELS - 1); // the GI texture's last level
+static bool g_failLastLevel = false;
+static std::vector<IDirect3DSurface9*> g_filled;
+static HRESULT(STDMETHODCALLTYPE* g_stretchRect)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
+static HRESULT(STDMETHODCALLTYPE* g_colorFill)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, D3DCOLOR);
+
+static HRESULT STDMETHODCALLTYPE TestStretchRect(IDirect3DDevice9* dev, IDirect3DSurface9* src, const RECT* sr, IDirect3DSurface9* dst, const RECT* dr,
+	D3DTEXTUREFILTERTYPE filter)
+{
+	D3DSURFACE_DESC d = {};
+	dst->GetDesc(&d);
+	if (g_failLastLevel && d.Width == kLastLevelW)
+		return D3DERR_INVALIDCALL;
+	return g_stretchRect(dev, src, sr, dst, dr, filter);
+}
+
+static HRESULT STDMETHODCALLTYPE TestColorFill(IDirect3DDevice9* dev, IDirect3DSurface9* s, const RECT* r, D3DCOLOR c)
+{
+	if (c == 0)
+		g_filled.push_back(s);
+	return g_colorFill(dev, s, r, c);
+}
+
+static bool PatchMockDevice()
+{
+	typedef IDirect3D9*(WINAPI * PFN_Create9)(UINT);
+	PFN_Create9 create = MockExport<PFN_Create9>("Direct3DCreate9");
+	D3DPRESENT_PARAMETERS pp = {};
+	pp.BackBufferWidth = pp.BackBufferHeight = 16;
+	pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+	IDirect3DDevice9* dev = nullptr;
+	if (!create || FAILED(create(D3D_SDK_VERSION)->CreateDevice(0, D3DDEVTYPE_HAL, nullptr, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev)
+		return false;
+	void** vt = *(void***)dev;
+	DWORD old;
+	VirtualProtect(vt + 34, 2 * sizeof(void*), PAGE_READWRITE, &old);
+	g_stretchRect = (decltype(g_stretchRect))vt[34];
+	g_colorFill = (decltype(g_colorFill))vt[35];
+	vt[34] = (void*)TestStretchRect;
+	vt[35] = (void*)TestColorFill;
+	VirtualProtect(vt + 34, 2 * sizeof(void*), old, &old);
+	return true;
+}
+
 int main(int argc, char** argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -131,6 +182,10 @@ int main(int argc, char** argv)
 		fx = E2EEffects::All();
 	if (!E2E_WriteIni(fx))
 		return 1;
+	E2E_SetIni("Water", "WaveStrength", "2.00"); // disabled when alone: see the end
+	E2E_SetIni("MotionBlur", "Strength", "0.50");
+	if (!PatchMockDevice())
+		return printf("could not patch the mock device\n"), 1;
 	if (!E2E_LoadPlugin())
 		return 1;
 	PFN_MockGetGiStats getStats = MockExport<PFN_MockGetGiStats>("MockGetGiStats");
@@ -302,6 +357,17 @@ int main(int argc, char** argv)
 	printf("frame 2: %s, s13 width %u, reprojection rows off by %.2g (relative)\n", describe(f1).c_str(), f1.opaqueS13, worst);
 	CHECK(passesOk(f1, ours), "frame 2: %s, expected the shared prep once first, SSGI %d, AO %d (before SSGI)", describe(f1).c_str(), ours, ao);
 	CHECK(f1.opaqueS13 == (W + 1) / 2, "frame 2: s13 should be the GI texture, is %u wide", f1.opaqueS13);
+	{
+		IDirect3DSurface9* last = nullptr;
+		for (const MockDraw& d : log->draws)
+			if (const char* name = E2E_PassName(d))
+				if (!strcmp(name, "gi-coarse"))
+					((IDirect3DTexture9*)d.tex[1])->GetSurfaceLevel(GI_LEVELS - 1, &last); // it reads the GI texture's first level
+		bool filled = false;
+		for (IDirect3DSurface9* s : g_filled)
+			filled |= s == last;
+		CHECK(last && filled, "the GI texture's last level wasn't cleared when it was made");
+	}
 	CHECK(f1.shadingNormals, "frame 2: the geometry prep didn't use the opaque pass's shading normals%s", all ? "" : " (SSGI alone)");
 	CHECK(worst < 1e-3f, "frame 2: c216-c218 don't hold the reprojection rows");
 	{
@@ -434,6 +500,34 @@ int main(int argc, char** argv)
 	FrameResult f7 = frame(vp1), f8 = frame(vp1);
 	printf("after Reset: %s, then %s; s13 %u then %u wide\n", describe(f7).c_str(), describe(f8).c_str(), f7.opaqueS13, f8.opaqueS13);
 	CHECK(passesOk(f7, ours) && f7.opaqueS13 == 1 && f8.opaqueS13 == (W + 1) / 2, "after Reset");
+
+	// The copy into the GI texture's last level fails: that frame's GI isn't used, the next good one's is.
+	g_failLastLevel = true;
+	FrameResult f9 = frame(vp1), f10 = frame(vp1); // f9 reads the last good frame's
+	g_failLastLevel = false;
+	FrameResult f11 = frame(vp1), f12 = frame(vp1);
+	printf("last level's copy failing for two frames: s13 %u, %u, %u then %u wide\n", f9.opaqueS13, f10.opaqueS13, f11.opaqueS13, f12.opaqueS13);
+	CHECK(f9.opaqueS13 == (W + 1) / 2 && f10.opaqueS13 == 1 && f11.opaqueS13 == 1 && f12.opaqueS13 == (W + 1) / 2,
+		"GI with an unwritten last level was used, or it didn't come back");
+	CHECK(passesOk(f10, ours) && passesOk(f11, ours), "the passes should go on while the copy fails");
+	CHECK(E2E_LogCount("could not copy the GI texture's last level") == 1, "the failed copy wasn't logged once");
+
+	if (!all)
+	{
+		// Disabled in the ini, an effect's menu still starts from the ini's values.
+		menuKey(VK_F1, "Main menu shown");
+		tap('6'); // Water
+		menuKey(VK_RETURN, "Water menu shown");
+		tap('3');
+		menuKey(VK_RIGHT, "Menu: Wave strength = 2.10");
+		menuKey('0', "Water menu hidden");
+		tap('5'); // Motion blur
+		menuKey(VK_RETURN, "Motion blur menu shown");
+		tap('2');
+		menuKey(VK_RIGHT, "Menu: Strength = 0.60");
+		menuKey('0', "Motion blur menu hidden");
+		menuKey('0', "Main menu hidden");
+	}
 
 	printf(g_fail ? "%d FAILURES\n" : "end-to-end checks passed\n", g_fail);
 	return g_fail ? 1 : 0;

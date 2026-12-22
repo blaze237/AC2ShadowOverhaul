@@ -1,6 +1,7 @@
 // See water.h for the overview, shaders/water.hlsl for the shading.
 #include "water.h"
 #include "common.h"
+#include "ao.h"
 #include "shaders_gen.h"
 #include "core/scene.h"
 #include "core/fxpass.h"
@@ -152,11 +153,7 @@ bool Water_Init()
 {
 	const char* S = "Water";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
-	if (!g_enabled)
-	{
-		LogInfo("Water: off ([Water] Enabled=0).");
-		return false;
-	}
+	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
 	// The shared [Water] keys are every location's base; [Water.<location>] overrides them.
 	WaterSettings base = kDefaults;
 	ReadSettings(S, base);
@@ -168,6 +165,8 @@ bool Water_Init()
 		WaterSettings s = base;
 		ReadSettings(LocationSection(l), s);
 		Store(g_loc[l], s);
+		if (!g_enabled)
+			continue;
 		const WaterSettings& v = g_loc[l];
 		LogInfo("Water, %s: waves size %.2f, strength %.2f, speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
 				"distortion %.2f, glints %.2f, shore foam %.2f, night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, distortion %s%.0f m, reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
@@ -180,6 +179,11 @@ bool Water_Init()
 	}
 	g_set = g_loc[core::LOC_OTHER];
 	g_curLoc = core::LOC_OTHER;
+	if (!g_enabled)
+	{
+		LogInfo("Water: off ([Water] Enabled=0).");
+		return false;
+	}
 	LogInfo("Water: %s%s; %s.", base.on ? "on" : "starting off", base.debugView ? ", debug view on" : "",
 		core::Location_Available() ? "settings follow the location" : "the location can't be detected in this build: the Other settings apply "
 																	   "(another location's can be chosen in the menu)");
@@ -523,6 +527,7 @@ static int g_skipReason = 0;        // why the last water draw was left to the g
 static bool g_firstLogged = false;
 
 static LARGE_INTEGER g_qpf, g_qpc0;
+static WaveClock g_waveClock; // the waves' own time (waves.h)
 
 static void InitClock()
 {
@@ -705,7 +710,7 @@ static void DrawTile(IDirect3DDevice9* dev, core::RenderTarget& rt, const Tile& 
 static void MakeTiles(IDirect3DDevice9* dev)
 {
 	BuildTiles();
-	const double time = Seconds() * g_set.waveSpeed;
+	const double time = g_waveClock.Advance(Seconds(), g_set.waveSpeed);
 	g_passState.Save(dev);
 	g_passState.BeginPasses(dev, g_decl, g_vsFull);
 	dev->SetPixelShader(g_psWaves);
@@ -980,6 +985,8 @@ void Water_BeforeDraw(IDirect3DDevice9* dev)
 	if (copy)
 	{
 		D.StretchRect(dev, S.sceneColour, nullptr, g_copy.surf, nullptr, D3DTEXF_POINT);
+		// Without the AO: on the bed around Ezio's legs it looked like a shadow on the water itself.
+		AO_PutBack(dev, g_copy.surf, S.sceneColour);
 		g_copyValid = true;
 	}
 	if (tiles || copy)

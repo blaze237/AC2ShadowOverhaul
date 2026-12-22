@@ -6,7 +6,8 @@
 //
 // Passes (all full-screen triangles):
 //   PS_FogMarch    fog resolution    ray march camera -> scene through the fog: rgb = light scattered
-//                                    towards the camera, a = transmittance (share of the scene left)
+//                                    towards the camera, a = transmittance (share of the scene left);
+//                                    second output: the view depth each fog pixel stands for (FogZ)
 //   PS_FogBlur     fog resolution    depth-aware blur, once across and once down
 //   PS_ShaftsMask  shafts resolution sky pixels near the sun (by brightness)
 //   PS_ShaftsBlur  shafts resolution radial blur towards the sun, twice (coarse, then fine steps)
@@ -57,10 +58,11 @@ float4 c_Noise2   : register(c31); // noise uvw per metre, log2(noise texels per
 sampler2D s_Depth  : register(s0); // game z/w, R32F, full res (point, clamp)
 sampler2D s_Shadow : register(s1); // game sun shadow atlas, R32F (point, clamp)
 sampler2D s_Cloud  : register(s2); // game cloud shadow texture (linear, wrap)
-sampler2D s_Fog    : register(s3); // fog-res in-scatter + transmittance (point, clamp)
+sampler2D s_Fog    : register(s3); // fog-res in-scatter + transmittance (point, clamp; bilinear in PS_Composite)
 sampler2D s_Scene  : register(s4); // scene colour (linear, clamp)
 sampler2D s_Shafts : register(s5); // shafts-res (linear, border = 0)
-sampler3D s_Noise  : register(s6); // tiling 3D noise, mean 0.5, with mips (linear, mip linear, wrap)
+sampler3D s_Noise  : register(s6); // tiling 3D noise, mean 0.5, with mips (linear, nearest mip, wrap)
+sampler2D s_FogZ   : register(s7); // fog-res FogZ, written by the march (filtered like s_Fog)
 
 // tests/warp_test.cpp runs these shaders on D3D11 (WARP), where the pixel position is the pixel
 // centre (x + 0.5) rather than D3D9's integer VPOS.
@@ -106,7 +108,7 @@ float2 FogToFull(float2 lp)
 	return min(lp * c_Proj2.z + floor(c_Proj2.z * 0.5), c_Full.xy - 1.0);
 }
 
-float LowZ(float2 lp) { return FogZ(FetchD(FogToFull(lp))); }
+float LowZ(float2 lp) { return tex2Dlod(s_FogZ, float4((lp + 0.5) * c_Low.zw, 0, 0)).x; }
 
 float4 FetchFog(float2 lp) { return tex2Dlod(s_Fog, float4((lp + 0.5) * c_Low.zw, 0, 0)); }
 
@@ -147,14 +149,20 @@ float2 SunAndSky(float3 ls)
 		return 1.0;
 	float r = max(abs(ls.x), abs(ls.y));
 	float4 inCascade = step(r, c_RangeMax) * step(c_RangeMin, r);
-	float2 uv = float2(dot(inCascade, c_ScaleX), dot(inCascade, c_ScaleY)) * ls.xy + float2(dot(inCascade, c_OffsetX), dot(inCascade, c_OffsetY));
-	float depth = ls.z * c_ShadowZ.x + c_ShadowZ.y + dot(inCascade, c_Bias);
-	float stored = tex2Dlod(s_Shadow, float4(uv, 0, 0)).x;
-	float lit = stored >= depth ? 1.0 : 0.0;
-	float cover = (depth - stored) * c_Noise2.w; // metres over the point
-	float open = stored >= depth ? 1.0 : max(saturate(cover / kCoverHeight), saturate(2.0 - cover));
 	float fade = saturate((r + c_Fade.x) * c_Fade.y);
-	return dot(inCascade, 1.0) > 0.0 ? lerp(float2(lit, open), 1.0, fade) : 1.0;
+	// Past the cascades, or faded out: open, without reading the atlas (most of a long ray).
+	float2 vis = 1.0;
+	[branch] if (dot(inCascade, 1.0) * (1.0 - fade) > 0.0)
+	{
+		float2 uv = float2(dot(inCascade, c_ScaleX), dot(inCascade, c_ScaleY)) * ls.xy + float2(dot(inCascade, c_OffsetX), dot(inCascade, c_OffsetY));
+		float depth = ls.z * c_ShadowZ.x + c_ShadowZ.y + dot(inCascade, c_Bias);
+		float stored = tex2Dlod(s_Shadow, float4(uv, 0, 0)).x;
+		float lit = stored >= depth ? 1.0 : 0.0;
+		float cover = (depth - stored) * c_Noise2.w; // metres over the point
+		float open = stored >= depth ? 1.0 : max(saturate(cover / kCoverHeight), saturate(2.0 - cover));
+		vis = lerp(float2(lit, open), 1.0, fade);
+	}
+	return vis;
 }
 
 // Henyey-Greenstein phase function scaled so that isotropic scattering (g = 0) is 1.
@@ -164,7 +172,13 @@ float Phase(float cosTheta, float g)
 	return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5);
 }
 
-float4 PS_FogMarch(VPOS_T vposIn : VPOS) : COLOR
+struct March
+{
+	float4 fog : COLOR0;
+	float4 z : COLOR1;
+};
+
+March PS_FogMarch(VPOS_T vposIn : VPOS)
 {
 	float2 lp = PIXEL(vposIn);
 	float2 fp = FogToFull(lp);
@@ -208,9 +222,11 @@ float4 PS_FogMarch(VPOS_T vposIn : VPOS) : COLOR
 		{
 			// Drifting 3D noise: density x (1 - amount .. 1 + amount), the same on average. The mip
 			// level is the step's length in noise texels: detail the step spacing can't resolve is
-			// filtered away (to the mean further out) instead of flickering as the noise drifts.
+			// filtered away (to the mean further out) instead of flickering as the noise drifts. The
+			// nearest level is read (half the cost of blending two), picked at random by the step offset
+			// so that on average it is the blend.
 			float3 uvw = c_Noise.xyz + dir * (t * c_Noise2.x);
-			float n = tex3Dlod(s_Noise, float4(uvw, log2(t1 - t0) + c_Noise2.y)).x;
+			float n = tex3Dlod(s_Noise, float4(uvw, log2(t1 - t0) + c_Noise2.y + jitter - 0.5)).x;
 			density *= 1.0 + c_Noise.w * (n * 2.0 - 1.0);
 		}
 		float2 vis = SunAndSky(ls0 + lsDir * t);
@@ -227,7 +243,10 @@ float4 PS_FogMarch(VPOS_T vposIn : VPOS) : COLOR
 		if (transmittance < 0.01)
 			break;
 	}
-	return float4(scattered, transmittance);
+	March o;
+	o.fog = float4(scattered, transmittance);
+	o.z = FogZ(d);
+	return o;
 }
 
 // ---- Fog blur (separable, depth-aware) ---------------------------------------------------------
@@ -304,33 +323,41 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 		// full-res pixel it was marched through (FogToFull). When none of the 4 is at this pixel's
 		// depth (a thin pole, a gap between rooftops), the one closest in depth is used rather than
 		// the background's fog.
-		float zf = FogZ(FetchD(p));
+		float d = FetchD(p), zf = FogZ(d);
 		float2 lc = (p - floor(c_Proj2.z * 0.5)) / c_Proj2.z;
-		float2 base = floor(lc);
-		float2 f = lc - base;
-		float4 sum = 0;
-		float wsum = 0;
-		float4 nearest = 0;
-		float nearestDz = 1e30;
-		static const float2 kCorner[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
-		[unroll] for (int k = 0; k < 4; k++)
+		// Where a bilinear read finds this pixel's own depth, the 4 are all on its surface (or it is
+		// one fog pixel's own): the weights below would be the bilinear ones, so one read does.
+		float2 uvl = (lc + 0.5) * c_Low.zw;
+		[branch] if (abs(tex2Dlod(s_FogZ, float4(uvl, 0, 0)).x - zf) < 0.005 * zf + 0.02)
+			fog = tex2Dlod(s_Fog, float4(uvl, 0, 0));
+		else
 		{
-			float2 o = kCorner[k];
-			float2 q = clamp(base + o, 0.0, c_Low.xy - 1.0);
-			float2 bw2 = lerp(1.0 - f, f, o);
-			float zq = LowZ(q);
-			float4 fq = FetchFog(q);
-			float w = bw2.x * bw2.y * DepthWeight(zq, zf, 0.05);
-			sum += fq * w;
-			wsum += w;
-			float dz = abs(zq - zf);
-			if (dz < nearestDz)
+			float2 base = floor(lc);
+			float2 f = lc - base;
+			float4 sum = 0;
+			float wsum = 0;
+			float4 nearest = 0;
+			float nearestDz = 1e30;
+			static const float2 kCorner[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+			[unroll] for (int k = 0; k < 4; k++)
 			{
-				nearestDz = dz;
-				nearest = fq;
+				float2 o = kCorner[k];
+				float2 q = clamp(base + o, 0.0, c_Low.xy - 1.0);
+				float2 bw2 = lerp(1.0 - f, f, o);
+				float zq = LowZ(q);
+				float4 fq = FetchFog(q);
+				float w = bw2.x * bw2.y * DepthWeight(zq, zf, 0.05);
+				sum += fq * w;
+				wsum += w;
+				float dz = abs(zq - zf);
+				if (dz < nearestDz)
+				{
+					nearestDz = dz;
+					nearest = fq;
+				}
 			}
+			fog = wsum > 1e-4 ? sum / wsum : nearest;
 		}
-		fog = wsum > 1e-4 ? sum / wsum : nearest;
 		// The sky. Seen through the fog like the scene (scene x T + light), the sky low over the horizon
 		// fades to the fog's colour just as the hills and rooftops in front of it do, so they meet
 		// without a seam; rays further up leave the fog within metres and barely change. With the
@@ -340,7 +367,7 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 		// The sun and the sky right around it keep their full brightness: dimming the HDR sun would
 		// dim the game's bloom with it (a plain blur of the scene) - the fog's forward scattering
 		// already brightens the air towards it. Fully kept within 2 degrees, fading out by 8.
-		if (FetchD(p) >= c_Proj2.w)
+		if (d >= c_Proj2.w)
 		{
 			float towardsSun = dot(WorldDir(ViewRay(p)), c_SunDir.xyz);
 			float keep = smoothstep(0.99027, 0.99939, towardsSun); // cos 8, cos 2 degrees

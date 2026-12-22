@@ -56,7 +56,8 @@ const char* Taa_Status(); // one line for the menu: working, off, waiting for a 
 void Taa_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev);
 
 // Vertex shaders: returns true with `out` set when the shader should be created from `out`.
-bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, struct VsJitterInfo& info);
+// `otherParts`: what else goes into the same rewrite (VsParts, vsjitter.h); then true also without the jitter.
+bool Taa_RewriteVS(const DWORD* code, std::vector<DWORD>& out, struct VsJitterInfo& info, unsigned otherParts = 0);
 // Every vertex shader the game creates (rewritten or not), with the game's code: whether it reads c255.
 void Taa_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode);
 

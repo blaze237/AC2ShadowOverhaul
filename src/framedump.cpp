@@ -27,6 +27,7 @@
 #include "shaders_gen.h"
 #include "core/shaderinfo.h"
 #include "core/scene.h"
+#include "core/reversez.h"
 #include "core/fxpass.h"
 #include "core/geoprep.h"
 #include "core/menu.h"
@@ -1741,6 +1742,7 @@ static void AfterDeviceReady(IDirect3DDevice9* dev)
 	RegisterSwapChain(dev, &bb, &ds);
 	ResetTrackedState(bb, ds);
 	core::Scene_OnDeviceReady(bb);
+	core::ReverseZ_OnDeviceReady(bb, ds);
 }
 
 // Ambient occlusion runs inside the hooks below (right after the opaque pass); dumps note where.
@@ -1792,6 +1794,7 @@ static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
 	core::Scene_OnLostDevice();
 	core::Geo_OnLostDevice();
 	AO_OnLostDevice();
+	core::ReverseZ_OnLostDevice();
 	Fx_OnLostDevice();
 	HRESULT hr = o_Reset(dev, pp);
 	if (SUCCEEDED(hr))
@@ -1814,6 +1817,7 @@ static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const R
 	}
 	NoteAO(AO_BeforePresent(dev));
 	Fx_BeforePresent(dev);
+	core::ReverseZ_BeforePresent(dev);
 	core::Scene_EndFrame(); // after every effect used this frame's camera
 	if (g_capturing)
 	{
@@ -1969,7 +1973,10 @@ static HRESULT __stdcall h_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, I
 	Fx_BeforeSetRenderTarget(dev, index, s);
 	HRESULT hr = o_SetRenderTarget(dev, index, s);
 	if (SUCCEEDED(hr))
+	{
 		core::Scene_AfterSetRenderTarget(index, s);
+		core::ReverseZ_AfterSetRenderTarget(index);
+	}
 	if (SUCCEEDED(hr) && index < 4)
 	{
 		bool changed = g_rt[index] != s;
@@ -2003,7 +2010,7 @@ static HRESULT __stdcall h_SetDepthStencilSurface(IDirect3DDevice9* dev, IDirect
 {
 	HOOK_ENTRY(SetDepthStencilSurface, s);
 	FX_PASSTHROUGH(SetDepthStencilSurface, s);
-	HRESULT hr = o_SetDepthStencilSurface(dev, s);
+	HRESULT hr = o_SetDepthStencilSurface(dev, core::ReverseZ_DepthFor(s));
 	if (SUCCEEDED(hr))
 	{
 		if (g_capturing && g_ds != s)
@@ -2056,7 +2063,7 @@ static HRESULT __stdcall h_Clear(IDirect3DDevice9* dev, DWORD count, const D3DRE
 	}
 	NoteAO(AO_BeforeOther(dev));
 	Fx_BeforeOther(dev);
-	return o_Clear(dev, count, rects, flags, c, z, stencil);
+	return o_Clear(dev, count, rects, flags, c, core::ReverseZ_ClearDepth(flags, z), stencil);
 }
 
 static HRESULT __stdcall h_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9* vp)
@@ -2109,7 +2116,10 @@ static HRESULT __stdcall h_SetVertexShaderConstantF(IDirect3DDevice9* dev, UINT 
 	HOOK_ENTRY(SetVertexShaderConstantF, start, v, count);
 	HRESULT hr = o_SetVertexShaderConstantF(dev, start, v, count);
 	if (!Fx_Passthrough())
+	{
 		Fx_AfterVertexConstants(dev, start, count);
+		core::ReverseZ_AfterVertexConstants(start, count);
+	}
 	return hr;
 }
 
@@ -2127,7 +2137,9 @@ static HRESULT __stdcall h_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE
 	FX_PASSTHROUGH(DrawPrimitive, t, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
+	core::ReverseZ_BeforeDraw(dev);
 	HRESULT hr = o_DrawPrimitive(dev, t, start, count);
+	core::ReverseZ_AfterDraw(dev);
 	Fx_AfterDraw(dev);
 	return hr;
 }
@@ -2138,7 +2150,9 @@ static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMIT
 	FX_PASSTHROUGH(DrawIndexedPrimitive, t, base, minIdx, numV, start, count);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
+	core::ReverseZ_BeforeDraw(dev);
 	HRESULT hr = o_DrawIndexedPrimitive(dev, t, base, minIdx, numV, start, count);
+	core::ReverseZ_AfterDraw(dev);
 	Fx_AfterDraw(dev);
 	return hr;
 }
@@ -2149,7 +2163,9 @@ static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETY
 	FX_PASSTHROUGH(DrawPrimitiveUP, t, count, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
+	core::ReverseZ_BeforeDraw(dev);
 	HRESULT hr = o_DrawPrimitiveUP(dev, t, count, data, stride);
+	core::ReverseZ_AfterDraw(dev);
 	Fx_AfterDraw(dev);
 	return hr;
 }
@@ -2161,7 +2177,9 @@ static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIM
 	FX_PASSTHROUGH(DrawIndexedPrimitiveUP, t, minIdx, numV, count, idx, idxFmt, data, stride);
 	BeforeDraw(dev);
 	OnDraw(dev, count);
+	core::ReverseZ_BeforeDraw(dev);
 	HRESULT hr = o_DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, idxFmt, data, stride);
+	core::ReverseZ_AfterDraw(dev);
 	Fx_AfterDraw(dev);
 	return hr;
 }
@@ -2525,14 +2543,22 @@ static HRESULT __stdcall h_CreateVertexShader(IDirect3DDevice9* dev, const DWORD
 	// TAA: shaders that transform geometry get the sub-pixel jitter added to their position.
 	std::vector<DWORD> jittered;
 	HRESULT hr = E_FAIL;
-	if (Fx_RewriteVS(code, jittered))
-	{
+	// The reversed depth buffer's part goes into the same rewrite; without it if the driver won't have it.
+	VsGiven given;
+	bool rewritten = Fx_RewriteVS(code, jittered, true, given);
+	if (rewritten)
 		hr = o_CreateVertexShader(dev, jittered.data(), out);
+	if (FAILED(hr) && given.depth && (rewritten = Fx_RewriteVS(code, jittered, false, given)))
+		hr = o_CreateVertexShader(dev, jittered.data(), out);
+	if (FAILED(hr))
+		given.depth = false;
+	if (rewritten)
+	{
 		static bool warned = false;
 		if (FAILED(hr) && !warned)
 		{
 			warned = true;
-			LogWarn("TAA: the driver rejected a jittered vertex shader (0x%08lX); using the original (logged once).", hr);
+			LogWarn("TAA: the driver rejected a rewritten vertex shader (0x%08lX); using the original (logged once).", hr);
 		}
 	}
 	if (FAILED(hr))
@@ -2546,6 +2572,7 @@ static HRESULT __stdcall h_CreateVertexShader(IDirect3DDevice9* dev, const DWORD
 			g_vsHash[*out] = h;
 		}
 		core::Scene_OnCreateVertexShader(*out, code);
+		core::ReverseZ_OnCreateVertexShader(*out, code, given.depth, given.world);
 	}
 	return hr;
 }
@@ -2557,7 +2584,10 @@ static HRESULT __stdcall h_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVerte
 	g_vs = vs;
 	HRESULT hr = o_SetVertexShader(dev, vs);
 	if (SUCCEEDED(hr))
+	{
 		Fx_AfterSetVertexShader(vs);
+		core::ReverseZ_AfterSetVertexShader(vs);
+	}
 	return hr;
 }
 
@@ -3272,6 +3302,7 @@ static void DropDeviceObjects()
 	core::Scene_OnLostDevice();
 	core::Geo_OnDeviceDestroyed();
 	AO_OnDeviceDestroyed();
+	core::ReverseZ_OnLostDevice();
 	Fx_OnDeviceDestroyed();
 	core::ReleaseObject(g_depthPs);
 }
@@ -3404,6 +3435,10 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 		SetEvent(g_deviceEvent); // the watchdog starts now, not at its next poll
 	AfterDeviceReady(*out);
 	Fx_OnDeviceCreated(d3d, adapter, *out, flags, pp);
+	core::ReverseZ_OnDeviceCreated(d3d, adapter, *out, pp,
+		(flags & D3DCREATE_PUREDEVICE) ? "the device is a pure device (its state can't be read back)"
+		: g_readableDepth			   ? "[Debug] FrameDump reads the game's depth buffers back (FrameDumpDepth=1)"
+									   : nullptr);
 	return hr;
 }
 

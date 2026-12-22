@@ -6,7 +6,9 @@
 //  - keys held while a menu opens don't count until released; nothing happens without focus;
 //  - going back and opening the other hides the first (it is told); the arrows reach only the open one;
 //  - changes are logged and saved to the ini a second after the last one (plus AfterSave's
-//    writes), items without an ini key are not saved, Flush saves at once.
+//    writes), items without an ini key are not saved, Flush saves at once;
+//  - an item that flushes, then changes the other values (an "All effects" switch) leaves the values
+//    from before it in the ini.
 #include "core/menu.h"
 #include "common.h"
 #include <windows.h>
@@ -57,6 +59,7 @@ public:
 	int value[16] = {};
 	int changes = 0, afterSaves = 0, shown = 0, hidden = 0;
 	int listed = kCount;
+	bool allSwitch = false; // item 4 (not saved) sets Alpha and Beta to 0, as the "All effects" switches do
 
 protected:
 	int Count() const override { return listed; }
@@ -66,6 +69,11 @@ protected:
 	{
 		if (item == 2 && value[2] + dir < 0)
 			return false; // a value that can't change: not logged or saved
+		if (item == 4 && allSwitch)
+		{
+			Flush();
+			value[0] = value[1] = 0;
+		}
 		value[item] += dir;
 		changes++;
 		return true;
@@ -229,6 +237,23 @@ int main()
 	CHECK(!B.Visible() && core::MenuOwner() == core::MENU_NONE, "F1 didn't close B");
 	Press(VK_RIGHT);
 	CHECK(B.value[1] == 1 && A.changes == aChanges, "a key acted with every menu closed");
+
+	// An "All effects" switch right after a change: the change is saved as made, and only once.
+	Press(VK_F1);
+	Press('1');
+	Press(VK_RETURN);
+	Press('2');
+	Press(VK_RIGHT);
+	const int beta = A.value[1], saves = A.afterSaves;
+	A.allSwitch = true;
+	Press('5');
+	Press(VK_RIGHT);
+	CHECK(A.value[1] == 0 && IniGet("Beta") == beta && A.afterSaves == saves + 1, "the switch: Beta %d, saved as %d (expected %d), %d saves", A.value[1],
+		IniGet("Beta"), beta, A.afterSaves - saves);
+	Sleep(1100);
+	Poll();
+	CHECK(IniGet("Beta") == beta && IniGet("Unsaved") == -999 && A.afterSaves == saves + 1, "after the delay: Beta saved as %d (expected %d)",
+		IniGet("Beta"), beta);
 
 	printf(g_fail ? "%d FAILURES\n" : "all menu engine checks passed\n", g_fail);
 	DeleteFileA(g_ini.c_str());

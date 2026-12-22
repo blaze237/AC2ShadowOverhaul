@@ -113,7 +113,9 @@ protected:
 			lastSeen = now;
 		}
 		bool running = lastSeen && now - lastSeen < 500;
-		if (GI_GetSetting(GS_ON) < 0.5f)
+		if (!GI_Enabled())
+			snprintf(buf, n, "disabled in the ini");
+		else if (GI_GetSetting(GS_ON) < 0.5f)
 			snprintf(buf, n, "off (the first setting turns it on)");
 		else if (st.pureDevice)
 			snprintf(buf, n, "unavailable: pure device (the camera can't be read)");

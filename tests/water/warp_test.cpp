@@ -29,7 +29,11 @@
 //               the water (as many pixels as even steps, WATER_SSR_EVEN, find); drawn without depth,
 //               it leaves it to the planar reflection; a rail thinner than a step: the even steps
 //               skip it, the noisy ones find it in every frame and over 8 frames
-//               (TAA's offsets) in most of its pixels
+//               (TAA's offsets) in most of its pixels; calm water under a level camera, where the
+//               reflected rays run straight down the screen: hardly a pixel finds nothing; a camera
+//               looking steeply down, the rays coming back towards it: they find the wall behind the
+//               water, and not a bar they pass behind by more than the thickness
+//   clock     - the waves' time (waves.h WaveClock) goes on without a jump over a change of speed or a pause
 //   close up  - about 1.4 mm per pixel: the rendered wave normals against the waves summed on the CPU
 //               (the tiles' texel facets, the cause of the dimpled look close up, were 4.6% then)
 // Writes water_warp_<case>.png (top: the scene without water, bottom: with it); the close up also
@@ -539,7 +543,8 @@ static float g_bedDepth = 20.0f, g_bedEnd = 1e30f; // the lagoon's bed: how deep
 static bool g_underSet = false; // below the horizon with nothing there: this colour instead of the sky (the
 static V3 g_under = {};
 static float g_domeBottom = 0; // ...up to this sine of the elevation (the sky dome may end above eye level)         // game's lagoon shows the sky dome's bottom or the cleared target there)
-static float g_railH = 0; // > 0: a thin rail across the canal at y = 15, from 0.6 m up, this tall (green)
+static float g_railH = 0; // > 0: a thin rail across the canal at g_railY, from g_railZ up, this tall (green)
+static float g_railY = 15, g_railZ = 0.6f;
 static bool g_riseSet = false; // the far water a second plane from y = g_riseY, g_riseZ m up at the far edge
 static float g_riseY = 0, g_riseZ = 0;
 
@@ -589,9 +594,9 @@ static Hit CastScene(V3 o, V3 d)
 	// The rail: only its face towards the camera (the depth buffer sees no more).
 	if (g_railH > 0 && d.y > 1e-6f)
 	{
-		float t = (15.0f - o.y) / d.y;
+		float t = (g_railY - o.y) / d.y;
 		V3 p = o + d * t;
-		if (fabsf(p.x) <= 4 && p.z >= 0.6f && p.z <= 0.6f + g_railH)
+		if (fabsf(p.x) <= 4 && p.z >= g_railZ && p.z <= g_railZ + g_railH)
 			Try(h, t, V3{ 0.1f, 0.9f, 0.2f });
 	}
 	// The far wall.
@@ -1149,6 +1154,19 @@ int main(int argc, char** argv)
 		return 1;
 	SetCamera();
 
+	{
+		printf("== the waves' clock\n");
+		WaveClock c;
+		const double start = c.Advance(1000.0, 1.0); // the game has run a while
+		double t = c.Advance(1000.1, 1.0);
+		CHECK(start == 0 && fabs(t - 0.1) < 1e-9, "0.1 s at speed 1 moved the waves' time from %.4f to %.4f", start, t);
+		t = c.Advance(1000.2, 3.0);
+		CHECK(fabs(t - 0.4) < 1e-9, "0.1 s at speed 3 after it took their time to %.4f (expected 0.4)", t);
+		CHECK(c.Advance(1000.3, 0.0) == t, "speed 0 didn't hold the waves still");
+		t = c.Advance(1060.0, 1.0);
+		CHECK(fabs(t - 0.4 - WaveClock::kMaxStep) < 1e-9, "a minute's pause took their time to %.4f", t);
+	}
+
 	if (argc > 1 && !strcmp(argv[1], "lagoon"))
 	{
 		// Investigation: the open lagoon from a low camera, wave normals, a few frames apart.
@@ -1431,6 +1449,34 @@ int main(int argc, char** argv)
 		SetCamera();
 	}
 
+	// ---- SSR, rays straight down the screen ----
+	{
+		// Calm water and a level camera: every reflected ray keeps its screen x, so its way across is
+		// only rounding, of either sign. A tiny negative one used to end the ray where it started.
+		printf("== SSR: calm water, a level camera\n");
+		SetCamera({ 0.0f, -6.0f, 1.2f }, 0.0f, 1.0f);
+		g_farY = 300;
+		Settings s;
+		s.debug = 5;
+		s.ssr = 1;
+		s.strength = 0;
+		Frame f = Render(s);
+		SavePng("ssr_level", f);
+		int water = 0, miss = 0;
+		for (size_t i = 0; i < f.waterT.size(); i++)
+		{
+			if (f.waterT[i] >= 1e29f)
+				continue;
+			water++;
+			const float* c = &f.out[i * 4];
+			miss += c[0] > 0.4f && c[1] < 0.1f && c[2] > 0.4f; // magenta: nothing found
+		}
+		printf("  water pixels %d: nothing found in %d (%.0f%%)\n", water, miss, 100.0 * miss / (water ? water : 1));
+		CHECK(water > 1000 && miss < water / 20, "SSR found nothing in %d of %d water pixels", miss, water);
+		g_farY = 30;
+		SetCamera();
+	}
+
 	// ---- SSR, a thin rail ----
 	{
 		// A rail thinner than the steps the reflected rays take across the screen (in game: railings,
@@ -1499,6 +1545,91 @@ int main(int argc, char** argv)
 		CHECK(fewest > wanted / 20, "the noisy steps found the rail in only %d of %d pixels in a frame", fewest, wanted);
 		CHECK(found8 > wanted * 3 / 4, "over 8 frames the noisy steps found the rail in only %d of %d pixels", found8, wanted);
 		g_railH = 0;
+		W = 320;
+		H = 180;
+		SetCamera();
+	}
+
+	// ---- SSR, rays coming back towards the camera ----
+	{
+		// A camera looking steeply down at the water: the reflected rays climb the screen while their
+		// depth shrinks. First the far wall behind the water, which they meet: the depth a ray covers in a
+		// step used to be taken off the thickness when it shrinks, and the rays passed through the wall.
+		// Then no wall, the sky, and a bar the rays pass behind: caught where they pass within the
+		// thickness, as rays going away are, but nowhere further behind it.
+		printf("== SSR: rays coming back towards the camera\n");
+		W = 640;
+		H = 360;
+		SetCamera({ 0, 15.0f, 20.0f }, -45.0f, 0.6f);
+		Settings s;
+		s.debug = 5;
+		s.ssr = 1;
+		s.strength = 0;
+		s.glints = 0;
+		// The water pixels in view whose reflected ray comes back towards the camera, but not by so much
+		// that it's faded out: calls fn with the pixel, the ray and what it meets.
+		auto rays = [&](const Frame& f, auto fn) {
+			for (UINT y = 0; y < H; y++)
+				for (UINT x = 0; x < W; x++)
+				{
+					const size_t i = (size_t)y * W + x;
+					if (f.waterT[i] >= 1e29f)
+						continue;
+					const V3 d = PixelDir((float)x, (float)y), p = g_eye + d * f.waterT[i], r = Norm({ d.x, d.y, -d.z });
+					const float back = -Dot(r, g_fwd);
+					if (back > 0.05f && back < 0.32f)
+						fn(&f.out[i * 4], p, r, CastScene(p, r));
+				}
+		};
+		Frame fw = Render(s);
+		SavePng("ssr_back", fw);
+		int wanted = 0, found = 0;
+		rays(fw, [&](const float* c, V3 p, V3 r, const Hit& h) {
+			const V3 q = p + r * h.t - g_eye;
+			const float zq = Dot(q, g_fwd), u = 0.5f + 0.5f * Dot(q, g_right) / zq * g_p00, v = 0.5f - 0.5f * Dot(q, g_up) / zq * g_p11;
+			if (p.y + r.y * h.t < 29.9f || fminf(fminf(u, 1 - u), fminf(v, 1 - v)) < 0.04f || CastScene(g_eye, q).t < 0.999f)
+				return; // not the wall, or faded out at the screen's edge, or hidden from the camera
+			wanted++;
+			found += c[1] > 0.03f; // the debug view: magenta where nothing's found
+		});
+		s.farWall = false;
+		Frame f0 = Render(s); // the sky alone: what the bar adds to it was caught by the bar
+		g_railH = 0.6f;
+		g_railY = 28.0f;
+		g_railZ = 7.0f;
+		Frame fb = Render(s);
+		SavePng("ssr_back_bar", fb);
+		int behind = 0, near_ = 0, wrong = 0;
+		rays(fb, [&](const float* c, V3 p, V3 r, const Hit& h) {
+			if (h.t < 1e29f)
+				return; // meets something: only the ones to the sky
+			// How far behind the bar the ray passes on the screen, at the least, over the thickness (c_Ssr.zw).
+			float over = 1e30f;
+			for (int k = 0; k < 1000; k++)
+			{
+				const V3 o = p + r * (0.03f * k) - g_eye;
+				const float zo = Dot(o, g_fwd);
+				const Hit b = zo > 0.2f ? CastScene(g_eye, o * (1.0f / zo)) : Hit();
+				if (b.colour.y > 0.8f && zo > b.t)
+					over = fminf(over, zo - b.t - (0.3f + 0.02f * zo));
+			}
+			if (over > 1e29f)
+				return;
+			const float* c0 = &f0.out[c - fb.out.data()];
+			const bool hit = c[1] > 0.03f && c0[1] < 0.03f;
+			behind += over > 0.02f;
+			wrong += over > 0.02f && hit;
+			near_ += over <= 0.02f && hit;
+		});
+		printf("  the wall: found in %d of %d water pixels (%.0f%%); the bar: %d rays pass further behind it than the thickness, "
+			   "caught in %d (and %d nearer ones)\n",
+			found, wanted, 100.0 * found / (wanted ? wanted : 1), behind, wrong, near_);
+		CHECK(AllFinite(fw) && AllFinite(fb), "non-finite output");
+		CHECK(wanted > 500 && found > wanted * 3 / 4, "SSR found the wall in only %d of %d water pixels whose rays come back", found, wanted);
+		CHECK(behind > 500 && wrong == 0, "SSR took %d of %d rays passing far behind the bar for hits", wrong, behind);
+		g_railH = 0;
+		g_railY = 15;
+		g_railZ = 0.6f;
 		W = 320;
 		H = 180;
 		SetCamera();

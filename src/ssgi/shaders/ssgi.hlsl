@@ -115,7 +115,7 @@ float4 VS_Fullscreen(float4 p : POSITION) : POSITION
 //     ini allows).
 // So the loop never gains more than it does at intensity 1, the extra intensity brightens the first
 // bounce, and the colour never drops below (1 - k) of itself. k = 0 up to intensity 1: unchanged.
-// G is read where the game's shaders read it for this block's centre (c11-c13, their c216-c218).
+// G is read where the game's shader read it when it drew this very pixel, 2j (c11-c13: its c216-c218).
 float4 PS_Radiance(VPOS_T vposIn : VPOS) : COLOR
 {
 	float2 j = PIXEL(vposIn);
@@ -128,7 +128,8 @@ float4 PS_Radiance(VPOS_T vposIn : VPOS) : COLOR
 	float z = tex2Dlod(s_Geo, float4(HalfUv(j), 0, 0)).w;
 	if (c_Feedback.x > 0 && z > 0)
 	{
-		float4 q = float4(c_Proj.x + c_Proj.y / z, px + 0.5, 1.0);
+		// The rows take the game's vPos, a whole number (the pixel, without the half to its centre).
+		float4 q = float4(c_Proj.x + c_Proj.y / z, px, 1.0);
 		float3 h = float3(dot(q, c_GiRow0), dot(q, c_GiRow1), dot(q, c_GiRow2));
 		float3 g = 0;
 		if (h.z > 0)
@@ -186,28 +187,38 @@ float SliceMeasure(float th, float n, float cosN, float sinN)
 	return sign(th) * (cosN + 2.0 * th * sinN - cos(2.0 * th - n)) * 0.25;
 }
 
-// Position (0..1) of a direction in the slice's sector mask. side = which way it was marched; the
-// angle is clamped to the hemisphere around the normal (directions below the surface go to its end).
-float SectorPos(float3 dir, float3 V, float side, float n, float cosN, float sinN, float lo, float invRange)
+// Position (0..1) of a direction in the slice's sector mask. q = the direction within the slice's plane
+// (its share along T, its share along V; any length), side = which way it was marched. Directions below
+// the surface go to the hemisphere's end. SliceMeasure of the angle th between them, whose sine and
+// cosine q holds: cosN + 2 th sinN - cos(2 th - n) = 2 (sin^2 cosN + (th - sin cos) sinN).
+float SectorPos(float2 q, float side, float n, float cosN, float sinN, float lo, float invRange)
 {
-	float th = side * FastAcos(clamp(dot(dir, V), -1.0, 1.0));
-	th = clamp(th, n - HALF_PI, n + HALF_PI);
-	return (SliceMeasure(th, n, cosN, sinN) - lo) * invRange;
+	q *= rsqrt(max(dot(q, q), 1e-12));
+	float a = abs(q.x);
+	float th = FastAcos(clamp(q.y, -1.0, 1.0));
+	float below = q.y * cosN + side * a * sinN; // cos(th - n) < 0: more than 90 degrees from the normal
+	float m = side * (a * a * cosN) + (th - a * q.y) * sinN;
+	return below < 0 ? (side * th > n ? 1.0 : 0.0) : (0.5 * m - lo) * invRange;
 }
 
 // Marks the sectors between positions lo and hi (0..1) as covered; returns the share of the slice
 // newly covered (sectors already covered by nearer samples don't count again).
 float Cover(float lo, float hi, inout float4 occ0, inout float4 occ1, inout float4 occ2, inout float4 occ3)
 {
-	float4 n0 = saturate((min(hi, K0 + 0.0625) - max(lo, K0)) * 16.0) * (1 - occ0);
-	float4 n1 = saturate((min(hi, K1 + 0.0625) - max(lo, K1)) * 16.0) * (1 - occ1);
-	float4 n2 = saturate((min(hi, K2 + 0.0625) - max(lo, K2)) * 16.0) * (1 - occ2);
-	float4 n3 = saturate((min(hi, K3 + 0.0625) - max(lo, K3)) * 16.0) * (1 - occ3);
-	occ0 += n0;
-	occ1 += n1;
-	occ2 += n2;
-	occ3 += n3;
-	return dot(n0 + n1 + n2 + n3, 0.0625);
+	// One group at a time, so only one is held at once (the trace is at the limit of 32 temporary registers).
+	float4 n = saturate((min(hi, K0 + 0.0625) - max(lo, K0)) * 16.0) * (1 - occ0);
+	occ0 += n;
+	float4 sum = n;
+	n = saturate((min(hi, K1 + 0.0625) - max(lo, K1)) * 16.0) * (1 - occ1);
+	occ1 += n;
+	sum += n;
+	n = saturate((min(hi, K2 + 0.0625) - max(lo, K2)) * 16.0) * (1 - occ2);
+	occ2 += n;
+	sum += n;
+	n = saturate((min(hi, K3 + 0.0625) - max(lo, K3)) * 16.0) * (1 - occ3);
+	occ3 += n;
+	sum += n;
+	return dot(sum, 0.0625);
 }
 
 // (The ambient occlusion keeps its own GTAO trace rather than reading one from this: see the
@@ -221,7 +232,9 @@ float4 Trace(float2 j, float2 n2)
 	if (z <= 0)
 		return float4(0, 0, 0, 1);
 	float3 N = geo.xyz;
-	float3 P = ViewPos(j * 2.0, z);
+	// The view position of texel t is float3((t * toView.xy + toView.zw) * z, z) (ViewPos of pixel 2t).
+	float4 toView = float4(float2(4.0, -4.0) * c_Full.zw, float2(-1.0, 1.0) - c_Proj2.xy) / c_Proj.zwzw;
+	float3 P = float3((j * toView.xy + toView.zw) * z, z);
 	float3 V = normalize(-P);
 	P += N * (2.0 * z * c_Full.w / c_Proj.w); // lift by a pixel's size against depth noise
 
@@ -258,39 +271,52 @@ float4 Trace(float2 j, float2 n2)
 		// direction makes the compiler copy the mask each time round; the shader is at the ps_3_0
 		// limit of 32 temporary registers.)
 		// The previous sample on this side, to bridge the gap to this one when both lie on one surface.
-		float4 prevPlane = 0; // its surface: normal, -dot(normal, position)
+		// Its surface (normal, -dot(normal, position)) times 1 + its face (below), in one register;
+		// 0: none (the shader is at the ps_3_0 limit of 32 temporary registers).
+		float4 prevPlane = 0;
 		float4 prevLA = 0;    // its light x face, its sector position
-		float prevFace = -1;  // its face; < 0: none
+		// The anchor: the sample before the last step forward onto something nearer (a person before
+		// a wall), for the surface on the far side of it on screen to bridge to (below).
+		// Only its sector position (< 0: none): the shader is at the ps_3_0 limit of 32 temporary
+		// registers.
+		float ancA = -1;
 		[loop] for (float k = 0; k < 2 * steps; k++)
 		{
 			float side = k < steps ? -1.0 : 1.0;
 			float ks = k < steps ? k : k - steps;
-			if (ks == 0)
-				prevFace = -1;
+			prevPlane = ks == 0 ? 0 : prevPlane;
+			ancA = ks == 0 ? -1 : ancA;
 			float t = (ks + noiseB) / steps;
 			float2 tj = j + round(omega * side * (t * t * (radiusH - 1.0) + 1.0));
 			float2 uv = HalfUv(tj);
 			float4 sg = tex2Dlod(s_Geo, float4(uv, 0, 0));
-			float3 S = ViewPos(tj * 2.0, sg.w);
+			float3 S = float3((tj * toView.xy + toView.zw) * sg.w, sg.w);
 			float3 d = S - P;
 			float dist = length(d);
 			float fall = saturate((radius - dist) / (0.25 * radius));
-			// Off screen, sky (no light, no cover), or out of range: nothing, and no bridge across it.
-			// (No early continue / break: each exit makes the compiler copy the loop's state.)
 			bool onScreen = uv.x >= 0 && uv.y >= 0 && uv.x <= 1 && uv.y <= 1;
-			if (!(onScreen && sg.w > 0 && fall > 0 && dist > 1e-4))
+			bool surface = onScreen && sg.w > 0;
+			float prevScale = length(prevPlane.xyz); // 1 + its face; 0: none
+			bool prevOk = prevScale > 0.5;
+			float ahead = dot(prevPlane, float4(S, 1)); // > 0: in front of the previous sample's surface (x prevScale)
+			// Off screen, sky (no light, no cover), or out of range: nothing, and no bridge across it.
+			// (No early continue / break: each exit makes the compiler copy the loop's state.) But
+			// something out of range in front of the previous surface (the player, metres before the
+			// wall this pixel is on) is a step forward like any other: that surface becomes the anchor.
+			if (!(surface && fall > 0 && dist > 1e-4))
 			{
-				prevFace = -1;
+				bool keep = surface && prevOk && ahead > 0;
+				ancA = keep ? prevLA.w : (surface ? ancA : -1);
+				prevPlane = 0;
 			}
 			else
 			{
 				float3 dn = d / dist;
 				// Angles within the slice: samples rounded to texel centres sit a little off its plane.
-				float3 dp = normalize(d - axis * dot(d, axis));
-				float3 bp = S + normalize(S) * thickness - P;
-				bp = normalize(bp - axis * dot(bp, axis));
-				float a = SectorPos(dp, V, side, n, cosN, sinN, lo, invRange);
-				float b = SectorPos(bp, V, side, n, cosN, sinN, lo, invRange);
+				float2 q = float2(dot(d, T), dot(d, V));
+				float a = SectorPos(q, side, n, cosN, sinN, lo, invRange);
+				q += float2(dot(S, T), dot(S, V)) * (thickness * rsqrt(dot(S, S)));
+				float b = SectorPos(q, side, n, cosN, sinN, lo, invRange);
 				// Light only leaves the side of the sample's surface that faces us. A matt surface looks
 				// equally bright from every angle in front of it (the mask already accounts for how big it
 				// looks), so this is an in-front test, softened against normal noise.
@@ -306,15 +332,32 @@ float4 Trace(float2 j, float2 n2)
 				// covered (and lit) by the surfaces between them. Where this sample doesn't lie behind the
 				// previous one's surface (one plane, or a concave corner like the foot of a wall), the
 				// surface is taken to continue between them, lit like the one that faces us more. A
-				// background seen past an object's silhouette lies behind it, so it isn't bridged.
-				bool bridge = prevFace >= 0 && dot(prevPlane, float4(S, 1)) > -0.25 * dist;
-				cLo = bridge ? min(cLo, prevLA.w) : cLo;
-				cHi = bridge ? max(cHi, prevLA.w) : cHi;
-				Lc = bridge ? (L * face + prevLA.xyz) / max(face + prevFace, 1e-3) : Lc;
+				// background seen past an object's silhouette lies behind it, so it isn't bridged to the
+				// object; but where the march stepped forward onto that object from a surface (a person
+				// standing before a wall), it is bridged to that surface instead, the anchor (one bridge:
+				// the anchor goes once used): the surface
+				// goes on behind the object, lit like this sample (the anchor's light isn't kept: the shader
+				// is at the ps_3_0 limit of 32 temporary registers). (Without that, the gaps between the
+				// sparse samples beyond the object stayed open: a dark halo around the player on whatever
+				// was behind him.)
+				// Only a gap that sends light this way is bridged: where neither end faces us (stepping
+				// from the wall we stand on, seen edge-on, onto the front of someone standing before it),
+				// covering it would only hide, with no light, what the march finds past them (the floor in
+				// front of them).
+				bool lit = face + prevScale - 1.0 > 0.05;
+				bool bridge = prevOk && ahead > -0.25 * dist * prevScale && lit;
+				bool viaAnc = !bridge && ancA >= 0 && face > 0.05;
+				float bA = viaAnc ? ancA : prevLA.w;
+				cLo = bridge || viaAnc ? min(cLo, bA) : cLo;
+				cHi = bridge || viaAnc ? max(cHi, bA) : cHi;
+				Lc = bridge ? (L * face + prevLA.xyz) / max(face + prevScale - 1.0, 1e-3) : (viaAnc ? L : Lc);
 				sliceGi += Lc * Cover(cLo, cHi, occ0, occ1, occ2, occ3);
-				prevPlane = float4(sg.xyz, -dot(sg.xyz, S));
+				// A step forward: the previous sample becomes the anchor.
+				bool step = prevOk && ahead > 0.25 * dist * prevScale;
+				ancA = viaAnc ? -1 : ancA;
+				ancA = step ? prevLA.w : ancA;
+				prevPlane = float4(sg.xyz, -dot(sg.xyz, S)) * (1.0 + face);
 				prevLA = float4(L * face, a);
-				prevFace = face;
 			}
 		}
 		// Each sector holds range / 16 of the slice's cosine-weighted measure (GTAO's slice weight).

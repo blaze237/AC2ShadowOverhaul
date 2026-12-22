@@ -152,6 +152,9 @@ static inline DWORD FloatBits(float f)
 	return d;
 }
 
+// The comparison of OP_IFC / OP_BREAKC, or'ed onto the opcode.
+enum { CMP_GT = 1 << 16, CMP_EQ = 2 << 16, CMP_GE = 3 << 16, CMP_LT = 4 << 16, CMP_NE = 5 << 16, CMP_LE = 6 << 16 };
+
 struct Emitter
 {
 	std::vector<DWORD>& out;

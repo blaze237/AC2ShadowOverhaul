@@ -15,6 +15,10 @@
 //             reference (and clearly better than without reprojection)
 //   object  - static camera, a box sliding across: no ghost trail where the box was
 //   hdr     - bright values survive without NaNs and the output pass's round trip is exact
+//   bad     - NaN, infinite and negative scene pixels come out as if the game had drawn 0 (+infinity:
+//             the cap), and none of them stays in the history
+//   clip    - bright saturated colours: a history clipped to their range comes out no brighter than they are
+//   limit   - the sharpen's overshoot limit holds on bright pixels, in the colours written
 //   light   - static camera, the light on everything x 1.5 at once (a light switched on), and the
 //             same change settling the way SSGI's bounce light does: its temporal pass blends at
 //             least 10 % per frame without TAA (tests/ssgi: 22 frames to 90 %) and 20 % while TAA
@@ -325,6 +329,19 @@ static float HalfToFloat(uint16_t h)
 	return v;
 }
 
+static uint16_t FloatToHalf(float v)
+{
+	// float -> half (round to nearest; the values here are normal or zero)
+	uint32_t b;
+	memcpy(&b, &v, 4);
+	uint32_t sign = (b >> 16) & 0x8000, e = (b >> 23) & 0xFF;
+	int32_t ex = (int32_t)e - 127 + 15;
+	uint16_t h = (uint16_t)sign;
+	if (e != 0 && ex > 0 && ex < 31)
+		h = (uint16_t)(sign | (((uint32_t)ex << 10) + (((b & 0x7FFFFF) + 0x1000) >> 13))); // a mantissa carry bumps the exponent
+	return h;
+}
+
 // Reads an R16G16B16A16_FLOAT target back as floats.
 static std::vector<float> ReadBack(const Target& t)
 {
@@ -588,6 +605,7 @@ struct Run
 	float waterWeight = 0.5f;
 	Target mask;
 	std::vector<float> maskData;
+	std::vector<std::pair<size_t, uint16_t>> patch; // scene values (index into rgba) replaced by these float16 bits
 	static float Ripple(UINT x, UINT y, unsigned f) { return 0.35f + 0.3f * sinf(0.9f * x + 0.5f * y + 2.1f * f); }
 
 	void Init(Pass& r, Pass& o)
@@ -640,17 +658,10 @@ struct Run
 		std::vector<uint16_t> half(rgba.size());
 		for (size_t i = 0; i < rgba.size(); i++)
 		{
-			// float -> half (round to nearest; the values here are normal or zero)
-			float v = rgba[i];
-			uint32_t b;
-			memcpy(&b, &v, 4);
-			uint32_t sign = (b >> 16) & 0x8000, e = (b >> 23) & 0xFF;
-			int32_t ex = (int32_t)e - 127 + 15;
-			uint16_t h = (uint16_t)sign;
-			if (e != 0 && ex > 0 && ex < 31)
-				h = (uint16_t)(sign | (((uint32_t)ex << 10) + (((b & 0x7FFFFF) + 0x1000) >> 13))); // a mantissa carry bumps the exponent
-			half[i] = h;
+			half[i] = FloatToHalf(rgba[i]);
 		}
+		for (const auto& q : patch)
+			half[q.first] = q.second;
 		g_ctx->UpdateSubresource(scene.tex, 0, nullptr, half.data(), W * 8, 0);
 		g_ctx->UpdateSubresource(depth.tex, 0, nullptr, zw.data(), W * 4, 0);
 
@@ -668,6 +679,14 @@ struct Run
 		const float cParams2[4] = { s.sharpness, s.clip, s.hdrK, s.distrust };
 		const float cWater[4] = { waterWeight, waterMask ? 1.0f : 0.0f, 0, 0 };
 		const float cParams3[4] = { s.motionSharpness, s.sharpEdgeHistory ? 1.0f : 0.0f, s.overshoot, 0 };
+		float cWeights[12] = {}, wsum = 0; // as taa.cpp JitterWeights
+		for (int k = 0; k < 9; k++)
+		{
+			const float dx = (float)(k % 3 - 1) - ox, dy = (float)(k / 3 - 1) - oy;
+			wsum += cWeights[k] = expf(-2.29f * (dx * dx + dy * dy));
+		}
+		for (int k = 0; k < 9; k++)
+			cWeights[k] /= wsum;
 		for (Pass* p : { &resolve, &output })
 		{
 			SetConst(*p, "c_Size", cSize);
@@ -682,6 +701,9 @@ struct Run
 			SetConst(*p, "c_Params2", cParams2);
 			SetConst(*p, "c_Water", cWater);
 			SetConst(*p, "c_Params3", cParams3);
+			SetConst(*p, "c_Weights0", cWeights);
+			SetConst(*p, "c_Weights1", cWeights + 4);
+			SetConst(*p, "c_Weights2", cWeights + 8);
 		}
 		int prv = cur ^ 1;
 		Draw(resolve, hist[cur], { { "s_Scene", scene.srv }, { "s_History", hist[prv].srv }, { "s_Depth", depth.srv }, { "s_HistPoint", hist[prv].srv }, { "s_Water", mask.srv } },
@@ -937,7 +959,7 @@ nearTaa = Rmse(b, ref, &nearMask);
 			CHECK(maxM < 0.01, "still: motion should be zero (max %.6f px)", maxM);
 		}
 
-		// Sharpening: the same frame with and without it, in the space the shader works in. With no
+		// Sharpening: the same frame with and without it, in the colours written. With no
 		// overshoot it must never leave the range of each pixel and its 4 neighbours (no halos); with
 		// some, by at most that fraction of the range. At the defaults it must visibly change the image:
 		// the old sharpen, clamped to the range, changed it by under 1/255 on average at 0.5.
@@ -949,7 +971,7 @@ nearTaa = Rmse(b, ref, &nearMask);
 			sharpRun.s.overshoot = sc[1];
 			std::vector<float> plain = plainRun.Frame(c, 32, 0), sharp = sharpRun.Frame(c, 32, 0);
 			const float k = r.s.hdrK;
-			auto comp = [&](const std::vector<float>& img, size_t i, int ch) {
+			auto comp = [&](const std::vector<float>& img, size_t i, int ch) { // the change is measured on compressed colours
 				float l = 0.299f * img[i * 4] + 0.587f * img[i * 4 + 1] + 0.114f * img[i * 4 + 2];
 				return img[i * 4 + ch] / (1.0f + k * (l > 0 ? l : 0));
 			};
@@ -960,10 +982,10 @@ nearTaa = Rmse(b, ref, &nearMask);
 					for (int ch = 0; ch < 3; ch++)
 					{
 						size_t i = (size_t)y * W + x;
-						float v = comp(sharp, i, ch), lo = 1e9f, hi = -1e9f;
+						float v = sharp[i * 4 + ch], lo = 1e9f, hi = -1e9f;
 						for (size_t q : { i, i - 1, i + 1, i - W, i + W })
 						{
-							float u = comp(plain, q, ch);
+							float u = plain[q * 4 + ch];
 							lo = u < lo ? u : lo;
 							hi = u > hi ? u : hi;
 						}
@@ -971,8 +993,9 @@ nearTaa = Rmse(b, ref, &nearMask);
 						// What the overshoot allows, and float16 rounding, coarser on brighter values (the HDR panel).
 						out -= sc[1] * (hi - lo) + 0.002 * (1.0 + fabs(hi));
 						worst = out > worst ? out : worst;
-						change += fabs(v - comp(plain, i, ch));
-						visible += ch == 1 && fabs(v - comp(plain, i, ch)) > 2.0 / 255;
+						const double d = fabs(comp(sharp, i, ch) - comp(plain, i, ch));
+						change += d;
+						visible += ch == 1 && d > 2.0 / 255;
 					}
 			change /= (double)(W - 2) * (H - 2) * 3;
 			const double visiblePct = 100.0 * visible / ((double)(W - 2) * (H - 2));
@@ -1312,6 +1335,164 @@ nearTaa = Rmse(b, ref, &nearMask);
 		printf("  brightest output %.2f (the panel is 12)\n", maxV);
 		CHECK(!bad, "hdr: NaN or infinity in the output");
 		CHECK(maxV > 10.0f && maxV < 13.0f, "hdr: the bright panel came out at %.2f", maxV);
+	}
+
+	// --- bad ---
+	// One frame with bad pixels, against the same frames with what each should count as in their place.
+	// Without the clean-up NaN counted as -10000 and negatives as themselves.
+	for (int sharpened = 0; sharpened < 2; sharpened++)
+	{
+		printf("== NaN, infinite and negative scene pixels, %s\n", sharpened ? "sharpened" : "sharpness 0");
+		BuildScene(false);
+		Cam c = MakeCam(0.3, 1.7, 0.0, 0.05, 0.12);
+		struct
+		{
+			const char* what;
+			uint16_t bad, good;
+			double diff, lowest, after, later;
+			unsigned notFinite;
+		} kinds[] = { { "NaN", 0x7E00, 0 }, { "-NaN", 0xFE00, 0 }, { "-infinity", 0xFC00, 0 }, { "-50", FloatToHalf(-50.0f), 0 },
+			{ "+infinity", 0x7C00, FloatToHalf(1e4f) } };
+		Run bad, good, clean;
+		for (Run* r : { &bad, &good, &clean })
+		{
+			r->Init(resolve, output);
+			r->s.sharpness = sharpened ? 0.5f : 0.0f;
+		}
+		for (unsigned fr = 0; fr < 12; fr++)
+		{
+			bad.patch.clear();
+			good.patch.clear();
+			if (fr == 6) // the middle of every 8 x 8 block, a kind per row of blocks: one channel, or all three
+				for (UINT y = 4; y < H; y += 8)
+					for (UINT x = 4; x < W; x += 8)
+						for (int ch = 0; ch < 3; ch++)
+							if ((x / 8) % 4 == 3 || (int)((x / 8) % 4) == ch)
+							{
+								bad.patch.push_back({ ((size_t)y * W + x) * 4 + ch, kinds[(y / 8) % 5].bad });
+								good.patch.push_back({ ((size_t)y * W + x) * 4 + ch, kinds[(y / 8) % 5].good });
+							}
+			std::vector<float> ob = bad.Frame(c, fr, 0), og = good.Frame(c, fr, 0), oc = clean.Frame(c, fr, 0);
+			std::vector<float> hb = ReadBack(bad.hist[bad.cur ^ 1]);
+			for (size_t i = 0; i < ob.size(); i++)
+			{
+				if (i % 4 == 3)
+					continue;
+				auto& k = kinds[(i / (W * 4) / 8) % 5];
+				k.notFinite += !isfinite(ob[i]) || !isfinite(hb[i]);
+				k.diff = fmax(k.diff, fabs((double)ob[i] - og[i]));
+				k.lowest = fmin(k.lowest, fmin(ob[i], hb[i]));
+				if (fr == 7)
+					k.after = fmax(k.after, fabs((double)ob[i] - oc[i]));
+				if (fr == 11)
+					k.later = fmax(k.later, fabs((double)ob[i] - oc[i]));
+			}
+		}
+		for (const auto& k : kinds)
+		{
+			printf("  %-9s largest difference to the clean value %.4f, lowest value %.4f; at most %.3f off a run without it 1 frame later, %.3f 5 later\n",
+				k.what, k.diff, k.lowest, k.after, k.later);
+			CHECK(!k.notFinite, "bad: %s left %u values not finite", k.what, k.notFinite);
+			CHECK(k.diff == 0, "bad: %s doesn't count as its clean value (%.4f off)", k.what, k.diff);
+			CHECK(k.lowest >= 0, "bad: %s left a negative colour (%.4f)", k.what, k.lowest);
+		}
+	}
+
+	// --- clip ---
+	{
+		printf("== bright saturated colours replacing another bright colour\n");
+		BuildScene(false);
+		Cam c = MakeCam(0.3, 1.7, 0.0, 0.05, 0.12);
+		// Two colours in a checkerboard, and the one before them.
+		const float kColours[][3][3] = {
+			{ { 0, 0, 20 }, { 3, 2, 0 }, { 17, 10, 12 } },
+			{ { 0, 5, 4 }, { 0, 0, 49 }, { 305, 135, 542 } },
+		};
+		for (const auto& k : kColours)
+		{
+			Run r;
+			r.Init(resolve, output);
+			std::vector<float> o;
+			for (unsigned fr = 0; fr < 5; fr++)
+			{
+				r.patch.clear();
+				for (UINT y = 0; y < H; y++)
+					for (UINT x = 0; x < W; x++)
+						for (int ch = 0; ch < 3; ch++)
+							r.patch.push_back({ ((size_t)y * W + x) * 4 + ch, FloatToHalf(k[fr < 4 ? 2 : (x + y) & 1][ch]) });
+				o = r.Frame(c, fr, 0);
+			}
+			auto luma = [](const float* v) { return 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2]; };
+			float most = 0, lowest = 0;
+			for (size_t i = 0; i < o.size(); i += 4)
+			{
+				most = fmaxf(most, luma(&o[i]));
+				lowest = fminf(lowest, fminf(o[i], fminf(o[i + 1], o[i + 2])));
+			}
+			const float brightest = fmaxf(luma(k[0]), luma(k[1])), allowed = fmaxf(brightest, 1.0f / r.s.hdrK);
+			printf("  brightest luma in %.2f, out %.2f (at most %.2f), lowest channel %.3f\n", brightest, most, allowed, lowest);
+			CHECK(most <= 1.01f * allowed, "clip: colours of luma %.2f at most came out at %.2f", brightest, most);
+			CHECK(lowest >= 0, "clip: negative output %.3f", lowest);
+		}
+	}
+
+	// --- limit ---
+	{
+		printf("== the sharpen's overshoot limit, one pixel among its neighbours\n");
+		// The pixel and its surroundings; the output pass alone, from a history of these colours. The
+		// last two: ordinary contrast, and a saturated colour near the most the compression can hold.
+		const float kPairs[][2][3] = { { { 10, 10, 10 }, { 1, 1, 1 } }, { { 1, 1, 1 }, { 10, 10, 10 } }, { { 0.6f, 0.6f, 0.6f }, { 0.4f, 0.4f, 0.4f } },
+			{ { 0, 0, 2000 }, { 300, 100, 1500 } } };
+		const float kSettings[][2] = { { 0.5f, 0.25f }, { 2.0f, 0.25f }, { 2.0f, 0.0f }, { 2.0f, 1.0f } }; // sharpness, overshoot
+		Run r;
+		r.Init(resolve, output);
+		const float cSize[4] = { (float)W, (float)H, 1.0f / W, 1.0f / H };
+		SetConst(r.output, "c_Size", cSize);
+		for (const auto& pair : kPairs)
+		{
+			std::vector<uint16_t> h((size_t)W * H * 4);
+			for (size_t i = 0; i < (size_t)W * H; i++)
+			{
+				const float* v = pair[i == (size_t)100 * W + 100 ? 0 : 1];
+				const float l = 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2];
+				for (int ch = 0; ch < 3; ch++)
+					h[i * 4 + ch] = FloatToHalf(v[ch] / (1 + r.s.hdrK * l));
+			}
+			g_ctx->UpdateSubresource(r.hist[0].tex, 0, nullptr, h.data(), W * 8, 0);
+			std::vector<float> plain;
+			for (int st = -1; st < 4; st++)
+			{
+				const float cParams2[4] = { st < 0 ? 0 : kSettings[st][0], r.s.clip, r.s.hdrK, r.s.distrust };
+				const float cParams3[4] = { 0, 0, st < 0 ? 0 : kSettings[st][1], 0 };
+				SetConst(r.output, "c_Params2", cParams2);
+				SetConst(r.output, "c_Params3", cParams3);
+				Draw(r.output, r.out, { { "s_History", r.hist[0].srv } }, nullptr);
+				std::vector<float> o = ReadBack(r.out);
+				if (st < 0)
+				{
+					plain = o;
+					continue;
+				}
+				double worst = -1e9;
+				for (size_t i : { (size_t)100 * W + 100, (size_t)100 * W + 101, (size_t)101 * W + 100 })
+					for (int ch = 0; ch < 3; ch++)
+					{
+						double lo = 1e9, hi = -1e9;
+						for (size_t q : { i, i - 1, i + 1, i - W, i + W })
+						{
+							lo = fmin(lo, plain[q * 4 + ch]);
+							hi = fmax(hi, plain[q * 4 + ch]);
+						}
+						const double margin = kSettings[st][1] * (hi - lo), v = o[i * 4 + ch];
+						// (float16 rounding aside)
+						worst = fmax(worst, fmax(v - (hi + margin), fmax(lo - margin, 0) - v) - 0.001 * (hi + margin));
+					}
+				const float* v = &o[((size_t)100 * W + 100) * 4];
+				printf("  (%g, %g, %g) among (%g, %g, %g), sharpness %.1f, overshoot %.2f: (%.2f, %.2f, %.2f)\n", pair[0][0], pair[0][1], pair[0][2],
+					pair[1][0], pair[1][1], pair[1][2], kSettings[st][0], kSettings[st][1], v[0], v[1], v[2]);
+				CHECK(worst <= 0, "limit: %.3f past what the overshoot allows", worst);
+			}
+		}
 	}
 
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);

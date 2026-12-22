@@ -123,7 +123,7 @@ public:
 	const char* HubName() const { return m_def.hubName; }
 	// Polls the keys, then draws if shown. A null device: keys only (tests).
 	void OnPresent(IDirect3DDevice9* dev);
-	void Flush(); // writes unsaved changes now (at exit)
+	void Flush(); // writes unsaved changes now (at exit, and before an "All effects" switch changes the values)
 
 protected:
 	virtual int Count() const { return m_def.itemCount; } // items listed now (a prefix of the table)

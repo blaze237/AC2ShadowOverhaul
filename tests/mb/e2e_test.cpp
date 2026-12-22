@@ -11,6 +11,9 @@
 //   - the game's state at the post draw is its own again
 //   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the F6 menu,
 //     which saves it
+//   - the scene colour left bound by the last frame's post-processing isn't a read: with it bound the
+//     passes still come right before the post draw, which binds it again
+//   - with [SSGI] Enabled=0, the SSGI menu still shows and steps the ini's values, not the defaults
 //   - none while the camera stands still (or moves too little to blur a pixel), on a camera cut, on a
 //     camera snap (a jump too small for a cut, src/mb/snap.h; the frame after it blurs again), on
 //     the first frame after a Reset, or while the all-effects key (F5) has everything off
@@ -73,11 +76,13 @@ float4 Fullscreen(float4 p : POSITION) : POSITION { return p; }
 float4 Ps() : COLOR0 { return 1; }
 )";
 
+static double g_back = 0; // how far the camera has backed away (metres)
+
 // Game-style camera constants: rows of VP * World and World, the camera at eyeX looking along +z.
 static void CameraConstants(IDirect3DDevice9* dev, double eyeX)
 {
 	const double P00 = 1.317, P11 = 1.317 * 16 / 9, n = 0.1, f = 1779, A = f / (f - n), B = -n * f / (f - n);
-	double V[4][4] = { { 1, 0, 0, -eyeX }, { 0, 1, 0, -15 }, { 0, 0, 1, -200 }, { 0, 0, 0, 1 } };
+	double V[4][4] = { { 1, 0, 0, -eyeX }, { 0, 1, 0, -15 }, { 0, 0, 1, -200 + g_back }, { 0, 0, 0, 1 } };
 	double Pm[4][4] = { { P00, 0, 0, 0 }, { 0, P11, 0, 0 }, { 0, 0, A, B }, { 0, 0, 1, 0 } };
 	double Wm[4][4] = { { 1, 0, 0, 95 }, { 0, 1, 0, 12 }, { 0, 0, 1, 207 }, { 0, 0, 0, 1 } };
 	double VP[4][4], WVP[4][4];
@@ -115,6 +120,7 @@ struct Game
 	IDirect3DPixelShader9 *ps, *postPs;
 	MockLog* log;
 	UINT W = 1920, H = 1080;
+	bool leaveBound = false; // the post-processing leaves the scene colour on samplers 0 and 5
 
 	void Create()
 	{
@@ -161,8 +167,11 @@ struct Game
 		dev->SetVertexShader(fsVs);
 		dev->SetPixelShader(postPs);
 		dev->SetTexture(0, t2);
+		if (leaveBound)
+			dev->SetTexture(5, t2);
 		t.post = draw();
-		dev->SetTexture(0, nullptr);
+		if (!leaveBound)
+			dev->SetTexture(0, nullptr);
 		dev->SetRenderTarget(0, bb);
 		t.hud = draw();
 		dev->EndScene();
@@ -192,6 +201,7 @@ int main(int argc, char** argv)
 	if (!E2E_WriteIni(fx))
 		return 1;
 	E2E_SetIni("MotionBlur", "StartEnabled", g_off ? "0" : "1"); // E2E_WriteIni leaves it off for the other suites
+	E2E_SetIni("SSGI", "Intensity", "1.00");
 	HMODULE m = E2E_LoadPlugin();
 	printf("loaded AC2ShadowOverhaul.asi: %s\n", m ? "ok" : "FAILED");
 	if (!m)
@@ -379,6 +389,20 @@ int main(int argc, char** argv)
 	eye += 0.05;
 	checkFrame(g.Frame(eye), on, "moving again");
 
+	printf("== the scene colour left bound by the last frame\n");
+	g.leaveBound = true;
+	for (int f = 0; f < 3; f++)
+	{
+		eye += 0.05;
+		Game::Tags t = g.Frame(eye);
+		checkFrame(t, on, f ? "the scene colour still bound" : "before it's left bound");
+		CHECK(g.log->draws[t.post].tex[5] == g.t2, "the game's other binding of the scene colour not restored");
+	}
+	g.leaveBound = false;
+	g.dev->SetTexture(5, nullptr);
+	eye += 0.05;
+	checkFrame(g.Frame(eye), on, "unbound again");
+
 	printf("== a camera cut\n");
 	eye += 40.0;
 	checkFrame(g.Frame(eye), false, "camera cut");
@@ -489,6 +513,41 @@ int main(int argc, char** argv)
 	GetPrivateProfileStringA("MotionBlur", "NearFadeStart", "", saved[0], sizeof(saved[0]), E2E_INI);
 	GetPrivateProfileStringA("MotionBlur", "NearFadeEnd", "", saved[1], sizeof(saved[1]), E2E_INI);
 	CHECK(!strcmp(saved[0], "3.5") && !strcmp(saved[1], "6.5"), "the near fade wasn't saved (NearFadeStart=%s, NearFadeEnd=%s)", saved[0], saved[1]);
+
+	// With no near fade, a camera backing away has things behind the previous camera, whose motion can't
+	// be measured: that must blur like any motion, not count as a jump.
+	printf("== backing away with no near fade\n");
+	press(VK_F1);
+	press('5');
+	press(VK_RETURN);
+	press('6');
+	for (int k = 0; k < 7; k++)
+		press(VK_LEFT);
+	press(VK_F1);
+	wantNear[0] = 0.0f;
+	wantNear[1] = 1.0f / 6.5f;
+	eye += 0.05;
+	checkFrame(g.Frame(eye), true, "no near fade");
+	for (int f = 0; f < 3; f++)
+	{
+		g_back += 0.3;
+		checkFrame(g.Frame(eye), true, f ? "backing away" : "starting to back away");
+	}
+	g_back += 5.0 / 2;
+	checkFrame(g.Frame(eye), false, "a 2.5 m jump back");
+	g_back += 0.3;
+	checkFrame(g.Frame(eye), true, "backing away after the jump");
+	eye += 0.05;
+	checkFrame(g.Frame(eye), true, "sideways again");
+
+	printf("== the menu of an effect disabled in the ini\n");
+	press(VK_F1);
+	press('2'); // SSGI
+	press(VK_RETURN);
+	press('3'); // Intensity: 1 in the ini
+	press(VK_RIGHT);
+	press(VK_F1);
+	CHECK(E2E_LogCount("Menu: Intensity = 1.25") == 1, "with SSGI disabled its menu didn't step the ini's intensity (1.00)");
 
 	CHECK(E2E_Log().find("Motion blur disabled") == std::string::npos, "motion blur disabled itself: see the log");
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);

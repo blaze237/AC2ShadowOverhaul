@@ -136,8 +136,13 @@ protected:
 	{
 		if (item == ITEM_FOG || item == ITEM_SHAFTS)
 		{
+			// While everything is off so is the view: a change to one effect mustn't save that over the
+			// other's view (3 is the shafts'), which comes back with "All ... effects".
+			int v = g_set.view;
+			if (!g_allOn && !v && (g_allSaved.view == 3) == (item == ITEM_FOG))
+				v = g_allSaved.view;
 			char view[8];
-			snprintf(view, sizeof(view), "%d", g_set.view);
+			snprintf(view, sizeof(view), "%d", v);
 			IniWrite("VolumetricFog", "DebugView", view);
 		}
 	}
@@ -215,7 +220,10 @@ protected:
 		case ITEM_SHAFT_INTENSITY: g_set.shaftsIntensity = g_set.shaftsIntensity + 0.1f * dir; break;
 		case ITEM_SHAFT_LENGTH: g_set.shaftsLength = g_set.shaftsLength + 0.05f * dir; break;
 		case ITEM_SHAFT_THRESHOLD: g_set.shaftsThreshold = g_set.shaftsThreshold + 0.05f * dir; break;
-		default: SetAllOn(dir > 0); break;
+		default:
+			Flush(); // unsaved changes: the values as set, not as the switch leaves them
+			SetAllOn(dir > 0);
+			break;
 		}
 		Vol_ClampSettings();
 		return true;
@@ -239,5 +247,6 @@ void Menu_Flush() { g_menu.Flush(); }
 bool Menu_Init() { return g_menu.Init(); }
 
 void Menu_SetAllOn(bool on) { SetAllOn(on); }
+bool Menu_AllOn() { return g_allOn; }
 
 } // namespace vol

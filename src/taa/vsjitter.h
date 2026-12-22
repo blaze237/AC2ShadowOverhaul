@@ -23,21 +23,43 @@ namespace taa
 
 enum { kJitterReg = 255 };
 
+// The reversed depth buffer (core/reversez.h) uses the same rewrite: after the jitter, z becomes a
+// mix of the clip-space w and z that c254 chooses,
+//
+//     mad rT.z, c254.y, rT.z, rT.z
+//     mad rT.z, c254.x, rT.w, rT.z
+//     add rT.z, rT.z, c254.z          // z' = z (1 + c254.y) + w c254.x + c254.z
+//
+// so c254 = 0 leaves z as it is. Full-screen shaders get this part too (their depth has to be
+// reversed like any other), without the jitter. The z/w the game writes to its z/w target is an
+// interpolator of its own, which keeps the game's z.
+enum { kDepthReg = 254 };
+
+enum VsParts
+{
+	VS_JITTER = 1,
+	VS_DEPTH = 2,
+};
+
 struct VsJitterInfo
 {
 	int posType = -1;   // register type of the position output (6 = o#, 4 = oPos)
 	int posReg = -1;    // its number
 	int temp = -1;      // temp register the position goes through
-	size_t insertAt = 0; // token index (original code) where the two instructions are inserted
+	size_t insertAt = 0; // token index (original code) where the instructions are inserted
+	bool jitter = false; // the jitter was added
+	bool depth = false;  // the depth mix was added
+	bool world = false;  // the position goes through a matrix of the game's (not a full-screen pass)
 };
 
-// Returns true and fills `out` when the shader was rewritten; otherwise `reason` says why not.
-// `info` is filled as far as the analysis got.
-bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason);
+// Returns true and fills `out` when the shader was rewritten with any of the wanted `parts`
+// (VsParts; info.jitter / info.depth say which). `reason` says why the jitter, or else the depth
+// mix, was left out; empty if nothing was. `info` is filled as far as the analysis got.
+bool VsJitter_Rewrite(const DWORD* code, std::vector<DWORD>& out, VsJitterInfo& info, std::string& reason, unsigned parts = VS_JITTER);
 
 // Does this vertex shader read c255 from the device (so needs the game's value there, not the
 // jitter)? True also when it can't tell (vs_1_x, unparsable, relative addressing without a constant
 // table); false for a c255 the shader defines itself.
-bool VsJitter_ReadsJitterReg(const DWORD* code);
+bool VsJitter_ReadsJitterReg(const DWORD* code, int reg = kJitterReg); // or another register of ours
 
 } // namespace taa

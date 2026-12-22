@@ -22,7 +22,8 @@ float4 c_Targets: register(c8); // Composite: the indirect light (x), sun light 
 
 sampler2D s_Depth    : register(s0); // game z/w, R32F, full res (point)
 sampler2D s_Geo      : register(s1); // GTAO: the shared geometry prep (core/geoprep.h): view normal, view z (point)
-sampler2D s_AO       : register(s1); // Blur / Composite: r = AO, g = view z, b = contact shadow (point)
+sampler2D s_AO       : register(s1); // Blur (point) / Composite (bilinear): r = AO, g = view z, b = contact shadow
+sampler2D s_HalfZ    : register(s2); // GTAO: the prep's view z at full precision, R32F, half res (point)
 sampler2D s_Indirect : register(s2); // indirect light x (1 - fog), full res (point)
 sampler2D s_Sun      : register(s3); // shadowed sun light x (1 - fog), full res (point)
 
@@ -92,8 +93,10 @@ float3 DepthNormal(float2 px, float3 P)
 	float3 pr = ViewPos(px + float2(1, 0), FetchZ(px + float2(1, 0)));
 	float3 pu = ViewPos(px - float2(0, 1), FetchZ(px - float2(0, 1)));
 	float3 pd = ViewPos(px + float2(0, 1), FetchZ(px + float2(0, 1)));
-	float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
-	float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
+	bool right = px.x < 1.0 || (px.x < c_Full.x - 1.0 && abs(pr.z - P.z) < abs(P.z - pl.z));
+	bool below = px.y < 1.0 || (px.y < c_Full.y - 1.0 && abs(pd.z - P.z) < abs(P.z - pu.z));
+	float3 dx = right ? pr - P : P - pl;
+	float3 dy = below ? pd - P : P - pu;
 	float3 N = normalize(cross(dx, dy));
 	return dot(N, P) > 0 ? -N : N;
 }
@@ -156,19 +159,21 @@ float4 PS_GTAO(VPOS_T vposIn : VPOS) : COLOR
 {
 	float2 vpos = PIXEL(vposIn);
 	float2 px = vpos * 2.0; // top-left full-res pixel of this 2x2 block
-	float d = tex2Dlod(s_Depth, float4((px + 0.5) * c_Full.zw, 0, 0)).x;
-	float z = LinearZ(d);
-	if (d >= 1.0)
+	float4 uvHere = float4((vpos + 0.5) * c_Half.zw, 0, 0);
+	float z = tex2Dlod(s_HalfZ, uvHere).x;
+	float4 geo = tex2Dlod(s_Geo, uvHere);
+	if (geo.w <= 0)
 		return float4(1, z, 1, 0); // sky
 
-	float3 P = ViewPos(px, z);
+	// The view position of texel q is float3((q * toView.xy + toView.zw) * z, z) (ViewPos of pixel 2q).
+	float4 toView = float4(float2(4.0, -4.0) * c_Full.zw, float2(-1.0, 1.0) - c_Proj2.xy) / c_Proj.zwzw;
+	float3 P = float3((vpos * toView.xy + toView.zw) * z, z);
 	float3 V = normalize(-P);
 
-	// The normal from the shared geometry prep (the same full-res pixel 2 x vpos, the same
-	// reconstruction this pass used to do itself; for GTAO only, the contact shadows take the depth's). The position stays from the full-precision z/w
-	// target: the prep's half-float z is off by up to 1/2048 of the distance, which next to the
-	// full-precision depths of the samples would tilt the horizons on distant surfaces.
-	float3 N = tex2Dlod(s_Geo, float4((vpos + 0.5) * c_Half.zw, 0, 0)).xyz;
+	// The normal from the shared geometry prep (the same full-res pixel 2 x vpos; for GTAO only, the
+	// contact shadows take the depth's). The depths come from its full-precision target: its half-float
+	// z is off by up to 1/2048 of the distance, which would tilt the horizons on distant surfaces.
+	float3 N = geo.xyz;
 
 	// Per-pixel rotation and step offset (interleaved gradient noise; the blur removes the pattern).
 	// c_Proj2.zw is added to them: always 0 now (the same pattern every frame, as the blur expects;
@@ -185,7 +190,8 @@ float4 PS_GTAO(VPOS_T vposIn : VPOS) : COLOR
 	float falloffRange = c_Params.w * c_Params.x;
 	float falloffMul = -1.0 / falloffRange;
 	float falloffAdd = (c_Params.x - falloffRange) / falloffRange + 1.0;
-	float minStep = 1.3 / radiusPx;
+	float radius = 0.5 * radiusPx; // texels
+	float minStep = 1.3 / radius;
 
 	float visibility = 0;
 	[loop] for (int s = 0; s < SLICES; s++)
@@ -206,11 +212,18 @@ float4 PS_GTAO(VPOS_T vposIn : VPOS) : COLOR
 		{
 			float t = (j + noiseB) / STEPS;
 			t = t * t + minStep;
-			float2 o = round(omega * (t * radiusPx));
-			float3 d0 = ViewPos(px + o, FetchZ(px + o)) - P;
-			float3 d1 = ViewPos(px - o, FetchZ(px - o)) - P;
+			float2 o = round(omega * (t * radius));
+			float2 q0 = vpos + o, q1 = vpos - o;
+			float2 uv0 = (q0 + 0.5) * c_Half.zw, uv1 = (q1 + 0.5) * c_Half.zw;
+			float z0 = tex2Dlod(s_HalfZ, float4(uv0, 0, 0)).x, z1 = tex2Dlod(s_HalfZ, float4(uv1, 0, 0)).x;
+			float3 d0 = float3((q0 * toView.xy + toView.zw) * z0, z0) - P;
+			float3 d1 = float3((q1 * toView.xy + toView.zw) * z1, z1) - P;
 			float l0 = length(d0), l1 = length(d1);
 			float w0 = saturate(l0 * falloffMul + falloffAdd), w1 = saturate(l1 * falloffMul + falloffAdd);
+			// Off the screen: no sample. The fetch is clamped to the edge's depth, which stands in front of
+			// a surface receding past the edge (a dark band along it).
+			w0 = all(abs(uv0 - 0.5) < 0.5) ? w0 : 0;
+			w1 = all(abs(uv1 - 0.5) < 0.5) ? w1 : 0;
 			hc0 = max(hc0, lerp(lowCos0, dot(d0, V) / l0, w0));
 			hc1 = max(hc1, lerp(lowCos1, dot(d1, V) / l1, w1));
 		}
@@ -277,23 +290,26 @@ float4 PS_BlurNarrow(VPOS_T vposIn : VPOS) : COLOR
 // View modes (no blending): 1 = AO, 2 = the indirect light buffer, 3 = contact shadows, 4 = the sun
 // light buffer.
 
+// One of the light targets. One the opaque pass didn't write this frame (ao.cpp binds only what
+// something reads) holds an older frame's light, or nothing defined: not read, no light removed.
+float3 Light(sampler2D light, float2 uv, float written)
+{
+	float3 c = 0;
+	[branch] if (written > 0.5)
+		c = tex2Dlod(light, float4(uv, 0, 0)).rgb;
+	return c;
+}
+
 float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 {
 	float2 vpos = PIXEL(vposIn);
 	float2 uv = (vpos + 0.5) * c_Full.zw;
 	float d = tex2Dlod(s_Depth, float4(uv, 0, 0)).x;
-	// A target the opaque pass didn't write this frame (ao.cpp binds only what something reads) holds
-	// an older frame's light, or nothing defined: not read, no light removed.
-	float3 indirect = 0, sun = 0;
-	[branch] if (c_Targets.x > 0.5)
-		indirect = tex2Dlod(s_Indirect, float4(uv, 0, 0)).rgb;
-	[branch] if (c_Targets.y > 0.5)
-		sun = tex2Dlod(s_Sun, float4(uv, 0, 0)).rgb;
 	float view = c_Params2.y;
 	if (view > 3.5)
-		return float4(sun, 1);
+		return float4(Light(s_Sun, uv, c_Targets.y), 1);
 	if (view > 1.5 && view < 2.5)
-		return float4(indirect, 1);
+		return float4(Light(s_Indirect, uv, c_Targets.x), 1);
 	if (d >= 1.0)
 		return view > 0.5 ? float4(1, 1, 1, 1) : float4(0, 0, 0, 0);
 	float z = LinearZ(d);
@@ -301,32 +317,43 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 	// AO texel i was computed for full-res pixel 2i: blend the four around this pixel, weighted
 	// by distance and by how close their depth is to this pixel's.
 	float2 h = vpos * 0.5;
-	float2 i0 = floor(h);
-	float2 f = h - i0;
-	float2 uv0 = (i0 + 0.5) * c_Half.zw;
-	float3 a00 = tex2Dlod(s_AO, float4(uv0, 0, 0)).xyz;
-	float3 a10 = tex2Dlod(s_AO, float4(uv0 + float2(c_Half.z, 0), 0, 0)).xyz;
-	float3 a01 = tex2Dlod(s_AO, float4(uv0 + float2(0, c_Half.w), 0, 0)).xyz;
-	float3 a11 = tex2Dlod(s_AO, float4(uv0 + c_Half.zw, 0, 0)).xyz;
-	float4 w = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y) + 0.01;
-	float4 dz = abs(float4(a00.y, a10.y, a01.y, a11.y) - z) / (0.05 * z);
-	float4 match = saturate(1.0 - dz);
 	float ao, contact;
-	[branch] if (dot(match, 1) > 0)
+	// One bilinear read does where that finds this pixel's own depth: the four are on its surface then
+	// (or it is texel i's own pixel), and the weights below would be the bilinear ones.
+	float3 all4 = tex2Dlod(s_AO, float4((h + 0.5) * c_Half.zw, 0, 0)).xyz;
+	[branch] if (abs(all4.y - z) < 0.005 * z)
 	{
-		w *= match + 0.001;
-		ao = dot(w, float4(a00.x, a10.x, a01.x, a11.x)) / dot(w, 1);
-		contact = saturate(dot(w, float4(a00.z, a10.z, a01.z, a11.z)) / dot(w, 1));
+		ao = all4.x;
+		contact = saturate(all4.z);
 	}
 	else
 	{
-		// None of the four is at this pixel's depth (a thin object, a pole or a rope, that only this
-		// pixel and not the texel's pixel 2i hit): take the nearest in depth rather than averaging
-		// the background around it, which would draw a dark outline.
-		float dmin = min(min(dz.x, dz.y), min(dz.z, dz.w));
-		float3 a = dz.x == dmin ? a00 : (dz.y == dmin ? a10 : (dz.z == dmin ? a01 : a11));
-		ao = a.x;
-		contact = saturate(a.z);
+		float2 i0 = floor(h);
+		float2 f = h - i0;
+		float2 uv0 = (i0 + 0.5) * c_Half.zw;
+		float3 a00 = tex2Dlod(s_AO, float4(uv0, 0, 0)).xyz;
+		float3 a10 = tex2Dlod(s_AO, float4(uv0 + float2(c_Half.z, 0), 0, 0)).xyz;
+		float3 a01 = tex2Dlod(s_AO, float4(uv0 + float2(0, c_Half.w), 0, 0)).xyz;
+		float3 a11 = tex2Dlod(s_AO, float4(uv0 + c_Half.zw, 0, 0)).xyz;
+		float4 w = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y) + 0.01;
+		float4 dz = abs(float4(a00.y, a10.y, a01.y, a11.y) - z) / (0.05 * z);
+		float4 match = saturate(1.0 - dz);
+		if (dot(match, 1) > 0)
+		{
+			w *= match + 0.001;
+			ao = dot(w, float4(a00.x, a10.x, a01.x, a11.x)) / dot(w, 1);
+			contact = saturate(dot(w, float4(a00.z, a10.z, a01.z, a11.z)) / dot(w, 1));
+		}
+		else
+		{
+			// None of the four is at this pixel's depth (a thin object, a pole or a rope, that only this
+			// pixel and not the texel's pixel 2i hit): take the nearest in depth rather than averaging
+			// the background around it, which would draw a dark outline.
+			float dmin = min(min(dz.x, dz.y), min(dz.z, dz.w));
+			float3 a = dz.x == dmin ? a00 : (dz.y == dmin ? a10 : (dz.z == dmin ? a01 : a11));
+			ao = a.x;
+			contact = saturate(a.z);
+		}
 	}
 	ao = pow(saturate(ao), c_Params2.x);
 	if (view > 2.5)
@@ -335,7 +362,13 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 		return float4(ao, ao, ao, 1);
 	// A little less than all of it at most: the targets and the scene colour are rounded to half
 	// floats separately, and taking off more than the scene got would leave it below zero.
-	return float4((indirect * (1.0 - ao) + sun * (1.0 - contact)) * 0.998, 0);
+	// (Each light is read only where some of it goes: most pixels have no contact shadow.)
+	float3 remove = 0;
+	[branch] if (ao < 0.9995)
+		remove = Light(s_Indirect, uv, c_Targets.x) * (1.0 - ao);
+	[branch] if (contact < 0.9995)
+		remove += Light(s_Sun, uv, c_Targets.y) * (1.0 - contact);
+	return float4(remove * 0.998, 0);
 }
 
 // ---- Frame dump: copy a depth texture (INTZ) into a colour target so it can be read back -------

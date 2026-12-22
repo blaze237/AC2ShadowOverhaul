@@ -9,6 +9,7 @@
 #include "ao.h"
 #include "core/menu.h"
 #include "core/gputimer.h"
+#include "core/reversez.h"
 #include <d3d9.h>
 #include <stdio.h>
 
@@ -33,6 +34,7 @@ enum
 	ITEM_CH_SCALE,
 	ITEM_CH_MIN,
 	ITEM_CH_MAX,
+	ITEM_REVERSE_Z,
 	ITEM_ALL_ON,     // master switch for every effect; not saved
 	ITEM_FRAME_DUMP, // writes a frame dump ([Debug] FrameDump=1 only); not a setting
 	ITEM_COUNT
@@ -54,6 +56,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Hardening penumbra", "SoftShadows", "PenumbraScale", true },
 	{ "Hardening min width", "SoftShadows", "MinWidth", true },
 	{ "Hardening max width", "SoftShadows", "MaxWidth", true },
+	{ "Precise far depth", "DepthBuffer", "StartEnabled", true },
 	{ "All shadow effects", nullptr, nullptr, true },
 	{ "Frame dump", nullptr, nullptr, false },
 };
@@ -73,7 +76,7 @@ int AoMode() { return AO_View() ? AO_View() + 1 : AO_Active() ? 1 : 0; }
 bool g_allOn = true;
 struct
 {
-	bool tweaks, soft, ao, cs;
+	bool tweaks, soft, ao, cs, reverseZ;
 	int view;
 } g_allSaved;
 
@@ -84,10 +87,11 @@ void SetAllOn(bool on)
 	g_allOn = on;
 	if (!on)
 	{
-		g_allSaved = { Shadows_TweaksOn(), SoftShadows_Active(), AO_Active(), CS_Active(), AO_View() };
+		g_allSaved = { Shadows_TweaksOn(), SoftShadows_Active(), AO_Active(), CS_Active(), core::ReverseZ_On(), AO_View() };
 		if (Shadows_Installed())
 			Shadows_SetTweaksOn(false);
 		SoftShadows_SetActive(false);
+		core::ReverseZ_SetOn(false);
 		if (AO_Enabled())
 		{
 			AO_SetView(0);
@@ -101,6 +105,8 @@ void SetAllOn(bool on)
 		// everything was off stays on (the snapshot is older than that edit, so it mustn't win).
 		if (Shadows_Installed() && g_allSaved.tweaks)
 			Shadows_SetTweaksOn(true);
+		if (g_allSaved.reverseZ)
+			core::ReverseZ_SetOn(true);
 		if (g_allSaved.soft)
 			SoftShadows_SetActive(true);
 		if (AO_Enabled())
@@ -170,6 +176,9 @@ protected:
 		case ITEM_CH_MAX:
 			snprintf(buf, n, "%.2f", SoftShadows_Pcss().maxWidth);
 			break;
+		case ITEM_REVERSE_Z:
+			snprintf(buf, n, "%d", core::ReverseZ_On() ? 1 : 0);
+			break;
 		default:
 			buf[0] = 0;
 			break;
@@ -204,22 +213,22 @@ protected:
 				snprintf(buf, n, "OFF (game's filter)");
 			break;
 		case ITEM_AO_MODE:
-			snprintf(buf, n, "%s", !AO_Enabled() ? "n/a (Enabled=0)" : kAoModes[AoMode()]);
+			snprintf(buf, n, "%s", !AO_Configured() ? "n/a (Enabled=0)" : kAoModes[AoMode()]);
 			break;
 		case ITEM_AO_RADIUS:
-			snprintf(buf, n, "%.2f m", AO_Radius());
+			snprintf(buf, n, AO_Configured() ? "%.2f m" : "n/a (Enabled=0)", AO_Radius());
 			break;
 		case ITEM_AO_STRENGTH:
-			snprintf(buf, n, "%.2f", AO_Strength());
+			snprintf(buf, n, AO_Configured() ? "%.2f" : "n/a (Enabled=0)", AO_Strength());
 			break;
 		case ITEM_CS_ON:
-			snprintf(buf, n, "%s", !AO_Enabled() ? "n/a (Enabled=0)" : CS_Active() ? "ON" : "OFF");
+			snprintf(buf, n, "%s", !CS_Configured() ? "n/a (Enabled=0)" : CS_Active() ? "ON" : "OFF");
 			break;
 		case ITEM_CS_LENGTH:
-			snprintf(buf, n, "%.2f m", CS_Length());
+			snprintf(buf, n, CS_Configured() ? "%.2f m" : "n/a (Enabled=0)", CS_Length());
 			break;
 		case ITEM_CS_STRENGTH:
-			snprintf(buf, n, "%.2f", CS_Strength());
+			snprintf(buf, n, CS_Configured() ? "%.2f" : "n/a (Enabled=0)", CS_Strength());
 			break;
 		case ITEM_NORMALS:
 			// For AO, contact shadows and SSGI: n/a only with all three off in the ini.
@@ -237,6 +246,9 @@ protected:
 		case ITEM_CH_MAX:
 			snprintf(buf, n, "%.2f texels", SoftShadows_Pcss().maxWidth);
 			break;
+		case ITEM_REVERSE_Z:
+			snprintf(buf, n, "%s", core::ReverseZ_Status());
+			break;
 		case ITEM_ALL_ON:
 			snprintf(buf, n, "%s", g_allOn ? "ON" : "OFF (vanilla)");
 			break;
@@ -246,6 +258,8 @@ protected:
 		}
 	}
 
+	// AO's and contact shadows' own settings do nothing (and aren't read from the ini) with Enabled=0:
+	// changing them here would save over what the ini has.
 	bool Change(int item, int dir) override
 	{
 		switch (item)
@@ -273,7 +287,7 @@ protected:
 		}
 		case ITEM_AO_MODE:
 		{
-			if (!AO_Enabled())
+			if (!AO_Configured())
 				return false;
 			int mode = AoMode() + dir;
 			mode = mode < 0 ? 0 : mode > 5 ? 5 : mode;
@@ -282,21 +296,29 @@ protected:
 			return true;
 		}
 		case ITEM_AO_RADIUS:
+			if (!AO_Configured())
+				return false;
 			AO_SetRadius(AO_Radius() + 0.25f * dir);
 			return true;
 		case ITEM_AO_STRENGTH:
+			if (!AO_Configured())
+				return false;
 			AO_SetStrength(AO_Strength() + 0.25f * dir);
 			return true;
 		case ITEM_CS_ON:
-			if (!AO_Enabled())
+			if (!CS_Configured())
 				return false;
 			CS_SetOn(dir > 0);
 			return true;
 		case ITEM_CS_LENGTH:
+			if (!CS_Configured())
+				return false;
 			// 0.05 m steps up to half a metre, 0.25 m above
 			CS_SetLength(CS_Length() + ((dir > 0 ? CS_Length() < 0.499f : CS_Length() < 0.501f) ? 0.05f : 0.25f) * dir);
 			return true;
 		case ITEM_CS_STRENGTH:
+			if (!CS_Configured())
+				return false;
 			CS_SetStrength(CS_Strength() + 0.1f * dir);
 			return true;
 		case ITEM_NORMALS:
@@ -320,7 +342,13 @@ protected:
 			SoftShadows_SetPcss(p);
 			return true;
 		}
+		case ITEM_REVERSE_Z:
+			if (!core::ReverseZ_Configured())
+				return false;
+			core::ReverseZ_SetOn(dir > 0);
+			return true;
 		case ITEM_ALL_ON:
+			Flush(); // unsaved changes: the values as set, not as the switch leaves them
 			SetAllOn(dir > 0);
 			return true;
 		default: // frame dump: Right writes one (not a setting, nothing to log or save)

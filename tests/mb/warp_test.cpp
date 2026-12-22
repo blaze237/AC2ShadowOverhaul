@@ -278,13 +278,13 @@ static void Draw(Pass& p, const Target& out, const std::vector<std::pair<const c
 
 // ---- The frame ---------------------------------------------------------------------------------
 
-static Camera MakeCamera(double eyeX, double yaw = 0)
+static Camera MakeCamera(double eyeX, double yaw = 0, double eyeZ = 0)
 {
-	// Looking along +z from (eyeX, 0, 0), turned yaw radians about y; g_World = identity, so
+	// Looking along +z from (eyeX, 0, eyeZ), turned yaw radians about y; g_World = identity, so
 	// g_WorldViewProj = P * V.
 	Mat4 P = { { { kP00, 0, 0, 0 }, { 0, kP11, 0, 0 }, { 0, 0, kA, kB }, { 0, 0, 1, 0 } } };
 	const double c = cos(yaw), s = sin(yaw);
-	Mat4 V = { { { c, 0, -s, -c * eyeX }, { 0, 1, 0, 0 }, { s, 0, c, -s * eyeX }, { 0, 0, 0, 1 } } };
+	Mat4 V = { { { c, 0, -s, -c * eyeX + s * eyeZ }, { 0, 1, 0, 0 }, { s, 0, c, -s * eyeX - c * eyeZ }, { 0, 0, 0, 1 } } };
 	Mat4 vp = Mul(P, V);
 	float wvp[16], world[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	for (int r = 0; r < 4; r++)
@@ -422,7 +422,7 @@ static Result RunCase(const Case& cs)
 		std::vector<float> tile = Read(tTile), ref = Read(tTileRef);
 		size_t bad = 0, first = 0;
 		for (size_t i = 0; i < tile.size(); i++)
-			if (memcmp(&tile[i], &ref[i], 4) != 0 && !bad++)
+			if (i % 4 != 2 && tile[i] != ref[i] && !bad++) // z is the spread, checked below
 				first = i;
 		CHECK(bad == 0, "%s (K %u): the two-pass tile max differs from the single pass in %zu values (first at tile %zu,%zu: %g, expected %g)",
 			cs.name, K, bad, first / 4 % tx, first / 4 / tx, bad ? tile[first] : 0.0f, bad ? ref[first] : 0.0f);
@@ -432,6 +432,25 @@ static Result RunCase(const Case& cs)
 		printf("  tiles (K %u, %ux%u, longest %.2f px): %s\n", K, tx, ty, longest, bad ? "DIFFER from the single pass" : "same as the single pass");
 	}
 	Draw(g_nmax, tNmax, { { "s_0", tTile.srv } });
+	{
+		// The spread (z): no pixel of a tile's 3 x 3 neighbourhood may differ from its longest velocity by more.
+		std::vector<float> nmax = Read(tNmax), prep = Read(tPrep);
+		size_t bad = 0;
+		float over = 0;
+		for (UINT y = 0; y < H; y++)
+			for (UINT x = 0; x < W; x++)
+				for (int k = 0; k < 9; k++)
+				{
+					const int nx = (int)(x / K) + k % 3 - 1, ny = (int)(y / K) + k / 3 - 1;
+					if (nx < 0 || ny < 0 || nx >= (int)tx || ny >= (int)ty)
+						continue;
+					const float *n = &nmax[((size_t)ny * tx + nx) * 4], *v = &prep[((size_t)y * W + x) * 4];
+					const float d = hypotf(v[0] - n[0], v[1] - n[1]) - n[2];
+					bad += d > 0.02f + 0.002f * n[2]; // the half floats' rounding
+					over = fmaxf(over, d);
+				}
+		CHECK(bad == 0, "%s (K %u): %zu velocities differ from the neighbourhood's longest by more than its spread (by %.3f px at most)", cs.name, K, bad, over);
+	}
 	Draw(g_recon, tOut, { { "s_0", tColour.srv }, { "s_1", tPrep.srv }, { "s_2", tNmax.srv } });
 
 	res.out = Read(tOut);
@@ -439,7 +458,7 @@ static Result RunCase(const Case& cs)
 	// The plugin's estimate (still.h) must never be under what the prep pass gives (clamped to K).
 	for (size_t i = 0; i < res.prep.size(); i += 4)
 		res.longest = fmaxf(res.longest, sqrtf(res.prep[i] * res.prep[i] + res.prep[i + 1] * res.prep[i + 1]));
-	res.estimate = mb::LongestHalfStreak(now, reproj, W, H, 0.0f, 0.0f, cs.strength, 1.0f, cs.nearStart, cs.nearEnd);
+	res.estimate = mb::LongestHalfStreak(now, reproj, W, H, 0.0f, 0.0f, cs.strength, 1.0f, cs.nearStart, cs.nearEnd).longest;
 	CHECK(res.estimate >= res.longest * 0.999f - 1e-4f, "%s: the CPU's longest half-streak %.4f px is under the prep pass's %.4f px", cs.name, res.estimate,
 		res.longest);
 	for (Target* t : { &tColour, &tZw, &tPrep, &tTileRows, &tTile, &tNmax, &tTileRef, &tOut })
@@ -764,6 +783,34 @@ int main()
 		CHECK(mb::IsSnap(100.0f, 90.0f, true, cap, 2.1, f20), "snap: 2.1 m in a 20 fps frame passes as motion");
 		CHECK(mb::IsSnap(100.0f, 90.0f, true, cap, 4.1, 1.0), "snap: a long hitch stretches the limit past 4 m");
 		CHECK(!mb::IsSnap(100.0f, 90.0f, true, cap, 3.9, 1.0), "snap: a long hitch's limit is below 4 m");
+	}
+	{
+		// With no near fade, a camera backing away leaves what is right in front of it behind the previous
+		// camera: its motion isn't known. It must blur, and be no jump, nor hide one.
+		printf("== snap: a camera backing away with no near fade (still.h, snap.h)\n");
+		const float cap = 16.0f;
+		const double f60 = 1.0 / 60;
+		auto motion = [&](double back, double yaw) { // from the camera at 0 to one `back` metres behind it, turned by yaw
+			Camera now = MakeCamera(0, 0), then = MakeCamera(0, yaw, back);
+			float reproj[4][4];
+			ReprojectionMatrix(now, then, reproj);
+			return mb::LongestHalfStreak(now, reproj, 1920, 1080, 0, 0, 0.5f, 1.0f, 0.0f, 7.0f);
+		};
+		auto snap = [&](const mb::CameraMotion& m, const mb::CameraMotion& last, double moved) {
+			return mb::IsSnap(mb::ComparedMotion(m, last), mb::ComparedMotion(last, m), true, cap, moved, f60);
+		};
+		const mb::CameraMotion walk = motion(-0.05, 0), back = motion(0.3, 0), slowTurn = motion(-0.05, 0.002), backTurn = motion(0.3, 0.3),
+			turn = motion(-0.05, 0.3), backSlowTurn = motion(0.3, 0.002);
+		printf("  forward %.1f px (sky %.2f), back %s (sky %.2f), back and turning %s (sky %.1f)\n", walk.longest, walk.sky,
+			back.known ? "known" : "unknown", back.sky, backTurn.known ? "known" : "unknown", backTurn.sky);
+		CHECK(walk.known && !back.known && !backTurn.known && !backSlowTurn.known && turn.known, "snap: the cases aren't what they stand for");
+		CHECK(back.longest > mb::kStillHalfStreak && back.longest > cap, "snap: an unknown motion could be taken for a still camera");
+		CHECK(!snap(back, walk, 0.3), "snap: starting to back away counts as a jump");
+		CHECK(!snap(back, back, 0.3) && !snap(walk, back, 0.05), "snap: backing away, or no longer, counts as a jump");
+		CHECK(!snap(backTurn, backTurn, 0.3), "snap: backing away in a steady turn counts as a jump");
+		CHECK(snap(backTurn, slowTurn, 0.3), "snap: a sudden turn while starting to back away passes as motion");
+		CHECK(snap(turn, backSlowTurn, 0.05), "snap: a sudden turn after backing away passes as motion");
+		CHECK(snap(back, back, 1.2), "snap: 1.2 m back in a 60 fps frame passes as motion");
 	}
 	printf(g_failures ? "FAILED (%d)\n" : "all passed\n", g_failures);
 	return g_failures ? 1 : 0;

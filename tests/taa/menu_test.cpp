@@ -45,6 +45,13 @@ int main()
 	IniSetPath(ini.c_str());
 	LogInit("menu_test.log", true);
 	core::Menu_SetInputForTests(FakeAsyncKeyState, FakeFocus);
+	// Disabled in the ini: off, but its settings are the ini's (its menu shows and saves them).
+	WritePrivateProfileStringA("TAA", "Enabled", "0", ini.c_str());
+	WritePrivateProfileStringA("TAA", "Sharpness", "1.25", ini.c_str());
+	CHECK(!Taa_Init() && !Taa_Active(), "[TAA] Enabled=0 didn't switch it off");
+	CHECK(fabsf(Taa_GetSettings().sharpness - 1.25f) < 1e-4f, "disabled: sharpness %.2f, not the ini's 1.25", Taa_GetSettings().sharpness);
+	WritePrivateProfileStringA("TAA", "Enabled", "1", ini.c_str());
+	WritePrivateProfileStringA("TAA", "Sharpness", "0.50", ini.c_str());
 	Taa_Init();
 	Menu_Init();
 	TaaSettings t0 = Taa_GetSettings();

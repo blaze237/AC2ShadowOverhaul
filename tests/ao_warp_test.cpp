@@ -13,6 +13,9 @@
 // removes exactly (1 - AO) x indirect + (1 - contact) x sun. Writes ao_warp_ao.png,
 // ao_warp_contact.png and ao_warp_composite.png to look at.
 //
+// The screen's edges (default scene only): a sloped plane's normals, AO and contact shadows in the
+// first and last rows and columns, at an even and an odd size.
+//
 // TAA (default scene only):
 //  - TAA off: GTAO, blur and composite with the noise offsets at 0 give exactly the output of the
 //    shaders before they took offsets (hashes of every target, recorded from those shaders);
@@ -95,6 +98,7 @@ struct Constants
 	std::vector<uint8_t> data;
 	std::vector<std::pair<std::string, UINT>> vars;
 	std::vector<std::pair<std::string, UINT>> textures; // sampler name -> texture slot (assigned by use in SM4)
+	std::vector<std::pair<std::string, UINT>> samplers; // ... -> sampler slot
 };
 static bool Reflect(ID3DBlob* code, Constants& c)
 {
@@ -109,6 +113,8 @@ static bool Reflect(ID3DBlob* code, Constants& c)
 		r->GetResourceBindingDesc(i, &b);
 		if (b.Type == D3D_SIT_TEXTURE)
 			c.textures.push_back({ b.Name, b.BindPoint });
+		if (b.Type == D3D_SIT_SAMPLER)
+			c.samplers.push_back({ b.Name, b.BindPoint });
 	}
 	ID3D11ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByName("$Globals");
 	D3D11_SHADER_BUFFER_DESC bd = {};
@@ -423,8 +429,10 @@ static void R2(unsigned frame, float out[2])
 // were added (src/shaders/ao.hlsl and src/core/shaders/geoprep.hlsl of commit 7a64ec5): without TAA
 // nothing may change, not one bit. (Recorded on WARP; a different WARP version could round
 // differently, in which case the shaders of that commit give the new numbers.) Since updated for
-// two deliberate changes: the contact shadows take the depth's normal (GTAO's b, so the blurred AO
-// and composite too), and the composite removes 0.998 of the light.
+// deliberate changes: the contact shadows take the depth's normal (GTAO's b, so the blurred AO
+// and composite too), the composite removes 0.998 of the light, and at the screen's edges the normal
+// comes from the inner neighbour and GTAO leaves out samples off the screen (only the texels there
+// changed: the first column's normals, the AO within its radius of an edge).
 // Half-float rounding of a value (round to nearest even), as a target stores it.
 static float ToHalf(float v)
 {
@@ -452,8 +460,9 @@ static void OctEncode(const float n[3], float& a, float& b)
 	b = py + 2;
 }
 
-static const uint64_t kTodayGeo = 0x9F106A3B0750CED6ull, kTodayGtao = 0xC7F8BA6EB2E549BFull, kTodayAo = 0xD88B7E9E5DC1C10Bull,
-					  kTodayComposite = 0xBA8D752B4C2426A7ull;
+// GTAO and what follows recorded again (2026-12-22) when it started reading the half-res view z.
+static const uint64_t kTodayGeo = 0x5043991885585486ull, kTodayGtao = 0xBC14A3F5167D5B7Eull, kTodayAo = 0x9BC5048A900F15ADull,
+					  kTodayComposite = 0x1F596E44FAC9DF73ull;
 
 int main(int argc, char** argv)
 {
@@ -570,6 +579,18 @@ int main(int argc, char** argv)
 	ID3D11SamplerState* point = nullptr;
 	dev->CreateSamplerState(&smp, &point);
 	ID3D11SamplerState* samplers[5] = { point, point, point, point, point };
+	smp.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+	ID3D11SamplerState* linear = nullptr; // the composite's s_AO
+	dev->CreateSamplerState(&smp, &linear);
+	// The geometry prep's second target (view z, R32F), one per size, as the last prep of that size left it.
+	std::vector<std::pair<std::pair<UINT, UINT>, Target>> halfZ;
+	auto halfZFor = [&](UINT w, UINT h) -> Target& {
+		for (auto& t : halfZ)
+			if (t.first.first == w && t.first.second == h)
+				return t.second;
+		halfZ.push_back({ { w, h }, MakeTarget(dev, w, h, DXGI_FORMAT_R32_FLOAT) });
+		return halfZ.back().second;
+	};
 	D3D11_BLEND_DESC bl = {};
 	bl.RenderTarget[0].BlendEnable = TRUE;
 	bl.RenderTarget[0].SrcBlend = bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
@@ -639,13 +660,17 @@ int main(int argc, char** argv)
 		}
 		ID3D11ShaderResourceView* none[5] = {};
 		ctx->PSSetShaderResources(0, 5, none);
-		ctx->OMSetRenderTargets(1, &out.rtv, nullptr);
+		const bool prep = ps == geoPs || ps == geoNormalsPs;
+		ID3D11RenderTargetView* rts[2] = { out.rtv, prep ? halfZFor(w, h).rtv : nullptr };
+		ctx->OMSetRenderTargets(prep ? 2 : 1, rts, nullptr);
 		static const char* const names[5] = { "s_Depth", "s_AO", "s_Indirect", "s_Sun", "s_Geo" };
 		for (auto& t : c.textures)
 		{
 			for (int k = 0; k < 5; k++)
 				if (t.first == names[k] && t.second < 5)
 					ctx->PSSetShaderResources(t.second, 1, &srvs[k]);
+			if (t.first == "s_HalfZ")
+				ctx->PSSetShaderResources(t.second, 1, &halfZFor(w, h).srv);
 			for (int k = 0; k < 2; k++)
 				if (t.first == (k ? "s_NormalB" : "s_NormalA") && t.second < 5)
 					ctx->PSSetShaderResources(t.second, 1, &normalSrv[k]);
@@ -660,6 +685,9 @@ int main(int argc, char** argv)
 		ctx->PSSetShader(ps, nullptr, 0);
 		ctx->PSSetConstantBuffers(0, 1, &cb);
 		ctx->PSSetSamplers(0, 5, samplers);
+		for (auto& s : c.samplers)
+			if (ps == comp && s.first == "s_AO")
+				ctx->PSSetSamplers(s.second, 1, &linear);
 		float zero[4] = {};
 		ctx->OMSetBlendState(blend ? subtract : nullptr, zero, 0xFFFFFFFF);
 		ctx->Draw(3, 0);
@@ -889,7 +917,9 @@ int main(int argc, char** argv)
 				viewPos(x + 1, y, zAt(x + 1, y), r);
 				viewPos(x, y - 1, zAt(x, y - 1), u);
 				viewPos(x, y + 1, zAt(x, y + 1), dn);
-				bool right = fabsf(r[2] - P[2]) < fabsf(P[2] - l[2]), down_ = fabsf(dn[2] - P[2]) < fabsf(P[2] - u[2]);
+				// (on the edges the inner neighbour: the outer one is clamped to the pixel itself)
+				bool right = x == 0 || (x < (int)W - 1 && fabsf(r[2] - P[2]) < fabsf(P[2] - l[2]));
+				bool down_ = y == 0 || (y < (int)H - 1 && fabsf(dn[2] - P[2]) < fabsf(P[2] - u[2]));
 				for (int k = 0; k < 3; k++)
 				{
 					dx[k] = right ? r[k] - P[k] : P[k] - l[k];
@@ -1175,6 +1205,93 @@ int main(int argc, char** argv)
 		tGeoN.tex->Release();
 		pass(geoCode, geoPs, tGeo, HW, HH, sGeo, across, false); // what the passes below expect
 	}
+
+	// ---- The screen's edges -----------------------------------------------------------------------
+	// A sloped plane over the whole screen: the normal, AO and contact shadows of the first and last
+	// texels must be the plane's, as in the middle. There the neighbour past the edge is clamped to the
+	// pixel itself (a depth step of 0, which must not win), on the right and at the bottom only at odd
+	// sizes (the last half-res texel stands for the last pixel). GTAO's samples past the edge are clamped
+	// too and must not count: the AO there is what it is just beyond their reach (it falls a little by
+	// itself where the plane is seen at a shallower angle). Two planes, sloping either way.
+	printf("ao (WARP), the screen's edges:\n");
+	for (int odd = 0; odd < 2; odd++)
+		for (int way = -1; way <= 1; way += 2)
+		{
+			const UINT w = 640 + odd, h = 360 + odd, hw = (w + 1) / 2, hh = (h + 1) / 2;
+			const float n[3] = { 0.3f * way, 0.4f * way, -0.8660254f }; // unit, facing the camera all over the screen
+			std::vector<float> dp((size_t)w * h);
+			for (UINT y = 0; y < h; y++)
+				for (UINT x = 0; x < w; x++)
+				{
+					const float d[3] = { (2.0f * x / w - 1.0f) / P00, (1.0f - 2.0f * y / h) / P11, 1.0f };
+					dp[(size_t)y * w + x] = A + B / (-3.0f / (n[0] * d[0] + n[1] * d[1] + n[2] * d[2])); // 3 m from the camera
+				}
+			const float savedFull[4] = { cFull[0], cFull[1], cFull[2], cFull[3] }, savedHalf[4] = { cHalf[0], cHalf[1], cHalf[2], cHalf[3] };
+			const float savedParams[4] = { cParams[0], cParams[1], cParams[2], cParams[3] }, savedSun[4] = { cSun[0], cSun[1], cSun[2], cSun[3] };
+			const float full[4] = { (float)w, (float)h, 1.0f / w, 1.0f / h }, half[4] = { (float)hw, (float)hh, 1.0f / hw, 1.0f / hh };
+			memcpy(cFull, full, 16);
+			memcpy(cHalf, half, 16);
+			cParams[1] = 0.5f * P00 * w;
+			cParams[2] = 0.1f * h;
+			// The sun 20 degrees above the plane, shining along its slope; then 5 degrees behind it (it faces
+			// away: no contact shadow, unless a tilted normal starts the march, 1 m into the plane).
+			const float up[3] = { 0.3f * way * 0.8660254f / 0.5f, 0.4f * way * 0.8660254f / 0.5f, 0.5f }; // up the slope (unit, in the plane)
+			Target tD = MakeTarget(dev, w, h, DXGI_FORMAT_R32_FLOAT, dp.data(), w * 4);
+			Target tG = MakeTarget(dev, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT), tA = MakeTarget(dev, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT),
+				   tB = MakeTarget(dev, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+			ID3D11ShaderResourceView* sG[5] = { tD.srv, nullptr, nullptr, nullptr, nullptr };
+			ID3D11ShaderResourceView* sA[5] = { tD.srv, nullptr, nullptr, nullptr, tG.srv };
+			pass(geoCode, geoPs, tG, hw, hh, sG, across, false);
+			for (int k = 0; k < 3; k++)
+				cSun[k] = 0.342f * n[k] - 0.94f * up[k];
+			pass(gtaoCode, gtao, tA, hw, hh, sA, across, false);
+			for (int k = 0; k < 3; k++)
+				cSun[k] = -0.087f * n[k] - 0.996f * up[k];
+			cSun[3] = 1;
+			pass(gtaoCode, gtao, tB, hw, hh, sA, across, false);
+			std::vector<float> g = ReadHalf(dev, ctx, tG, hw, hh), a = ReadHalf(dev, ctx, tA, hw, hh), b = ReadHalf(dev, ctx, tB, hw, hh);
+			// Per edge and for the middle: the worst normal, the mean AO (and that 20 texels further in; the
+			// AO reaches 18), the darkest contact shadows.
+			const char* names[5] = { "left", "right", "top", "bottom", "middle" };
+			for (int e = 0; e < 5; e++)
+			{
+				float worst = 0, cs = 1, csAway = 1;
+				double sum = 0, sumIn = 0;
+				int count = 0;
+				for (UINT j = 0; j < hh; j++)
+					for (UINT i = 0; i < hw; i++)
+					{
+						const bool in[5] = { i == 0, i == hw - 1, j == 0, j == hh - 1, i > hw / 4 && i < hw * 3 / 4 && j > hh / 4 && j < hh * 3 / 4 };
+						if (!in[e])
+							continue;
+						const float *gt = &g[((size_t)j * hw + i) * 4], *at = &a[((size_t)j * hw + i) * 4];
+						for (int k = 0; k < 3; k++)
+							worst = fmaxf(worst, fabsf(gt[k] - n[k]));
+						sum += at[0];
+						const int di = e == 0 ? 20 : e == 1 ? -20 : 0, dj = e == 2 ? 20 : e == 3 ? -20 : 0;
+						sumIn += a[((size_t)(j + dj) * hw + i + di) * 4];
+						cs = fminf(cs, at[2]);
+						csAway = fminf(csAway, b[((size_t)j * hw + i) * 4 + 2]);
+						count++;
+					}
+				const double mean = sum / count, meanIn = sumIn / count;
+				const bool ok = worst < 0.01f && mean > 0.9 && mean < 1.1 && fabs(mean - meanIn) < 0.02 && cs == 1.0f && csAway == 1.0f;
+				fails += !ok;
+				printf("  %ux%u, sloping %s, %-6s: normal off by %.4f at most (expected < 0.01), mean AO %.3f (further in %.3f, expected the "
+					   "same within 0.02), contact shadow %.2f, facing away %.2f (expected 1): %s\n",
+					w, h, way > 0 ? "down right" : "up left   ", names[e], worst, mean, meanIn, cs, csAway, ok ? "yes" : "NO");
+			}
+			memcpy(cFull, savedFull, 16);
+			memcpy(cHalf, savedHalf, 16);
+			memcpy(cParams, savedParams, 16);
+			memcpy(cSun, savedSun, 16);
+			for (Target* t : { &tD, &tG, &tA, &tB })
+			{
+				t->tex->Release();
+				t->rtv->Release();
+				t->srv->Release();
+			}
+		}
 
 	// ---- TAA ------------------------------------------------------------------------------------
 	printf("ao (WARP) with TAA:\n");

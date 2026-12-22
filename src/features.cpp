@@ -20,6 +20,7 @@
 #include "core/menu.h"
 #include "core/gputimer.h"
 #include "core/timeofday.h"
+#include "core/reversez.h"
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -49,7 +50,8 @@ bool Fx_Init()
 		LogInfo("All-effects key: 0x%02X switches every effect off and back on (not saved).", g_allKey);
 	core::GpuTimer_SetOn(IniInt("Debug", "ShowFrameTimes", 0) != 0);
 	core::TimeOfDay_Init();
-	return g_gi || g_vol || g_taa || g_mb || g_water;
+	const bool reverseZ = core::ReverseZ_Init();
+	return g_gi || g_vol || g_taa || g_mb || g_water || reverseZ;
 }
 
 void Fx_Flush()
@@ -104,11 +106,13 @@ static std::string MsaaBlockedEffects()
 // [Menu] AllEffectsKey (F5) switches every effect off at once for a comparison with the vanilla
 // game, and back to what was on before (plus anything switched on in a menu meanwhile). Not saved.
 // The shadow and volumetrics groups use their menus' own "All ..." switches (which keep what they
-// had); SSGI, TAA and motion blur are remembered here.
+// had), unless the user had already switched the group off there: then it stays off. SSGI, TAA,
+// motion blur and the water are remembered here.
 
 static bool g_allOff = false;
 static struct
 {
+	bool shadows, vol; // the groups' own switches
 	bool gi, taa, mb, water;
 } g_allSaved;
 
@@ -117,16 +121,23 @@ static void SetAllEffects(bool on)
 	if (on == !g_allOff)
 		return;
 	g_allOff = !on;
-	Tuning_SetAllOn(on);
-	if (g_vol)
-		vol::Menu_SetAllOn(on);
+	// Unsaved menu changes first: they are saved with the settings' values at that moment, which must
+	// be the user's, not what this key makes of them.
+	Tuning_Flush();
+	Fx_Flush();
 	if (!on)
 	{
+		g_allSaved.shadows = Tuning_AllOn();
+		g_allSaved.vol = vol::Menu_AllOn();
 		g_allSaved.gi = g_gi && ssgi::GI_Active();
 		g_allSaved.taa = g_taa && taa::Taa_GetSettings().on;
 		g_allSaved.mb = g_mb && mb::Mb_GetSettings().on;
 		g_allSaved.water = g_water && water::Water_GetSettings().on;
 	}
+	if (!on || g_allSaved.shadows)
+		Tuning_SetAllOn(on);
+	if (g_vol && (!on || g_allSaved.vol))
+		vol::Menu_SetAllOn(on);
 	// Coming back, each effect is on if it was on before or the user switched it on in its menu while
 	// everything was off: the snapshot is older than that edit, so it mustn't switch it off again.
 	if (g_gi)
@@ -505,12 +516,19 @@ void Fx_AfterSetPixelShader(IDirect3DPixelShader9* ps)
 
 // ---- Shaders -----------------------------------------------------------------------------------
 
-bool Fx_RewriteVS(const DWORD* code, std::vector<DWORD>& out)
+bool Fx_RewriteVS(const DWORD* code, std::vector<DWORD>& out, bool depth, VsGiven& given)
 {
-	if (!g_taa || !code)
+	given = VsGiven();
+	depth = depth && core::ReverseZ_Configured();
+	if (!code || (!g_taa && !depth))
 		return false;
 	taa::VsJitterInfo info;
-	return taa::Taa_RewriteVS(code, out, info);
+	std::string reason;
+	const bool ok = g_taa ? taa::Taa_RewriteVS(code, out, info, depth ? taa::VS_DEPTH : 0)
+						  : taa::VsJitter_Rewrite(code, out, info, reason, taa::VS_DEPTH);
+	given.depth = ok && info.depth;
+	given.world = info.world;
+	return ok;
 }
 
 void Fx_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode)

@@ -49,11 +49,7 @@ bool GI_Init()
 {
 	const char* S = "SSGI";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
-	if (!g_enabled)
-	{
-		LogInfo("SSGI: off ([SSGI] Enabled=0); shaders left unchanged.");
-		return false;
-	}
+	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
 	g_intensity = Clamp(IniFloat(S, "Intensity", 2.0f), 0.0f, kMaxIntensity);
 	g_radius = Clamp(IniFloat(S, "Radius", 7.0f), 0.25f, 50.0f);
@@ -66,6 +62,11 @@ bool GI_Init()
 	g_historyClip = Clamp(IniFloat(S, "HistoryClamp", 1.5f), 0.0f, 4.0f);
 	g_quarter = IniInt(S, "QuarterResTrace", 1) != 0;
 	g_view = (int)Clamp((float)IniInt(S, "DebugView", 0), 0, 3);
+	if (!g_enabled)
+	{
+		LogInfo("SSGI: off ([SSGI] Enabled=0); shaders left unchanged.");
+		return false;
+	}
 	LogInfo("SSGI: intensity %.2f, radius %.2f m (at most %.2f x screen height), thickness %.2f m, %d slices x %d steps, temporal blend %.2f, radiance clamp %.1f, history clamp %.2f, %s-res trace%s.",
 		(double)g_intensity, (double)g_radius, (double)g_maxScreenRadius, (double)g_thickness, g_slices, g_steps, (double)g_minBlend, (double)g_radianceClamp,
 		(double)g_historyClip, g_quarter ? "quarter" : "half", g_on ? "" : " (starting off)");
@@ -164,6 +165,7 @@ static core::CreateRetry g_retry("SSGI"); // its render targets / state block co
 static int g_cur = 0;             // history written this frame; 1 - g_cur = last frame's
 static int g_outBound = 0;        // GI texture the game's shaders read this frame
 static bool g_outValid = false;   // g_out[g_outBound] holds a result
+static bool g_outWritten = false; // this frame's g_out is complete, its last level too
 static bool g_histValid = false;  // g_hist[1 - g_cur] holds last frame's (its geometry: core::Geo_Previous())
 static bool g_wroteThisFrame = false;
 static int g_frameOn = -1; // GI_Active() at this frame's first opaque pass (-1: none yet), so a
@@ -292,11 +294,12 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	}
 	g_retry.Succeeded();
 	dev->ColorFill(g_black.surf, NULL, 0);
-	// The GI texture's middle levels are never drawn (only the first and the last are, gi.h) nor
-	// read today (the shaders pick their level explicitly), but a new render target holds whatever
-	// was in that memory, NaN included: black, so a later change that reads them can't pick that up.
+	// A new render target holds whatever was in that memory, NaN included, so the GI texture's levels
+	// below the first (which is always drawn before anything reads it) start black. The last one, the
+	// shaders' fallback (gi.h), is filled by a copy that can fail. The middle ones are never drawn nor
+	// read today (the shaders pick their level explicitly): for a later change that reads them.
 	for (int i = 0; i < 2; i++)
-		for (UINT level = 1; level + 1 < GI_LEVELS; level++)
+		for (UINT level = 1; level < GI_LEVELS; level++)
 		{
 			IDirect3DSurface9* s = nullptr;
 			if (SUCCEEDED(g_out[i].tex->GetSurfaceLevel(level, &s)) && s)
@@ -518,7 +521,7 @@ static void SetFrameConstants(IDirect3DDevice9* dev)
 // they draw the pass, and this frame's is traced from that pass's output.
 static void CheckCut()
 {
-	if (!g_camOk || !g_outValid)
+	if (!g_camOk || (!g_outValid && !g_histValid))
 		return;
 	if (GiNeedsReset(Cam(), g_prevCam))
 	{
@@ -584,7 +587,7 @@ bool GI_BeforePresent(IDirect3DDevice9* dev)
 	if (g_wroteThisFrame)
 	{
 		g_outBound = 1 - g_outBound;
-		g_outValid = true;
+		g_outValid = g_outWritten; // else black for a frame; the history is fine and goes on
 		g_histValid = true;
 		g_cur = 1 - g_cur;
 		g_prevCam = Cam();
@@ -796,9 +799,11 @@ static void RunPasses(IDirect3DDevice9* dev)
 			if (!warned)
 			{
 				warned = true;
-				LogWarn("SSGI: could not copy the GI texture's last level (0x%08lX).", chr);
+				LogWarn("SSGI: could not copy the GI texture's last level (0x%08lX); no bounce light after frames where that fails.", chr);
 			}
 		}
+		// The game's shaders would read that level unwritten or from an older frame: not this result.
+		g_outWritten = SUCCEEDED(chr);
 		g_wroteThisFrame = true;
 
 		if (g_view)

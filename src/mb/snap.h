@@ -7,6 +7,7 @@
 //
 // Header only, so the WARP test can check the thresholds without the plugin.
 #pragma once
+#include "still.h"
 
 namespace mb
 {
@@ -27,11 +28,15 @@ static const double kSnapSpeed = 40.0;   // metres per second
 static const double kSnapMinMove = 1.0;  // metres
 static const double kSnapMaxFrame = 0.1; // seconds: longer frames count as this long
 
+// The half-streak of a frame's motion to compare with another frame's: the longest one, if both are
+// known. Otherwise the sky's in both: a camera backing away with things right in front of it (no near
+// fade) has an unknown longest streak, which is no jump, while a sudden turn still shows in the sky.
+inline float ComparedMotion(const CameraMotion& m, const CameraMotion& other) { return m.known && other.known ? m.longest : m.sky; }
+
 // motion / prevMotion: the longest half-streak (pixels) this frame and last frame would blur
-// (LongestHalfStreak, still.h), prevKnown false if last frame's isn't known (no camera then, a cut, blur
-// off). halfCap: the longest half-streak the blur draws (pixels, at this resolution). moved: how
-// far the camera's eye moved since last frame (metres); frameSeconds: last frame's duration (0 if
-// unknown).
+// (ComparedMotion), prevKnown false if there is none for last frame (no camera then, a cut, blur off).
+// halfCap: the longest half-streak the blur draws (pixels, at this resolution). moved: how far the
+// camera's eye moved since last frame (metres); frameSeconds: last frame's duration (0 if unknown).
 inline bool IsSnap(float motion, float prevMotion, bool prevKnown, float halfCap, double moved, double frameSeconds)
 {
 	double t = frameSeconds > 0 ? frameSeconds : 0;

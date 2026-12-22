@@ -61,6 +61,7 @@ struct SoftShadowsLayout
 	int sampler = 0, sizeConst = 0;
 	int uvReg = 0, uvComp[2] = {}, depthReg = 0, depthType = 0, depthComp = 0;
 	bool pcss = false;    // the contact hardening filter
+	bool earlyOut = false; // width 4: 17 taps, then the other 8 behind a branch (one more def)
 	int scalesX = -1, offsetsX = -1, nearFar = -1; // g_ShadowScalesX, g_ShadowOffsetsX, g_ShadowNearFar
 };
 extern SoftShadowsLayout g_softShadowsLastLayout;

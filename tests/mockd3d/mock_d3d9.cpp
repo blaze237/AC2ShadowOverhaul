@@ -213,6 +213,7 @@ struct State
 		// The runtime's defaults for the render states the tests look at.
 		rs[D3DRS_ZENABLE] = TRUE;
 		rs[D3DRS_ZWRITEENABLE] = TRUE;
+		rs[D3DRS_ZFUNC] = D3DCMP_LESSEQUAL;
 		rs[D3DRS_SRCBLEND] = D3DBLEND_ONE;
 		rs[D3DRS_DESTBLEND] = D3DBLEND_ZERO;
 		rs[D3DRS_BLENDOP] = D3DBLENDOP_ADD;
@@ -388,6 +389,15 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetViewport)(const D3DVIEWPORT9* v) override
 	{
 		st.vp = *v;
+		// Like the runtime (seen with GetViewport on a NULLREF device): an empty depth range is widened,
+		// 1..1 to 0.999..1 and 0..0 to 0..0.001.
+		if (st.vp.MaxZ <= st.vp.MinZ)
+		{
+			if (st.vp.MinZ >= 0.001f && st.vp.MaxZ == st.vp.MinZ)
+				st.vp.MinZ -= 0.001f;
+			else
+				st.vp.MaxZ = st.vp.MinZ + 0.001f;
+		}
 		recMask.vp |= recording;
 		return S_OK;
 	}
@@ -619,6 +629,13 @@ struct MockDevice : Gen_IDirect3DDevice9
 		memcpy(d.c255, st.vsConst[255], sizeof(d.c255));
 		d.lodBias0 = st.samp[0][D3DSAMP_MIPMAPLODBIAS];
 		d.up = up;
+		d.ds = ds;
+		d.zEnable = st.rs[D3DRS_ZENABLE];
+		d.zFunc = st.rs[D3DRS_ZFUNC];
+		d.depthBias = st.rs[D3DRS_DEPTHBIAS];
+		d.slopeBias = st.rs[D3DRS_SLOPESCALEDEPTHBIAS];
+		memcpy(d.c254, st.vsConst[254], sizeof(d.c254));
+		memcpy(d.vsConst, st.vsConst[0], sizeof(d.vsConst));
 		g_log.draws.push_back(d);
 	}
 	STDMETHOD(DrawPrimitive)(D3DPRIMITIVETYPE, UINT, UINT) override
@@ -645,6 +662,15 @@ struct MockDevice : Gen_IDirect3DDevice9
 		auto t = static_cast<MockTexture*>(static_cast<IDirect3DTexture9*>(st.tex[0]));
 		if (t && rts[0] && t->count && t->levels[0]->desc.Format == kINTZ)
 			static_cast<MockSurface*>(rts[0])->depthCopy = true;
+		return S_OK;
+	}
+	STDMETHOD(Clear)(DWORD, const D3DRECT*, DWORD flags, D3DCOLOR, float z, DWORD) override
+	{
+		if (flags & D3DCLEAR_ZBUFFER)
+		{
+			g_log.lastClearZ = z;
+			g_log.lastClearDs = ds;
+		}
 		return S_OK;
 	}
 	STDMETHOD(ColorFill)(IDirect3DSurface9*, const RECT*, D3DCOLOR) override

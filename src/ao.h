@@ -36,6 +36,7 @@ bool AO_Enabled();     // AO or contact shadows configured on (needs a restart t
 // SSGI is configured on (called once at startup, after its ini is read): the opaque shaders then get
 // the outputs too, for the shading normals alone if AO and contact shadows are off.
 void AO_NoteSsgi(bool configured);
+bool AO_Configured();  // [AmbientOcclusion] Enabled: AO alone (its settings mean nothing without it)
 bool AO_Outputs();     // the opaque shaders get oC2 / oC3 (AO, contact shadows or SSGI configured on)
 bool AO_Active();      // currently applied (menu switch)
 void AO_SetOn(bool on);
@@ -55,6 +56,7 @@ void AO_SetShadingNormals(bool on);
 // Contact shadows: short screen-space rays towards the sun through the scene depth, darkening the
 // sun light (not the ambient) where the shadow map is too coarse to show them. [ContactShadows].
 bool CS_Init();
+bool CS_Configured(); // [ContactShadows] Enabled
 bool CS_Active();
 void CS_SetOn(bool on);
 float CS_Length();    // metres
@@ -97,6 +99,10 @@ bool AO_BeforeDraw(IDirect3DDevice9* dev); // true if AO was applied first
 bool AO_InPass();                             // our target is bound (the opaque pass is drawing)
 bool AO_BeforeOther(IDirect3DDevice9* dev);   // Clear, StretchRect, ColorFill, EndScene...
 bool AO_BeforePresent(IDirect3DDevice9* dev); // also ends the frame
+// Adds the light AO took off this frame's `scene` back to `copy`, a copy of it the same size (nothing
+// if AO didn't run on it). For the water, which shows what's under it through such a copy: AO there
+// reads as a dark ring on the water's surface around whatever stands in it.
+void AO_PutBack(IDirect3DDevice9* dev, IDirect3DSurface9* copy, IDirect3DSurface9* scene);
 void AO_OnLostDevice();                       // before Reset: releases our render targets
 void AO_OnDeviceDestroyed();                  // the game made a new device: also releases our shaders
 std::string AO_FrameInfo();                   // the constants of the last AO pass, for the frame dump

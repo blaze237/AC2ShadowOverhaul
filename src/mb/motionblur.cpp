@@ -50,11 +50,7 @@ bool Mb_Init()
 {
 	const char* S = "MotionBlur";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
-	if (!g_enabled)
-	{
-		LogInfo("Motion blur: off ([MotionBlur] Enabled=0).");
-		return false;
-	}
+	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
 	MbSettings s;
 	s.on = IniInt(S, "StartEnabled", 1) != 0;
 	s.strength = IniFloat(S, "Strength", 2.0f);
@@ -67,6 +63,11 @@ bool Mb_Init()
 	s.horseStart = IniFloat(S, "HorseNearFadeStart", 5.0f);
 	s.horseEnd = IniFloat(S, "HorseNearFadeEnd", 10.0f);
 	Mb_SetSettings(s);
+	if (!g_enabled)
+	{
+		LogInfo("Motion blur: off ([MotionBlur] Enabled=0).");
+		return false;
+	}
 	LogInfo("Motion blur: strength %.2f, shutter %.2f, max %d px (1080p), %d samples, near fade %.1f-%.1f m on foot, %.1f-%.1f m on horseback%s%s.",
 		(double)g_set.strength, (double)g_set.shutter, g_set.maxBlur, g_set.samples, (double)g_set.nearStart, (double)g_set.nearEnd,
 		(double)g_set.horseStart, (double)g_set.horseEnd, g_set.on ? "" : " (starting off)", g_set.debugView ? ", debug view on" : "");
@@ -95,9 +96,11 @@ static IDirect3DVertexDeclaration9* g_decl;
 // Per frame.
 static bool g_applied = false;               // the passes ran (or were skipped) this frame
 static IDirect3DBaseTexture9* g_bound[21];   // textures bound per sampler (0-15, then the 5 vertex samplers)
+static DWORD g_sceneRead = 0;                // samplers the scene colour was bound to since the main pass began (a
+                                             // binding left from the last frame's post-processing isn't a read)
 static unsigned g_lastCamFrame = 0;          // the frame (core::Scene().frame) that last had a camera
 static bool g_lastCamKnown = false;
-static float g_lastMotion = 0;               // last frame's camera motion: its longest half-streak (still.h)
+static CameraMotion g_lastMotion;            // last frame's camera motion: its longest half-streak (still.h)
 static unsigned g_lastMotionFrame = 0;       // ... that frame
 static bool g_lastMotionKnown = false;
 static LARGE_INTEGER g_lastPresent = {};     // when the last frame was presented (0: not yet)
@@ -236,20 +239,20 @@ static void Apply(IDirect3DDevice9* dev)
 	float nearStart, nearEnd;
 	NearFade(nearStart, nearEnd);
 	// Still: the same matrices, or so little motion that no pixel would change (still.h).
-	const float motion = camValid && !SameMatrix(S.camera.viewProj, S.prevCamera.viewProj)
+	const CameraMotion motion = camValid && !SameMatrix(S.camera.viewProj, S.prevCamera.viewProj)
 		? LongestHalfStreak(rc, reproj, W, H, jx, jy, g_set.strength, g_set.shutter, nearStart, nearEnd)
-		: 0.0f;
-	const bool still = camValid && motion < kStillHalfStreak;
+		: CameraMotion();
+	const bool still = camValid && motion.longest < kStillHalfStreak;
 	// A snap (snap.h): a jump too small for the shared cut but no motion to blur. This frame isn't
 	// blurred; the next one reprojects against it and blurs as usual.
 	bool snap = false;
-	const float prevMotion = g_lastMotion;
+	const float streak = ComparedMotion(motion, g_lastMotion), prevStreak = ComparedMotion(g_lastMotion, motion);
 	if (camValid && !still)
 	{
 		double d2 = 0;
 		for (int k = 0; k < 3; k++)
 			d2 += (S.camera.eye[k] - S.prevCamera.eye[k]) * (S.camera.eye[k] - S.prevCamera.eye[k]);
-		snap = IsSnap(motion, prevMotion, g_lastMotionKnown && g_lastMotionFrame + 1 == S.frame, (float)K, sqrt(d2), g_frameSeconds);
+		snap = IsSnap(streak, prevStreak, g_lastMotionKnown && g_lastMotionFrame + 1 == S.frame, (float)K, sqrt(d2), g_frameSeconds);
 	}
 	if (camValid)
 	{
@@ -265,8 +268,8 @@ static void Apply(IDirect3DDevice9* dev)
 		if (!logged)
 		{
 			logged = true;
-			LogInfo("Motion blur: a camera snap (half-streak %.0f px, last frame %.0f px): that frame isn't blurred (logged once).", (double)motion,
-				(double)prevMotion);
+			LogInfo("Motion blur: a camera snap (half-streak %.0f px, last frame %.0f px): that frame isn't blurred (logged once).", (double)streak,
+				(double)prevStreak);
 		}
 		return;
 	}
@@ -386,12 +389,19 @@ static int SamplerSlot(DWORD stage)
 void Mb_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 {
 	int slot = SamplerSlot(stage);
-	if (slot >= 0)
-		g_bound[slot] = tex;
+	if (slot < 0)
+		return;
+	g_bound[slot] = tex;
+	const core::SceneState& S = core::Scene();
+	if (S.passSeen && tex && tex == static_cast<IDirect3DBaseTexture9*>(S.sceneColourTexture))
+		g_sceneRead |= 1u << slot;
+	else
+		g_sceneRead &= ~(1u << slot);
 }
 
 // The first read of the scene colour after the main pass (the same trigger as TAA's resolve, which
-// runs just before this in the same call).
+// runs just before this in the same call): a draw into another target with the scene colour bound
+// since the main pass began.
 void Mb_BeforeDraw(IDirect3DDevice9* dev)
 {
 	if (!g_enabled || g_applied)
@@ -400,7 +410,7 @@ void Mb_BeforeDraw(IDirect3DDevice9* dev)
 	if (!S.passSeen || !S.sceneColourTexture || S.rt0 == S.sceneColour)
 		return;
 	for (int i = 0; i < 21; i++)
-		if (g_bound[i] == static_cast<IDirect3DBaseTexture9*>(S.sceneColourTexture))
+		if ((g_sceneRead & (1u << i)) && g_bound[i] == static_cast<IDirect3DBaseTexture9*>(S.sceneColourTexture))
 		{
 			Apply(dev);
 			return;
@@ -432,6 +442,7 @@ void Mb_OnPresent(IDirect3DDevice9*)
 	g_frameSeconds = g_lastPresent.QuadPart && freq.QuadPart ? (double)(now.QuadPart - g_lastPresent.QuadPart) / (double)freq.QuadPart : 0.0;
 	g_lastPresent = now;
 	g_applied = false;
+	g_sceneRead = 0;
 
 	g_onHorse = core::Riding_OnHorse();
 	const float step = g_frameSeconds > 0 ? (float)(g_frameSeconds / kHorseBlendSeconds) : 1.0f;
@@ -444,6 +455,7 @@ void Mb_OnLostDevice()
 	g_retry.Reset(); // the Reset frees video memory: try again at once
 	g_applied = false;
 	memset(g_bound, 0, sizeof(g_bound));
+	g_sceneRead = 0;
 	g_lastCamKnown = false;
 	g_lastMotionKnown = false;
 	g_lastPresent.QuadPart = 0; // a Reset takes a while: no frame time to go by

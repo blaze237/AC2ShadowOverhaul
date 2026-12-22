@@ -26,6 +26,10 @@ lighting effects the 2009 renderer never had.
   Optional contact hardening (`[SoftShadows] ContactHardening`, off by default) varies that width
   with the distance to each shadow's caster: sharp where an object meets the ground, softer
   further away. The width is worked out in metres, so it matches across cascade boundaries.
+- **Less z-fighting on far detail (experimental, off by default).** Drawn that far out, flat things on walls (flags, signs, shutters)
+  can flicker, because the game's depth buffer can't tell them from the wall. "Precise far depth" in
+  the Shadows & AO menu (`[DepthBuffer]`) draws the scene into a reversed, floating point depth
+  buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less.
 - **Crash fix.** The game keeps shadow casters in fixed-size lists with no bounds check, so long
   shadow distances crashed it. The lists are enlarged, and anything that still doesn't fit is
   skipped instead of corrupting memory.
@@ -127,7 +131,7 @@ lighting effects the 2009 renderer never had.
   the first few metres (`NearFadeStart` / `NearFadeEnd`, 3 and 7 m) and he stays sharp while the
   street behind him streaks. On horseback the camera sits further back and the horse fills the near
   metres, so riding has its own pair (`HorseNearFadeStart` / `HorseNearFadeEnd`, 5 and 10 m); the
-  plugin sees when the game's horse camera is in use and eases between the two over half a second.
+  plugin reads from the game whether Ezio is riding and eases between the two over half a second.
   Nothing runs while the camera stands still.
 
 ### Everything
@@ -292,7 +296,9 @@ and TAA rewriters over real game shaders. After editing an effect's HLSL (`src/s
 `src/ssgi/shaders/ssgi.hlsl`, `src/vol/shaders/volumetrics.hlsl`, `src/taa/shaders/taa.hlsl`,
 `src/mb/shaders/motionblur.hlsl`, `src/water/shaders/water.hlsl`),
 regenerate its `shaders_gen.h` with `tools/gen_shaders.c` (instructions at its top). See the comments
-at the top of each file in `tests/` for the others.
+at the top of each file in `tests/` for the others. `tests/perf/gpu_bench.cpp` (not part of the suite)
+times two versions of the shaders against each other on the real GPU and compares their pictures; run it
+two or three times and take the last, as drivers keep optimising a new shader in the background.
 
 `re/` holds the small scripts used to find the hook sites in the exe. They work on a disassembly you
 generate yourself from your own copy of the game; none of the game's code or data is in this repo.

@@ -17,6 +17,14 @@
 // weighted by the fractional position. width = 1 reproduces the game's filter. Taps are clamped
 // to the cascade's quarter of the atlas so they never read a neighbouring cascade.
 //
+// Width 4 (25 taps) reads 17 of them first, x below, and the other 8 only where those are neither all
+// lit nor all in shadow (a real branch): most pixels are nowhere near a shadow's edge.
+//     x . x . x      Wherever a straight edge cuts off any of the 25, it cuts off one of the 17 too (each
+//     . x x x .      of the 8 lies between two of them, along any line), so an edge's softness is the
+//     x x x x x      same as with all 25. All that can go unseen is something one texel wide that only
+//     . x x x .      touches the 8: at most two of them, on the rim, where the box weighs them least.
+//     x . x . x
+//
 // Contact hardening (PCSS, its own variant; the plain one above is unchanged by it). The box's
 // width follows how far the shadow's caster is from the receiver, so a shadow is sharp where an
 // object meets the ground and widens with distance from it, as a real sun shadow does:
@@ -37,6 +45,7 @@
 // uploads can never change them); changing one in the menu rebuilds these variants.
 
 #include "softshadows.h"
+#include "litshader.h"
 #include "common.h"
 #include "sm3.h"
 #include <string.h>
@@ -205,7 +214,7 @@ static bool Analyse(const DWORD* code, Analysis& a, std::string& reason)
 
 	// Receiver depth: the negated operand of the compares that read the taps.
 	int depthType = -1, depthReg = -1, depthComp = -1, compares = 0;
-	size_t firstCompare = 0;
+	size_t lastCompare = 0;
 	for (size_t i = first + 1; i < lrpI; i++)
 	{
 		const Inst& a = insts[i];
@@ -235,13 +244,13 @@ static bool Analyse(const DWORD* code, Analysis& a, std::string& reason)
 			depthType = type;
 			depthReg = reg;
 			depthComp = comp;
-			firstCompare = i;
 		}
 		else if (type != depthType || reg != depthReg || comp != depthComp)
 		{
 			reason = "compares use different depth operands";
 			return false;
 		}
+		lastCompare = i;
 		compares++;
 	}
 	if (compares != 4 || (depthType != REG_TEMP && depthType != REG_INPUT))
@@ -250,22 +259,24 @@ static bool Analyse(const DWORD* code, Analysis& a, std::string& reason)
 		return false;
 	}
 
-	// Inputs must already hold their values at the insertion point, and nothing between the
-	// insertion point and the lrp may be flow control or predicated.
-	for (size_t i = first; i <= lrpI; i++)
+	// Inputs must hold at the insertion point (the first tap) what the game's filter reads: uv is read
+	// by the mul, before or after that point (before it, the mul itself may overwrite uv), the depth
+	// by the compares, all after it. Nothing between that point and the lrp may be flow control or
+	// predicated.
+	for (size_t i = first < mulI ? first : mulI; i <= lrpI; i++)
 	{
 		const Inst& in = insts[i];
-		if (IsFlowControl(in.op) || in.predicated)
+		if (i >= first && (IsFlowControl(in.op) || in.predicated))
 		{
 			reason = "flow control inside the filter";
 			return false;
 		}
-		if (i < mulI && WritesTemp(code, in, uvReg, (1 << uvComp[0]) | (1 << uvComp[1])))
+		if (i < (first > mulI ? first : mulI) && WritesTemp(code, in, uvReg, (1 << uvComp[0]) | (1 << uvComp[1])))
 		{
 			reason = "uv overwritten before use";
 			return false;
 		}
-		if (i < firstCompare && depthType == REG_TEMP && WritesTemp(code, in, depthReg, 1 << depthComp))
+		if (i >= first && i < lastCompare && depthType == REG_TEMP && WritesTemp(code, in, depthReg, 1 << depthComp))
 		{
 			reason = "depth overwritten before use";
 			return false;
@@ -366,8 +377,8 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 		reason = "not enough free temp registers";
 		return false;
 	}
-	int cregs[3];
-	if (!FreeConsts(an, cregs, 3))
+	int cregs[4];
+	if (!FreeConsts(an, cregs, width >= 4 ? 4 : 3))
 	{
 		reason = "no free constant registers";
 		return false;
@@ -377,7 +388,7 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 	if (width > 4)
 		width = 4;
 	const int N = width;
-	const int CA = cregs[0], CB = cregs[1], CC = cregs[2];
+	const int CA = cregs[0], CB = cregs[1], CC = cregs[2], CD = cregs[3]; // CD: width 4 only
 	const float off = 0.5f - N * 0.5f, invN2 = 1.0f / (float)(N * N);
 	auto fbits = [](float f) {
 		DWORD d;
@@ -401,6 +412,9 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 	e.I(OP_DEF, { Dst(REG_CONST, CA, 0xF), fbits(off), fbits(off), fbits(0.5f), fbits(4.0f) });
 	e.I(OP_DEF, { Dst(REG_CONST, CB, 0xF), fbits(0.25f), fbits(1.0f), fbits(0.0f), fbits(invN2) });
 	e.I(OP_DEF, { Dst(REG_CONST, CC, 0xF), fbits(0.0f), fbits(1.0f), fbits(2.0f), fbits(3.0f) });
+	// CD = (17 / 2, 8, 16.5, 16): the first 17 taps' count of lit ones, against all or none; the full sum.
+	if (N == 4)
+		e.I(OP_DEF, { Dst(REG_CONST, CD, 0xF), fbits(8.5f), fbits(8.0f), fbits(16.5f), fbits(16.0f) });
 	const size_t insertAt = insts[first].pos;
 	out.insert(out.end(), code + firstReal, code + insertAt);
 
@@ -465,33 +479,73 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 	// it this way, so it's the same texel as texldl at level 0, in half the instruction slots).
 	const int tapOp = insts[first].op == OP_TEXLD ? OP_TEXLD : OP_TEXLDL;
 	const DWORD depthSrc = Src(depthType, depthReg, Rep(depthComp), true);
-	for (int j = 0; j <= N; j++)
-	{
+	// Row j's taps in the columns `cols` (a bit each); their weighted sum goes into T0.z (first: starts it),
+	// with `count` the number of lit ones into T5.z.
+	auto row = [&](int j, int cols, int op, bool firstRow, bool count) {
 		e.I(OP_MAD, { Dst(REG_TEMP, T6, Y), t(T2, Rep(1)), idx(j), t(T0, Rep(1)) });
 		// Each tap's stored depth - receiver depth into T9 (columns 0-3) or T5.y (column 4).
+		const int left = cols & upTo(0, lastCols), skipped = upTo(0, lastCols) & ~cols;
+		if (skipped)
+			e.I(OP_MOV, { Dst(REG_TEMP, T9, skipped), Src(REG_CONST, CB, Rep(1), true) }); // -1: adds nothing
 		for (int i = 0; i <= N; i++)
 		{
+			if (!(cols & (1 << i)))
+				continue;
 			int r, k;
 			col(i, r, k);
 			e.I(OP_MOV, { Dst(REG_TEMP, T6, X), t(r, Rep(k)) });
-			e.I(tapOp, { Dst(REG_TEMP, T8, 0xF), t(T6), Src(REG_SAMPLER, S, kIdentity) });
+			e.I(op, { Dst(REG_TEMP, T8, 0xF), t(T6), Src(REG_SAMPLER, S, kIdentity) });
 			e.I(OP_ADD, { i < 4 ? Dst(REG_TEMP, T9, 1 << i) : Dst(REG_TEMP, T5, Y), t(T8, Rep(0)), depthSrc });
 		}
 		// Lit (1) where >= 0, else 0, all columns at once; row = their weighted sum -> T8.x.
-		e.I(OP_CMP, { Dst(REG_TEMP, T9, upTo(0, lastCols)), t(T9), c(CB, Rep(1)), c(CB, Rep(2)) });
-		e.I(OP_DP4, { Dst(REG_TEMP, T8, X), t(T9), t(T7) });
-		if (N == 4)
+		if (left)
+		{
+			e.I(OP_CMP, { Dst(REG_TEMP, T9, upTo(0, lastCols)), t(T9), c(CB, Rep(1)), c(CB, Rep(2)) });
+			e.I(OP_DP4, { Dst(REG_TEMP, T8, X), t(T9), t(T7) });
+		}
+		if (cols & 16)
 		{
 			e.I(OP_CMP, { Dst(REG_TEMP, T5, Y), t(T5, Rep(1)), c(CB, Rep(1)), c(CB, Rep(2)) });
 			e.I(OP_MAD, { Dst(REG_TEMP, T8, X), t(T5, Rep(1)), t(T1, Rep(0)), t(T8, Rep(0)) });
 		}
+		if (count)
+		{
+			e.I(OP_DP4, { Dst(REG_TEMP, T8, Y), t(T9), c(CB, Rep(1)) });
+			if (cols & 16)
+				e.I(OP_ADD, { Dst(REG_TEMP, T8, Y), t(T8, Rep(1)), t(T5, Rep(1)) });
+			if (firstRow)
+				e.I(OP_MOV, { Dst(REG_TEMP, T5, Z), t(T8, Rep(1)) });
+			else
+				e.I(OP_ADD, { Dst(REG_TEMP, T5, Z), t(T5, Rep(2)), t(T8, Rep(1)) });
+		}
 		// Rows summed with their weights into T0.z.
-		if (j == 0)
+		if (firstRow) // (always row 0)
 			e.I(OP_MUL, { Dst(REG_TEMP, T0, Z), t(T8, Rep(0)), t(T1, Rep(2)) });
+		else if (j == 0)
+			e.I(OP_MAD, { Dst(REG_TEMP, T0, Z), t(T8, Rep(0)), t(T1, Rep(2)), t(T0, Rep(2)) });
 		else if (j < N)
 			e.I(OP_ADD, { Dst(REG_TEMP, T0, Z), t(T0, Rep(2)), t(T8, Rep(0)) });
 		else
 			e.I(OP_MAD, { Dst(REG_TEMP, T0, Z), t(T8, Rep(0)), t(T1, Rep(1)), t(T0, Rep(2)) });
+	};
+	if (N < 4)
+		for (int j = 0; j <= N; j++)
+			row(j, upTo(0, N), tapOp, j == 0, false);
+	else
+	{
+		static const int kFirst[5] = { 0x15, 0x0E, 0x1F, 0x0E, 0x15 }; // the 17 (see the top)
+		for (int j = 0; j <= 4; j++)
+			row(j, kFirst[j], tapOp, j == 0, true);
+		// All lit: the full sum. (None: it is 0 already.)
+		e.I(OP_ADD, { Dst(REG_TEMP, T5, Y), t(T5, Rep(2)), Src(REG_CONST, CD, Rep(2), true) });
+		e.I(OP_CMP, { Dst(REG_TEMP, T0, Z), t(T5, Rep(1)), c(CD, Rep(3)), t(T0, Rep(2)) });
+		// Some lit, some not: |count - 8.5| < 8. No gradients exist inside a branch: texldl.
+		e.I(OP_ADD, { Dst(REG_TEMP, T5, W), t(T5, Rep(2)), Src(REG_CONST, CD, Rep(0), true) });
+		e.I(OP_IFC | CMP_LT, { Src(REG_TEMP, T5, Rep(3)) | (0xBu << 24), c(CD, Rep(1)) });
+		for (int j = 0; j <= 4; j++)
+			if (j != 2)
+				row(j, 0x1F & ~kFirst[j], OP_TEXLDL, false, false);
+		e.I(OP_ENDIF, {});
 	}
 	e.I(OP_MUL, { Dst(REG_TEMP, T9, X), t(T0, Rep(2)), c(CB, Rep(3)) });
 
@@ -504,6 +558,7 @@ bool SoftShadows_Rewrite(const DWORD* code, int width, std::vector<DWORD>& resul
 	out.insert(out.end(), code + afterLrp, code + endPos + 1); // includes the end token
 
 	FillLayout(code, an, insertAt, false);
+	g_softShadowsLastLayout.earlyOut = N == 4;
 	result.swap(out);
 	reason.clear();
 	return true;
@@ -543,6 +598,15 @@ int SoftShadows_InstructionSlots(const std::vector<DWORD>& code)
 		case OP_SINCOS:
 			n += 8;
 			break;
+		case OP_IF:
+		case OP_IFC:
+		case OP_REP:
+		case OP_BREAKC:
+			n += 3;
+			break;
+		case OP_ENDREP:
+			n += 2;
+			break;
 		default:
 			n++;
 			break;
@@ -551,11 +615,11 @@ int SoftShadows_InstructionSlots(const std::vector<DWORD>& code)
 	return n;
 }
 
-// Contact hardening temps: 10, like the plain filter, and the 3 the lighting rewrite (AO, SSGI,
-// litshader.cpp) adds on top of it are left free, so those effects never lose a shader to it.
-static const int kPcssTemps = 10, kLitTemps = 3;
-// The lighting rewrite adds a few dozen instructions on top; keep room for them.
-static const int kPcssMaxSlots = 512 - 48;
+// Contact hardening temps: 10, like the plain filter. Nothing is reserved for the up to 4 of the
+// lighting rewrite (AO, SSGI, litshader.cpp): where they no longer fit above these, it reuses these,
+// which are dead once the filter's result is out.
+static const int kPcssTemps = 10;
+static const int kMaxSlots = 512; // what every ps_3_0 GPU takes at least
 
 bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& params, std::vector<DWORD>& result, std::string& reason)
 {
@@ -568,7 +632,7 @@ bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& params, s
 		return false;
 	}
 	const int T = an.T;
-	if (T + kPcssTemps + kLitTemps > 32)
+	if (T + kPcssTemps > 32)
 	{
 		reason = "not enough free temp registers";
 		return false;
@@ -746,9 +810,17 @@ bool SoftShadows_RewritePcss(const DWORD* code, const SoftShadowsPcss& params, s
 	out.insert(out.end(), code + afterLrp, code + an.endPos + 1); // includes the end token
 
 	int slots = SoftShadows_InstructionSlots(out);
-	if (slots > kPcssMaxSlots)
+	// It must fit with the lighting rewrite on top, which adds up to 69 slots (SSGI 48, AO 21) or none:
+	// counted on this very shader, as a fixed reserve would refuse some that fit.
+	LitParts both;
+	both.ao = both.gi = true;
+	std::vector<DWORD> lit;
+	LitRewriteResult lr;
+	if (slots <= kMaxSlots && Lit_RewritePS(out.data(), both, lit, lr))
+		slots = SoftShadows_InstructionSlots(lit);
+	if (slots > kMaxSlots)
 	{
-		reason = "too long with contact hardening (" + std::to_string(slots) + " instruction slots)";
+		reason = "too long with contact hardening and the lighting (" + std::to_string(slots) + " instruction slots)";
 		return false;
 	}
 	FillLayout(code, an, insertAt, true);

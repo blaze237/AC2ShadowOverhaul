@@ -29,6 +29,7 @@ __pycache__/
 /tests/mb/e2e/
 /tests/water/e2e/
 /tests/combined/
+/tests/reversez/
 /tests/hookwatch/
 /tests/run_tests.out
 /tests/taa/menu_test.ini
