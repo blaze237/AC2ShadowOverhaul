@@ -13,6 +13,7 @@ SLOT(IDirect3DDevice9Vtbl, CreateRenderTarget, 28);
 SLOT(IDirect3DDevice9Vtbl, CreateDepthStencilSurface, 29);
 SLOT(IDirect3DDevice9Vtbl, GetRenderTargetData, 32);
 SLOT(IDirect3DDevice9Vtbl, StretchRect, 34);
+SLOT(IDirect3DDevice9Vtbl, GetDepthStencilSurface, 40);
 SLOT(IDirect3DDevice9Vtbl, ColorFill, 35);
 SLOT(IDirect3DDevice9Vtbl, SetRenderTarget, 37);
 SLOT(IDirect3DDevice9Vtbl, SetDepthStencilSurface, 39);

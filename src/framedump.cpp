@@ -58,6 +58,7 @@ enum
 	DEV_ColorFill = 35,
 	DEV_SetRenderTarget = 37,
 	DEV_SetDepthStencilSurface = 39,
+	DEV_GetDepthStencilSurface = 40,
 	DEV_BeginScene = 41,
 	DEV_EndScene = 42,
 	DEV_Clear = 43,
@@ -1112,6 +1113,7 @@ ORIG(StretchRect, HRESULT, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, 
 ORIG(ColorFill, HRESULT, IDirect3DSurface9*, const RECT*, D3DCOLOR)
 ORIG(SetRenderTarget, HRESULT, DWORD, IDirect3DSurface9*)
 ORIG(SetDepthStencilSurface, HRESULT, IDirect3DSurface9*)
+ORIG(GetDepthStencilSurface, HRESULT, IDirect3DSurface9**)
 ORIG(BeginScene, HRESULT)
 ORIG(EndScene, HRESULT)
 ORIG(Clear, HRESULT, DWORD, const D3DRECT*, DWORD, D3DCOLOR, float, DWORD)
@@ -1301,7 +1303,7 @@ static bool ReadDepth(IDirect3DDevice9* dev, IDirect3DSurface9* depthSurf, std::
 		for (DWORD i = 0; i < 4; i++)
 			if (FAILED(dev->GetRenderTarget(i, &oldRt[i])))
 				oldRt[i] = nullptr;
-		if (FAILED(dev->GetDepthStencilSurface(&oldDs)))
+		if (FAILED(o_GetDepthStencilSurface(dev, &oldDs)))
 			oldDs = nullptr;
 
 		o_SetRenderTarget(dev, 0, rtSurf);
@@ -2020,6 +2022,17 @@ static HRESULT __stdcall h_SetDepthStencilSurface(IDirect3DDevice9* dev, IDirect
 		}
 		g_ds = s;
 	}
+	return hr;
+}
+
+// The game notes the bound depth buffer for each batch it prepares and binds that again to draw it.
+static HRESULT __stdcall h_GetDepthStencilSurface(IDirect3DDevice9* dev, IDirect3DSurface9** out)
+{
+	HOOK_ENTRY(GetDepthStencilSurface, out);
+	FX_PASSTHROUGH(GetDepthStencilSurface, out);
+	HRESULT hr = o_GetDepthStencilSurface(dev, out);
+	if (SUCCEEDED(hr) && out)
+		core::ReverseZ_HideOurs(out);
 	return hr;
 }
 
@@ -2810,6 +2823,7 @@ static void InitSlots()
 	SLOT(ColorFill);
 	SLOT(SetRenderTarget);
 	SLOT(SetDepthStencilSurface);
+	SLOT(GetDepthStencilSurface);
 	SLOT(BeginScene);
 	SLOT(EndScene);
 	SLOT(Clear);
@@ -2840,6 +2854,7 @@ static void PublishDeviceFns()
 	fx.ColorFill = o_ColorFill;
 	fx.SetRenderTarget = o_SetRenderTarget;
 	fx.SetDepthStencilSurface = o_SetDepthStencilSurface;
+	fx.GetDepthStencilSurface = o_GetDepthStencilSurface;
 	fx.SetViewport = o_SetViewport;
 	fx.SetTexture = o_SetTexture;
 	fx.SetSamplerState = o_SetSamplerState;

@@ -26,7 +26,7 @@ lighting effects the 2009 renderer never had.
   Optional contact hardening (`[SoftShadows] ContactHardening`, off by default) varies that width
   with the distance to each shadow's caster: sharp where an object meets the ground, softer
   further away. The width is worked out in metres, so it matches across cascade boundaries.
-- **Less z-fighting on far detail (experimental, off by default).** Drawn that far out, flat things on walls (flags, signs, shutters)
+- **Less z-fighting on far detail.** Drawn that far out, flat things on walls (flags, signs, shutters)
   can flicker, because the game's depth buffer can't tell them from the wall. "Precise far depth" in
   the Shadows & AO menu (`[DepthBuffer]`) draws the scene into a reversed, floating point depth
   buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less.

@@ -60,6 +60,7 @@ struct Scene
 		size_t pre, shadow, scene, decal, sky, trans, post, hud;
 		float clearZ;
 		IDirect3DSurface9* clearDs;
+		IDirect3DSurface9* notedDs; // what the game was told is bound
 		DWORD funcAfter, biasAfter; // the game's state after its draws
 		D3DVIEWPORT9 vpAfter;
 	};
@@ -142,6 +143,14 @@ struct Scene
 		t.clearDs = log->lastClearDs;
 		dev->SetRenderTarget(1, zwS);
 		dev->SetPixelShader(lit);
+		// The game does this for each batch: it notes the depth buffer the device has when it prepares
+		// the batch, and binds that when it draws it. It must get its own surface, not ours.
+		IDirect3DSurface9* noted = nullptr;
+		dev->GetDepthStencilSurface(&noted);
+		t.notedDs = noted;
+		dev->SetDepthStencilSurface(noted);
+		if (noted)
+			noted->Release();
 		t.scene = draw();
 		const float bias = -2e-6f, slope = -1.0f;
 		dev->SetRenderState(D3DRS_DEPTHBIAS, *(const DWORD*)&bias);
@@ -221,6 +230,7 @@ static void CheckReversed(Scene& s, const Scene::Tags& t, const char* when)
 		scene.ds->GetDesc(&d);
 	Check(scene.ds && scene.ds != s.dsMain && d.Format == D3DFMT_D24FS8 && d.Width == s.W && d.Height == s.H, "the scene is drawn into a D24FS8 buffer of its size");
 	Check(t.clearDs == scene.ds && t.clearZ == 0.0f, "cleared to 0 (far)");
+	Check(t.notedDs == s.dsMain, "the game asking for the depth buffer gets its own");
 	Check(decal.ds == scene.ds && sky.ds == scene.ds && trans.ds == scene.ds && post.ds == scene.ds && hud.ds == scene.ds,
 		"everything the game draws with the scene's depth bound uses it");
 	const double n = DepthOf(scene, false, (float)(kNear * 1.0001)), f = DepthOf(scene, false, (float)kFar), mid = DepthOf(scene, false, 100.0f);
@@ -267,7 +277,7 @@ int main(int argc, char** argv)
 	DeleteFileA(E2E_LOG);
 	if (!E2E_WriteIni(mode == "all" ? E2EEffects::All() : E2EEffects()))
 		return 1;
-	E2E_SetIni("DepthBuffer", "StartEnabled", "1"); // off as shipped
+	E2E_SetIni("DepthBuffer", "StartEnabled", "1");
 	if (mode == "off")
 		E2E_SetIni("DepthBuffer", "Enabled", "0");
 	if (!E2E_LoadPlugin())

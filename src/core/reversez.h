@@ -49,6 +49,9 @@ void ReverseZ_AfterVertexConstants(UINT start, UINT count); // the game wrote th
 
 // The surface to bind when the game binds `s`: ours in place of the main scene's.
 IDirect3DSurface9* ReverseZ_DepthFor(IDirect3DSurface9* s);
+// The game asked which depth buffer is bound and got `*s`: its own in place of ours. It binds the
+// answer again later (each of its batches holds one), so ours must never get into its hands.
+void ReverseZ_HideOurs(IDirect3DSurface9** s);
 void ReverseZ_AfterSetRenderTarget(DWORD index); // after the scene tracker saw it
 float ReverseZ_ClearDepth(DWORD flags, float z);  // the value to clear with
 void ReverseZ_BeforeDraw(IDirect3DDevice9* dev);  // last before the game's draw

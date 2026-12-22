@@ -87,7 +87,7 @@ void PassState::Save(IDirect3DDevice9* dev)
 	for (DWORD i = 0; i < 4; i++)
 		if (FAILED(dev->GetRenderTarget(i, &m_rt[i])))
 			m_rt[i] = nullptr;
-	if (FAILED(dev->GetDepthStencilSurface(&m_ds)))
+	if (FAILED(g_fns.GetDepthStencilSurface(dev, &m_ds))) // the hooked one would hide the reversed buffer
 		m_ds = nullptr;
 	for (UINT i = 0; i < kStreams; i++)
 	{

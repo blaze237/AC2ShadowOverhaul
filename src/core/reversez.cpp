@@ -36,7 +36,7 @@ static void ProbeFrame(IDirect3DDevice9* dev, bool running);
 bool ReverseZ_Init()
 {
 	g_configured = IniInt("DepthBuffer", "Enabled", 1) != 0;
-	g_on = g_configured && IniInt("DepthBuffer", "StartEnabled", 0) != 0;
+	g_on = g_configured && IniInt("DepthBuffer", "StartEnabled", 1) != 0;
 	LogInfo("Reversed depth buffer: %s.", !g_configured ? "off (Enabled=0)" : g_on ? "on" : "off at start");
 	return g_configured;
 }
@@ -216,6 +216,8 @@ void ReverseZ_OnLostDevice() { Forget(); }
 
 IDirect3DSurface9* ReverseZ_DepthFor(IDirect3DSurface9* s)
 {
+	if (s && s == g_ours && g_target)
+		s = g_target; // got past ReverseZ_HideOurs
 	g_gameDs = s;
 	g_bound = false;
 	if (!s || s != g_target || !g_ours)
@@ -229,6 +231,15 @@ IDirect3DSurface9* ReverseZ_DepthFor(IDirect3DSurface9* s)
 	}
 	g_bound = true;
 	return g_ours;
+}
+
+void ReverseZ_HideOurs(IDirect3DSurface9** s)
+{
+	if (!g_bound || !g_gameDs || *s != g_ours)
+		return;
+	g_gameDs->AddRef();
+	(*s)->Release();
+	*s = g_gameDs;
 }
 
 void ReverseZ_AfterSetRenderTarget(DWORD index)
@@ -417,7 +428,7 @@ static void ProbeBegin(IDirect3DDevice9* dev, bool sky)
 	D3DVIEWPORT9 vp = {};
 	dev->GetViewport(&vp);
 	IDirect3DSurface9* ds = nullptr;
-	if (FAILED(dev->GetDepthStencilSurface(&ds)))
+	if (FAILED(Orig().GetDepthStencilSurface(dev, &ds)))
 		ds = nullptr;
 	snprintf(p.text, sizeof(p.text),
 		"%s draw %d: %s, test %lu write %lu func %lu (game's %lu), c254 (%.7g, %.7g, %.7g), viewport %.7g..%.7g (game's %.7g..%.7g), bias %g (game's %g), "
