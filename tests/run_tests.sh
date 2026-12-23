@@ -46,11 +46,15 @@
 #  Water (tests/water/)
 #   - the wave tile and water shaders on WARP: the tile against its sum of waves; a synthetic canal
 #     against a CPU reference (flat), deeper water bending more, nothing above the water refracted
-#     into it, glints on the sun's path, murky water hiding the floor, the debug views
+#     into it, glints on the sun's path, murky water hiding the floor, the debug views; the wave
+#     depth's march against a fine one on the CPU, its waterline on walls and steps, its fades
 #   - the caustics: their pattern against light traced through the waves on the CPU; where it lands
 #     on the canal's floor; none in shadow
+#   - the pre-pass (caustics and screen-space reflections into two targets) against one pass, and
+#     each effect alone, both and neither
 #   - end to end with the game's water shader (**): recognised, swapped at its draws and the game's
-#     state put back; off; through the F7 menu; with every effect on
+#     state put back; off; through the F7 menu; with every effect on; the pre-pass with one of its
+#     effects off, all off, the wave depth (relief) alone and with either, one render target, a target failing, a Reset and a new device
 #  Everything at once (combined_test.cpp, combined/)
 #   - the frame order of all effects, one menu open at a time, MSAA, refusal next to an old plugin
 #   - the game making its device again: the last one can go first (fullscreen), a CreateDevice that
@@ -311,6 +315,16 @@ if [ -n "$WATER_SHADERS" ]; then
 		run "water: end to end, alone" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS"
 		run "water: end to end, switched off" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" off
 		run "water: end to end, without caustics" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nocaustics
+		run "water: end to end, without screen-space reflections" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nossr
+		run "water: end to end, without either or the wave depth" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" neither
+		run "water: end to end, without the wave depth" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" flat
+		run "water: end to end, the wave depth alone" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" onlydepth
+		run "water: end to end, the wave depth and the reflections" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" depthssr
+		run "water: end to end, the \"which water draw\" view" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" draws
+		run "water: end to end, a GPU with one render target" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" onetarget
+		run "water: end to end, the wave depth's and caustics' target failing" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nolight
+		run "water: end to end, the caustics' pattern failing" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nopattern
+		run "water: end to end, the reflections' target failing" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nohits
 		run "water: end to end, through the menu" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" menu
 		run "water: end to end, every effect on" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" all
 		if [ -n "$WATER_ALL" ]; then

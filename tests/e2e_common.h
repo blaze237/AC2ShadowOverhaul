@@ -234,7 +234,10 @@ static const E2EShader kE2EShaders[] = {
 	{ water::kWaterWavesPs, sizeof(water::kWaterWavesPs), FX_WATER, "water-waves" },
 	{ water::kCausticsSplatPs, sizeof(water::kCausticsSplatPs), FX_WATER, "caustics-splat" },
 	{ water::kCausticsFilterPs, sizeof(water::kCausticsFilterPs), FX_WATER, "caustics-filter" },
-	{ water::kBedCausticsPs, sizeof(water::kBedCausticsPs), FX_WATER, "bed-caustics" }, // a water draw, made into the scene copy first
+	// The water's pre-pass: a water draw, made into targets of its own first.
+	{ water::kPreCausticsPs, sizeof(water::kPreCausticsPs), FX_WATER, "pre-caustics" },
+	{ water::kPreSsrPs, sizeof(water::kPreSsrPs), FX_WATER, "pre-ssr" },
+	{ water::kPrePassPs, sizeof(water::kPrePassPs), FX_WATER, "pre-pass" }, // both
 };
 
 static const E2EShader* E2E_Shader(const MockDraw& d)

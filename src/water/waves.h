@@ -69,6 +69,26 @@ void BuildTiles(float waveSize, float windDeg, Tile& a, Tile& b);
 // A wave's phase at `time` (seconds of wave time), in [0, 2 pi).
 float WavePhase(const Wave& w, double time);
 
+// A metre along world x and y in the coordinates of tile A (xy) and of the swell (zw): shaders/water.hlsl OnTiles.
+void OnTiles(const Tile& a, float x[4], float y[4]);
+
+// The relief (shaders/water.hlsl Relief): the heights of tile A and the swell. A wave scaled up keeps its
+// slope, so the swell's are kSwellScale times the tile's (and kSwellWeight). They grow with the wave size by
+// themselves (the tile's do), and with `scale` (wave strength times wave depth).
+struct Relief
+{
+	float tileA, swell; // what their heights in the tile are multiplied by
+	float sd;           // the standard deviation of the two together (m)
+	float top;          // how far over the mesh they go (m): the mean level is sd under it, and the march looks for
+	                    // them kReliefReach standard deviations over that (one place in 5000 is higher, and is cut off)
+	float grazing;      // the squared cosine the ray's length is held under, so that it shifts by at most kReliefShift m
+	float eye;          // half of 1 / top, for an eye close to the water (1/m; 0: no relief)
+	float low;          // 1 / how far under the mesh they can go (1/m): kReliefLow, more only for waves made higher.
+	                    // (As shipped the deepest trough is 9 cm under it: a step 10 cm down never falls dry.)
+};
+constexpr float kReliefReach = 3.5f, kReliefShift = 3.0f, kReliefMinCos = 0.08f, kReliefLow = 0.15f;
+Relief MakeRelief(const Tile& a, float scale);
+
 // The waves' time: real time times the wave speed, added up from frame to frame, so a new speed (the
 // menu, another location's) only changes how fast the waves run from here on. Real time since the
 // start times the speed would move every wave to another phase at each change. A long gap (a pause,

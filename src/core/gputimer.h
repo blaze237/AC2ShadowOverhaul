@@ -24,7 +24,7 @@ enum GpuTimerId
 	GT_VOL,  // volumetric fog + sun shafts
 	GT_TAA,
 	GT_MB,   // motion blur (with its velocity replays)
-	GT_WATER, // water: its wave tiles, the scene copy and the caustics (not the water draws themselves)
+	GT_WATER, // water: its wave tiles, the scene copy, the caustics and the screen-space reflections (not the water draws themselves)
 	GT_COUNT
 };
 const char* GpuTimer_Name(int id);

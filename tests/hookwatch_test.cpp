@@ -266,14 +266,14 @@ static HRESULT MakeTexture(IDirect3DDevice9* dev)
 	return SUCCEEDED(hr) && !t ? E_FAIL : hr;
 }
 
-// Presents for `ms`, tapping F5 (the all-effects key) once along the way. The "war" overlay puts its
+// Presents for `ms` (or longer, up to the tap), tapping F5 (the all-effects key) once along the way. The "war" overlay puts its
 // Present back before every frame. Returns the frames presented.
 static int Run(IDirect3DDevice9* dev, DWORD ms, const std::string& mode = "")
 {
 	DWORD start = GetTickCount();
 	int frame = 0;
 	HANDLE dummy = NULL;
-	for (; GetTickCount() - start < ms; frame++)
+	for (; GetTickCount() - start < ms || frame < 70; frame++) // on a slow machine too: past the F5 tap
 	{
 		if (mode == "war" && (*(void***)dev)[kPresent] != (void*)OverlayPresent)
 			ApplyOverlay(mode, dev);

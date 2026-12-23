@@ -84,6 +84,9 @@ lighting effects the 2009 renderer never had.
   - **Waves.** Animated waves, from ripples of a few centimetres to waves several metres long, each
     moving at the real speed for its size. They run mostly with the wind, and some bounce back off
     the canal walls. Their size, strength, speed and direction are settings.
+  - **Waves in 3D.** The game's water is a flat sheet. Here the view is traced through the heights of
+    the waves, so near waves stand in front of the ones behind them and slide over each other as you
+    move, and the waterline climbs and falls on walls, posts and steps (`WaveDepth`; 0 turns it off).
   - **Reflections and glints.** The game's own mirror reflection of the buildings is bent by the
     waves and blended in by viewing angle (Fresnel). Sun glints sparkle up close and spread into a
     soft glare on distant water instead of flickering. Both use the game's sun, shadows and cloud
@@ -356,9 +359,12 @@ generate yourself from your own copy of the game; none of the game's code or dat
   cycles across it, so it tiles, with their phases of the frame, and it is mipmapped so the slope
   variance widens the sun's highlight in the distance. Everything the swap changes is put back after
   the draw through a recorded state block. The caustics' pattern is made each frame by sending a
-  512 x 512 grid of light through the waves and adding up where it lands at four depths; each water
-  mesh is then drawn once more, into the scene copy, just before its own draw (`Fx_BeforePrePass`),
-  to lay the pattern on what's under it.
+  512 x 512 grid of light through the waves and adding up where it lands at four depths. Each water
+  mesh is drawn once more just before its own draw (`Fx_BeforePrePass`): this pre-pass marches the
+  view ray through the wave tiles' heights to the point of the surface it really meets, works out how
+  much the pattern lights what's under the water, and traces the screen-space reflections through the
+  z/w target, into two FP16 targets that `PS_Water` then reads. What is off is left out, and with
+  all three off the pre-pass is skipped.
 - `src/crashlog.cpp` logs the faulting address, stack and address-space use when the game crashes.
 
 ## Disclaimer

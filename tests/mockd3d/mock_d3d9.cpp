@@ -26,8 +26,11 @@ extern "C" __declspec(dllexport) MockGiStats* WINAPI MockGetGiStats() { return &
 extern "C" __declspec(dllexport) MockLog* WINAPI MockGetLog() { return &g_log; }
 
 // The next n render target textures fail with D3DERR_OUTOFVIDEOMEMORY (a passing shortage).
-static int g_failRenderTargets = 0;
-extern "C" __declspec(dllexport) void WINAPI MockFailRenderTargets(int n) { g_failRenderTargets = n; }
+static int g_failRenderTargets = 0, g_failSkip = 0;
+extern "C" __declspec(dllexport) void WINAPI MockFailRenderTargets(int n) { g_failRenderTargets = n, g_failSkip = 0; }
+extern "C" __declspec(dllexport) void WINAPI MockFailRenderTargetsAfter(int skip, int n) { g_failRenderTargets = n, g_failSkip = skip; }
+static int g_renderTargetCount = 4;
+extern "C" __declspec(dllexport) void WINAPI MockSetRenderTargetCount(int n) { g_renderTargetCount = n; }
 static int g_failResets = 0;
 extern "C" __declspec(dllexport) void WINAPI MockFailResets(int n) { g_failResets = n; }
 // The next n CreateDevice calls fail.
@@ -488,7 +491,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	{
 		memset(caps, 0, sizeof(*caps));
 		caps->DeviceType = D3DDEVTYPE_HAL;
-		caps->NumSimultaneousRTs = 4;
+		caps->NumSimultaneousRTs = (DWORD)g_renderTargetCount;
 		caps->PrimitiveMiscCaps = D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING;
 		caps->PixelShaderVersion = D3DPS_VERSION(g_shaderModel, 0);
 		caps->VertexShaderVersion = D3DVS_VERSION(g_shaderModel, 0);
@@ -807,6 +810,12 @@ struct MockDevice : Gen_IDirect3DDevice9
 		memcpy(d.tex, st.tex, sizeof(d.tex));
 		memcpy(d.psConst, st.psConst, sizeof(d.psConst));
 		memcpy(d.c213, st.psConst[213], sizeof(d.c213));
+		memcpy(d.c200, st.psConst[200], sizeof(d.c200));
+		memcpy(d.c216, st.psConst[216], sizeof(d.c216));
+		d.colorWrite1 = st.rs[D3DRS_COLORWRITEENABLE1];
+		d.srgbWrite = st.rs[D3DRS_SRGBWRITEENABLE];
+		d.alphaTest = st.rs[D3DRS_ALPHATESTENABLE];
+		d.stencilWriteMask = st.rs[D3DRS_STENCILWRITEMASK];
 		memcpy(d.c255, st.vsConst[255], sizeof(d.c255));
 		d.lodBias0 = st.samp[0][D3DSAMP_MIPMAPLODBIAS];
 		d.up = up;
@@ -960,7 +969,9 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreateTexture)(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL, IDirect3DTexture9** out, HANDLE*) override
 	{
-		if ((usage & D3DUSAGE_RENDERTARGET) && g_failRenderTargets > 0)
+		if ((usage & D3DUSAGE_RENDERTARGET) && g_failRenderTargets > 0 && g_failSkip > 0)
+			g_failSkip--;
+		else if ((usage & D3DUSAGE_RENDERTARGET) && g_failRenderTargets > 0)
 		{
 			g_failRenderTargets--;
 			*out = nullptr;

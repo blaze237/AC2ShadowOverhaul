@@ -95,20 +95,22 @@ static const Shader kWater[] = {
 	{ "VS_Fullscreen", "vs_3_0", "kWaterFullscreenVs" },
 	{ "PS_Waves", "ps_3_0", "kWaterWavesPs" },
 	{ "PS_Water", "ps_3_0", "kWaterPs" }, /* drawn with the game's water vertex shader */
-	{ "PS_WaterSSR", "ps_3_0", "kWaterSsrPs" }, /* the same with screen-space reflections */
 	{ "PS_WaterNS", "ps_3_0", "kWaterNsPs" }, /* the game's layouts without the sun shadow */
-	{ "PS_WaterNSSSR", "ps_3_0", "kWaterNsSsrPs" },
 	{ "PS_WaterT1", "ps_3_0", "kWaterT1Ps" }, /* one texcoord lower */
-	{ "PS_WaterT1SSR", "ps_3_0", "kWaterT1SsrPs" },
 	{ "PS_WaterT1NS", "ps_3_0", "kWaterT1NsPs" },
-	{ "PS_WaterT1NSSSR", "ps_3_0", "kWaterT1NsSsrPs" },
 	{ "VS_CausticsSplat", "vs_3_0", "kCausticsSplatVs" }, /* the caustics' pattern */
 	{ "PS_CausticsSplat", "ps_3_0", "kCausticsSplatPs" },
 	{ "PS_CausticsFilter", "ps_3_0", "kCausticsFilterPs" },
-	{ "PS_BedCaustics", "ps_3_0", "kBedCausticsPs" }, /* onto the scene copy, with the game's water vertex shader (4 layouts) */
-	{ "PS_BedCausticsNS", "ps_3_0", "kBedCausticsNsPs" },
-	{ "PS_BedCausticsT1", "ps_3_0", "kBedCausticsT1Ps" },
-	{ "PS_BedCausticsT1NS", "ps_3_0", "kBedCausticsT1NsPs" },
+	{ "PS_PreCaustics", "ps_3_0", "kPreCausticsPs" }, /* the pre-pass, with the game's water vertex shader (4 layouts): caustics */
+	{ "PS_PreCausticsNS", "ps_3_0", "kPreCausticsNsPs" },
+	{ "PS_PreCausticsT1", "ps_3_0", "kPreCausticsT1Ps" },
+	{ "PS_PreCausticsT1NS", "ps_3_0", "kPreCausticsT1NsPs" },
+	{ "PS_PreSsr", "ps_3_0", "kPreSsrPs" }, /* screen-space reflections (the same with and without the sun shadow) */
+	{ "PS_PreSsrT1", "ps_3_0", "kPreSsrT1Ps" },
+	{ "PS_PrePass", "ps_3_0", "kPrePassPs" }, /* both */
+	{ "PS_PrePassNS", "ps_3_0", "kPrePassNsPs" },
+	{ "PS_PrePassT1", "ps_3_0", "kPrePassT1Ps" },
+	{ "PS_PrePassT1NS", "ps_3_0", "kPrePassT1NsPs" },
 	{ "PS_WaterDraw", "ps_3_0", "kWaterDrawPs" }, /* the "which water draw" debug view */
 };
 #define N(a) (sizeof(a) / sizeof((a)[0]))

@@ -7,6 +7,8 @@
 //   MockPsRef      - the references a pixel shader the mock created still has (they are never freed)
 //   MockFailRenderTargets - (int n) the next n CreateTexture calls for render targets fail with
 //                    D3DERR_OUTOFVIDEOMEMORY, like a passing shortage of video memory
+//   MockFailRenderTargetsAfter - (int skip, int n) the same, after `skip` that succeed
+//   MockSetRenderTargetCount - (int n) the caps' NumSimultaneousRTs (4), for devices asked from then on
 //   MockFailResets - (int n) the next n Resets fail with D3DERR_DEVICELOST and change nothing
 //   MockFailCreateDevice, MockReuseDeviceAddress, MockDeviceRefs, MockSetShaderModel, MockFailShaders,
 //   MockSetQueries, MockSetOverlay - see mock_d3d9.cpp
@@ -57,6 +59,9 @@ struct MockDraw
 	float psConst[32][4];
 	float c255[4]; // vertex shader constant 255 (the TAA jitter)
 	float c213[3][4]; // pixel shader constants 213-215 (the water's shadow matrix)
+	float c200[13][4]; // ... 200-212 (the water's own)
+	float c216[3][4]; // ... 216-218 (the water's relief)
+	DWORD colorWrite1, srgbWrite, alphaTest, stencilWriteMask;
 	DWORD lodBias0; // sampler 0's mip bias
 	bool up;       // DrawPrimitiveUP
 	IDirect3DVertexBuffer9* vb0; // stream 0
@@ -99,6 +104,8 @@ typedef MockGiStats*(WINAPI* PFN_MockGetGiStats)();
 typedef MockLog*(WINAPI* PFN_MockGetLog)();
 typedef LONG(WINAPI* PFN_MockPsRef)(IDirect3DPixelShader9*);
 typedef void(WINAPI* PFN_MockFailRenderTargets)(int n);
+typedef void(WINAPI* PFN_MockFailRenderTargetsAfter)(int skip, int n);
+typedef void(WINAPI* PFN_MockSetRenderTargetCount)(int n);
 typedef void(WINAPI* PFN_MockFailResets)(int n);
 typedef void(WINAPI* PFN_MockFailCreateDevice)(int n);
 typedef void(WINAPI* PFN_MockReuseDeviceAddress)();

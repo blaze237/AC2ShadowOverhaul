@@ -118,6 +118,40 @@ void BuildTiles(float s, float windDeg, Tile& a, Tile& b)
 	BuildTile(b, kSpectrumB, s, windDeg);
 }
 
+void OnTiles(const Tile& a, float x[4], float y[4])
+{
+	const float turn = kSwellAngle * 3.14159265f / 180.0f, one = 1.0f / a.size, swell = one / kSwellScale;
+	x[0] = one;
+	x[1] = 0;
+	x[2] = cosf(turn) * swell;
+	x[3] = sinf(turn) * swell;
+	y[0] = 0;
+	y[1] = one;
+	y[2] = -x[3];
+	y[3] = x[2];
+}
+
+Relief MakeRelief(const Tile& a, float scale)
+{
+	Relief r = {};
+	double var = 0; // of tile A's heights
+	for (const Wave& w : a.waves)
+		var += 0.5 * w.amp * w.amp;
+	const float swell = kSwellScale * kSwellWeight;
+	const float sd = scale * sqrtf((float)var * (1 + swell * swell)), low = kReliefLow * (scale > 1 ? scale : 1);
+	const float top = (kReliefReach - 1) * sd, furthest = (top > low ? top : low) / kReliefShift;
+	r.low = 1 / low;
+	r.grazing = kReliefMinCos * kReliefMinCos + furthest * furthest;
+	if (sd < 1e-4f)
+		return r; // flat
+	r.tileA = scale;
+	r.swell = scale * swell;
+	r.sd = sd;
+	r.top = top;
+	r.eye = 0.5f / top;
+	return r;
+}
+
 static void Constants(const Tile& t, float texels, bool filter, double time, float c0[4], float waves[kWaves][4])
 {
 	float lost = 0; // mean squared slope the filter takes away

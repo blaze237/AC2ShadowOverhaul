@@ -21,6 +21,7 @@ enum
 	ITEM_ON,
 	ITEM_LOCATION,
 	ITEM_STRENGTH,
+	ITEM_DEPTH,
 	ITEM_SIZE,
 	ITEM_SPEED,
 	ITEM_DIRECTION,
@@ -58,6 +59,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Water", "Water", "StartEnabled", false },
 	{ "Settings for", nullptr, nullptr, false },
 	{ "Wave strength", "Water", "WaveStrength", true },
+	{ "Wave depth (3D)", "Water", "WaveDepth", true },
 	{ "Wave size", "Water", "WaveSize", true },
 	{ "Wave speed", "Water", "WaveSpeed", true },
 	{ "Wind direction", "Water", "WindDirection", true },
@@ -94,6 +96,7 @@ float* FloatOf(WaterSettings& s, int item)
 	switch (item)
 	{
 	case ITEM_STRENGTH: return &s.waveStrength;
+	case ITEM_DEPTH: return &s.waveDepth;
 	case ITEM_SIZE: return &s.waveSize;
 	case ITEM_SPEED: return &s.waveSpeed;
 	case ITEM_DIRECTION: return &s.windDirection;
@@ -189,7 +192,7 @@ protected:
 			else
 				snprintf(buf, n, "%.2f%s", (double)s.waveFresnelCurve, s.waveFresnelCurve == 1.0f ? " (linear)" : s.waveFresnelCurve > 1.0f ? " (rises late)" : " (rises early)");
 		}
-		else if ((item == ITEM_SSR && s.ssr <= 0.0f) || (item == ITEM_CAUSTICS && s.caustics <= 0.0f) || (item == ITEM_CAUSTICS_SHADE && s.causticsShade <= 0.0f))
+		else if ((item == ITEM_SSR && s.ssr <= 0.0f) || (item == ITEM_DEPTH && s.waveDepth <= 0.0f) || (item == ITEM_CAUSTICS && s.caustics <= 0.0f) || (item == ITEM_CAUSTICS_SHADE && s.causticsShade <= 0.0f))
 			snprintf(buf, n, "off");
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%s", Water_DebugViewName(s.debugView));

@@ -19,9 +19,17 @@
 //    widens the sun's highlight in the distance instead of letting it alias;
 //  - the reflection through the wave normals with Schlick Fresnel; sun glints (Beckmann) with the
 //    game's shadow map and cloud shadows; foam where the water meets walls and steps; the game's fog.
-//  - caustics: each water mesh is drawn once more, just before, into the scene copy, multiplying what's
-//    under it by the net of light the waves gather there (a tiling pattern made every frame by sending
-//    light through a grid of the same waves), in the sun's share of the light only.
+//  - caustics: the net of light the waves gather on what's under the water (a tiling pattern made every
+//    frame by sending light through a grid of the same waves), in the sun's share of the light only;
+//  - screen-space reflections: what's on the screen (posts, boats, buildings) where the reflected view
+//    ray meets it, over the planar reflection, which leaves much of it out.
+//  - relief: the game's water meshes are flat; the view ray is marched through the waves' heights to where it
+//    meets them, so near waves hide what's behind them, and the water's edge climbs and falls on walls.
+// The last three are made by a pre-pass: each water mesh is drawn once more, just before its own draw, into
+// two targets of the screen's size (what the caustics multiply the scene under the water by, with the relief
+// in its alpha; and the reflections with how sure they are), and PS_Water reads them. Without the
+// reflections, or with only them, the pre-pass makes one target; with all three off there's none. The targets
+// are cleared (no change, flat, no reflection) before the frame's first water draw.
 // Everything the swap changes is put back after the draw (a recorded state block), so the game's
 // next draws see the state they expect.
 // While TAA runs, the swapped draws also mark TAA's water mask (render target 1; core/scene.h
@@ -42,6 +50,7 @@ struct WaterSettings
 	bool on;
 	float waveSize;     // scale of the wave tiles (1 = waves up to 6 m long on 10 m tiles)
 	float waveStrength; // slope scale
+	float waveDepth;    // the relief: the waves' heights times this (0 = off: a flat surface; 1 = their real height; 0-3)
 	float waveSpeed;    // time scale
 	float windDirection; // degrees, the direction the waves run towards (0 = world +x, 90 = +y)
 	float clarity;      // metres: how far one sees into the water (the green-blue channels)
@@ -67,7 +76,7 @@ struct WaterSettings
 	float waveFresnelFar;      // 0-1
 	float waveFresnelDistance; // metres
 	float waveFresnelCurve;    // 0: off (waveFresnel everywhere); 1 linear; more stays near waveFresnel longer (0.25-8)
-	int debugView;      // 0 off, 1 normals, 2 depths and foam, 3 under the surface, 4 reflection + glints, 5 SSR hits, 6 which draw, 7 caustics, 8 what's under the water
+	int debugView;      // 0 off, 1 normals, 2 depths and foam, 3 under the surface, 4 reflection + glints, 5 SSR hits, 6 which draw, 7 caustics, 8 what's under the water, 9 the relief
 };
 
 // Night is read from the game's clock (core/timeofday.h): full from 21:00 to 5:00, none from 7:00 to
@@ -88,7 +97,7 @@ void Water_SetLocationOverride(int location);
 int Water_DetectedLocation();
 const char* LocationSection(int location); // "Water.Venice"
 const char* Water_Status(); // one line for the menu
-enum { kDebugViews = 9, kDebugViewDraws = 6, kDebugViewCaustics = 7, kDebugViewUnder = 8 }; // 6: which water draw (a colour each)
+enum { kDebugViews = 10, kDebugViewDraws = 6, kDebugViewCaustics = 7, kDebugViewUnder = 8, kDebugViewRelief = 9 }; // 6: which water draw (a colour each)
 const char* Water_DebugViewName(int view);
 
 void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD behaviourFlags);
@@ -97,8 +106,8 @@ void Water_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCod
 void Water_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Water_AfterSetPixelShader(IDirect3DPixelShader9* ps); // the game's shader (before soft shadows swap in theirs)
 void Water_BeforeDraw(IDirect3DDevice9* dev); // a water draw: the wave tiles, the scene copy, the swap
-// The pre-pass (caustics): if BeforePrePass returns true, the hook makes the game's draw once more
-// first (into the scene copy), calls AfterPrePass, then makes the draw itself.
+// The pre-pass (relief, caustics, screen-space reflections): if BeforePrePass returns true, the hook makes the
+// game's draw once more first (into the pre-pass's targets), calls AfterPrePass, then makes the draw itself.
 bool Water_BeforePrePass(IDirect3DDevice9* dev);
 void Water_AfterPrePass(IDirect3DDevice9* dev);
 void Water_AfterDraw(IDirect3DDevice9* dev);  // puts back what the swap changed

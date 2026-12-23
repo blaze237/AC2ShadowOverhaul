@@ -41,9 +41,9 @@ int main()
 	};
 	using namespace water;
 #define S(x) check(#x, x)
-	S(kWaterFullscreenVs), S(kWaterWavesPs), S(kWaterPs), S(kWaterSsrPs), S(kWaterNsPs), S(kWaterNsSsrPs), S(kWaterT1Ps), S(kWaterT1SsrPs);
-	S(kWaterT1NsPs), S(kWaterT1NsSsrPs), S(kWaterDrawPs), S(kCausticsSplatVs), S(kCausticsSplatPs), S(kCausticsFilterPs);
-	S(kBedCausticsPs), S(kBedCausticsNsPs), S(kBedCausticsT1Ps), S(kBedCausticsT1NsPs);
+	S(kWaterFullscreenVs), S(kWaterWavesPs), S(kWaterPs), S(kWaterNsPs), S(kWaterT1Ps), S(kWaterT1NsPs), S(kWaterDrawPs);
+	S(kCausticsSplatVs), S(kCausticsSplatPs), S(kCausticsFilterPs), S(kPreCausticsPs), S(kPreCausticsNsPs), S(kPreCausticsT1Ps), S(kPreCausticsT1NsPs);
+	S(kPreSsrPs), S(kPreSsrT1Ps), S(kPrePassPs), S(kPrePassNsPs), S(kPrePassT1Ps), S(kPrePassT1NsPs);
 	// The check itself: a broken shader must be refused.
 	DWORD bad[sizeof(kWaterDrawPs) / 4];
 	memcpy(bad, kWaterDrawPs, sizeof(bad));
