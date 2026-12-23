@@ -1798,7 +1798,11 @@ static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
 	AO_OnLostDevice();
 	core::ReverseZ_OnLostDevice();
 	Fx_OnLostDevice();
-	HRESULT hr = o_Reset(dev, pp);
+	HRESULT hr;
+	{
+		FxPassthroughScope others; // as in h_Present
+		hr = o_Reset(dev, pp);
+	}
 	if (SUCCEEDED(hr))
 	{
 		AfterDeviceReady(dev);
@@ -1812,6 +1816,7 @@ static HRESULT __stdcall h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
 static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
 	HOOK_ENTRY(Present, a, b, w, r);
+	FX_PASSTHROUGH(Present, a, b, w, r);
 	g_gamePresented = true;
 	if (!InterlockedExchange(&g_presentSeen, 1))
 	{
@@ -1841,7 +1846,13 @@ static HRESULT __stdcall h_Present(IDirect3DDevice9* dev, const RECT* a, const R
 			Tuning_OnPresent(dev);
 		Fx_DrawOverlays(dev);
 	}
-	HRESULT hr = o_Present(dev, a, b, w, r);
+	HRESULT hr;
+	{
+		// Another overlay hooked below us draws in here, through the device's vtable, and puts the state
+		// back with a state block, which we don't see: none of its calls are the game's.
+		FxPassthroughScope others;
+		hr = o_Present(dev, a, b, w, r);
+	}
 
 	static bool keyWas = false;
 	bool key = g_dumpKey > 0 && g_dumpKey < 256 && (GetAsyncKeyState(g_dumpKey) & 0x8000) != 0;
@@ -1860,6 +1871,7 @@ static HRESULT __stdcall h_CreateTexture(IDirect3DDevice9* dev, UINT w, UINT h, 
 	IDirect3DTexture9** out, HANDLE* shared)
 {
 	HOOK_ENTRY(CreateTexture, w, h, levels, usage, fmt, pool, out, shared);
+	FX_PASSTHROUGH(CreateTexture, w, h, levels, usage, fmt, pool, out, shared);
 	HRESULT hr = o_CreateTexture(dev, w, h, levels, usage, fmt, pool, out, shared);
 	if (SUCCEEDED(hr) && out && *out && (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)))
 	{
@@ -1875,6 +1887,7 @@ static HRESULT __stdcall h_CreateRenderTarget(IDirect3DDevice9* dev, UINT w, UIN
 	BOOL lockable, IDirect3DSurface9** out, HANDLE* shared)
 {
 	HOOK_ENTRY(CreateRenderTarget, w, h, fmt, ms, q, lockable, out, shared);
+	FX_PASSTHROUGH(CreateRenderTarget, w, h, fmt, ms, q, lockable, out, shared);
 	HRESULT hr = o_CreateRenderTarget(dev, w, h, fmt, ms, q, lockable, out, shared);
 	if (SUCCEEDED(hr) && out && *out)
 	{
@@ -1918,6 +1931,7 @@ static HRESULT __stdcall h_CreateDepthStencilSurface(IDirect3DDevice9* dev, UINT
 	DWORD q, BOOL discard, IDirect3DSurface9** out, HANDLE* shared)
 {
 	HOOK_ENTRY(CreateDepthStencilSurface, w, h, fmt, ms, q, discard, out, shared);
+	FX_PASSTHROUGH(CreateDepthStencilSurface, w, h, fmt, ms, q, discard, out, shared);
 	if (CreateReadableDepth(dev, w, h, fmt, ms, out, shared))
 	{
 		Lock l;
@@ -2059,6 +2073,7 @@ static HRESULT __stdcall h_EndScene(IDirect3DDevice9* dev)
 	}
 	NoteAO(AO_BeforeOther(dev));
 	Fx_BeforeOther(dev);
+	FxPassthroughScope others; // as in h_Present
 	return o_EndScene(dev);
 }
 
@@ -3234,7 +3249,8 @@ static HANDLE g_deviceEvent;              // set with it: wakes the hook watch a
 //    320x200 (an overlay's is a message-only, hidden-and-tiny or another process's window, or none).
 // Once the game's device has presented, a new device replaces it only if made for the same window
 // (and on the same thread, when only the window tells): the game making its device again. The effects
-// then drop what they made on the old device (DropDeviceObjects) and start afresh on the new one.
+// then drop what they made on the old device (DropDeviceObjects), before the new one is made, and start
+// afresh on the new one, or go on with the old one if it couldn't be made.
 
 static IDirect3D9* volatile g_gameD3D[4]; // what the game's Direct3DCreate9 import returned (the last 4)
 static volatile LONG g_gameD3DCount = 0;
@@ -3329,16 +3345,24 @@ static void LogIgnoredDevice(const char* why, D3DDEVTYPE type, HWND w, UINT bbW,
 		n == kIgnoredLogged ? " Further ignored devices are not logged." : "");
 }
 
-// The game made its device again: everything the effects and the frame dump made on the old one goes
-// (shaders, state blocks, render targets, fonts), as after a lost device, and is made again on the new one.
+// The game is making its device again: everything the effects and the frame dump made on the last one
+// goes (shaders, state blocks, render targets, fonts, queries). Each object holds a reference on its
+// device, so the last one couldn't go while we have any, even released by the game, and in exclusive
+// fullscreen Direct3D makes no second device next to it.
+//
+// They are made again when next needed, on the new device or, if that couldn't be made, on the last.
+// So what is tracked of the last one's state stays (AfterDeviceReady resets it for a new one). It may be
+// gone after this, if ours were the last references: nothing here uses it but through an object of ours
+// that is still there. (The hooks are in the vtable, which is d3d9.dll's and outlives the devices.)
 static void DropDeviceObjects()
 {
-	AbortCapture("the game made a new device");
-	core::Scene_OnLostDevice();
+	AbortCapture("the game is making a new device");
+	core::Scene_SetWaterMask(nullptr); // the water's, which goes here
 	core::Geo_OnDeviceDestroyed();
 	AO_OnDeviceDestroyed();
-	core::ReverseZ_OnLostDevice();
+	core::ReverseZ_OnDeviceDestroyed();
 	Fx_OnDeviceDestroyed();
+	core::ReleaseFullscreenDecl();
 	core::ReleaseObject(g_depthPs);
 }
 
@@ -3402,13 +3426,22 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 	IDirect3DDevice9** out)
 {
 	void* caller = __builtin_return_address(0);
+	const HWND w = pp && pp->hDeviceWindow ? pp->hDeviceWindow : wnd;
+	bool drop = false; // this would be the game's new device, not an overlay's (which leaves the last alone)
+	{
+		HookLock l;
+		UINT bbW, bbH;
+		drop = g_gameDev && !NotGameDevice(d3d, type, w, WindowProblem(w, pp, &bbW, &bbH), caller);
+	}
+	if (drop)
+		DropDeviceObjects();
 	HRESULT hr = o_CreateDevice(d3d, adapter, type, wnd, flags, pp, out);
 	if (FAILED(hr) || !out || !*out)
 	{
-		LogWarn("CreateDevice failed: 0x%08lX (%s; called from %s)", hr, pp ? DescribePresent(pp).c_str() : "no params", Where(caller).c_str());
+		LogWarn("CreateDevice failed: 0x%08lX (%s; called from %s)%s", hr, pp ? DescribePresent(pp).c_str() : "no params", Where(caller).c_str(),
+			drop ? "; if the game goes on with its last device, the effects make their resources there again" : "");
 		return hr;
 	}
-	const HWND w = pp && pp->hDeviceWindow ? pp->hDeviceWindow : wnd;
 	IDirect3DDevice9* old = nullptr;
 	{
 		HookLock l;
@@ -3417,6 +3450,8 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 		if (const char* why = NotGameDevice(d3d, type, w, wndProblem, caller))
 		{
 			LogIgnoredDevice(why, type, w, bbW, bbH, caller);
+			if (*out == g_gameDev)
+				g_gameDev = nullptr; // the game's is gone, and this one got its address
 			return hr;
 		}
 		old = g_gameDev;
@@ -3429,7 +3464,7 @@ static HRESULT __stdcall h_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYP
 	{
 		LogInfo("The game made its Direct3D device again (%p, the last was %p): the effects make their resources again.", (void*)*out,
 			(void*)old);
-		DropDeviceObjects();
+		DropDeviceObjects(); // anything made on the old one since
 	}
 	std::string params = pp ? DescribePresent(pp) : "(no params)";
 	if (!InterlockedExchange(&g_deviceSeen, 1) && !g_importCalled)

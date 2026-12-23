@@ -7,6 +7,11 @@
 //   MockPsRef      - the references a pixel shader the mock created still has (they are never freed)
 //   MockFailRenderTargets - (int n) the next n CreateTexture calls for render targets fail with
 //                    D3DERR_OUTOFVIDEOMEMORY, like a passing shortage of video memory
+//   MockFailResets - (int n) the next n Resets fail with D3DERR_DEVICELOST and change nothing
+//   MockFailCreateDevice, MockReuseDeviceAddress, MockDeviceRefs, MockSetShaderModel, MockFailShaders,
+//   MockSetQueries, MockSetOverlay - see mock_d3d9.cpp
+// Every object holds a reference on its device, so a device is gone (MockDeviceRefs 0) once the game
+// and the plugin have released everything they made on it; until then no fullscreen one can be made.
 // A device created with D3DCREATE_PUREDEVICE can't read its shader constants back (Get*ShaderConstantF
 // fail), like the real runtime's.
 #pragma once
@@ -62,11 +67,21 @@ struct MockDraw
 	DWORD zEnable, zFunc, depthBias, slopeBias;
 	float c254[4]; // vertex shader constant 254 (the reversed depth's mix)
 	float vsConst[4][4]; // c0-c3
+	RECT scissor;
+	DWORD scissorTest;
+};
+
+struct MockFill // a ColorFill
+{
+	IDirect3DSurface9* surf;
+	D3DCOLOR colour;
+	size_t draws; // how many draws came before it
 };
 
 struct MockLog
 {
 	std::vector<MockDraw> draws;
+	std::vector<MockFill> fills;
 	std::vector<std::vector<DWORD>> vsCode; // every vertex shader created, as the mock received it
 	int presents = 0;
 	int resets = 0;
@@ -75,6 +90,8 @@ struct MockLog
 	int surfaceGetContainers = 0;
 	float lastClearZ = -1; // of the last Clear of a depth buffer
 	IDirect3DSurface9* lastClearDs = nullptr;
+	int goneDeviceCalls = 0; // on a device with no references left (some of its methods)
+	int queryAttempts = 0;   // attempts to make a timestamp query (MockSetQueries 1)
 };
 
 typedef MockAoStats*(WINAPI* PFN_MockGetStats)();
@@ -82,6 +99,14 @@ typedef MockGiStats*(WINAPI* PFN_MockGetGiStats)();
 typedef MockLog*(WINAPI* PFN_MockGetLog)();
 typedef LONG(WINAPI* PFN_MockPsRef)(IDirect3DPixelShader9*);
 typedef void(WINAPI* PFN_MockFailRenderTargets)(int n);
+typedef void(WINAPI* PFN_MockFailResets)(int n);
+typedef void(WINAPI* PFN_MockFailCreateDevice)(int n);
+typedef void(WINAPI* PFN_MockReuseDeviceAddress)();
+typedef LONG(WINAPI* PFN_MockDeviceRefs)(IDirect3DDevice9*);
+typedef void(WINAPI* PFN_MockSetShaderModel)(int major);
+typedef void(WINAPI* PFN_MockFailShaders)(const DWORD* code, bool all);
+typedef void(WINAPI* PFN_MockSetQueries)(int mode, int fail);
+typedef void(WINAPI* PFN_MockSetOverlay)(void(WINAPI* overlay)(IDirect3DDevice9* dev, bool present));
 
 // The mock's exports, looked up in the loaded d3d9.dll (nullptr if it isn't the mock).
 template <class T> static T MockExport(const char* name)

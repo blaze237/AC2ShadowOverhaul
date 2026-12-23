@@ -34,6 +34,7 @@
 #include <float.h>
 #include <math.h>
 #include <string.h>
+#include <initializer_list>
 
 static float g_ShadowDistanceScale = 1.0f; // far cascade end, depth range and fade-out
 static float g_ShadowSplitScale = 1.0f;    // three inner cascade boundaries
@@ -46,12 +47,15 @@ static void ReportDroppedListEntries();
 // hooks read the globals above every frame, so a change takes effect on the next frame.
 static float g_cfgDistance = 1.0f, g_cfgSplit = 1.0f, g_cfgCaster = 1.0f, g_cfgDraw = 1.0f;
 static volatile bool g_shadowTweaksOn = true;
+// The cascade, fade and bias hooks are all in. If not, their scales stay 1.0 whatever is set: should
+// undoing them have failed too, the ones left behind then change nothing.
+static bool g_cascadeHooksIn = false;
 
 static void ApplyShadowTweaks(bool on)
 {
 	g_shadowTweaksOn = on;
-	g_ShadowDistanceScale = on ? g_cfgDistance : 1.0f;
-	g_ShadowSplitScale = on ? g_cfgSplit : 1.0f;
+	g_ShadowDistanceScale = on && g_cascadeHooksIn ? g_cfgDistance : 1.0f;
+	g_ShadowSplitScale = on && g_cascadeHooksIn ? g_cfgSplit : 1.0f;
 	g_ShadowCasterScale = on ? g_cfgCaster : 1.0f;
 	g_DetailDrawScale = on ? g_cfgDraw : 1.0f;
 }
@@ -365,21 +369,22 @@ static bool PatchRenderLists(HMODULE patternModule)
 			(i == 0 ? memcmp((void*)st.site, "\x8D\x42\x04\x8B\xC8\xB8\x01\x00\x00\x00\xF0\x0F\xC1\x01\x40", 15) == 0
 					: memcmp((void*)st.site, kAppend, sizeof(kAppend)) == 0);
 	}
-	if (ok)
-	{
-		for (int i = 0; i < 4; i++)
-		{
-			g_guardContinue[i] = sites[i].cont;
-			g_guardSkip[i] = sites[i].skip;
-			InjectHook(sites[i].site, sites[i].hook, PATCH_JUMP);
-			Nop(sites[i].site + 5, sites[i].cont - sites[i].site - 5);
-		}
-		LogInfo("Render list overflow guard installed.");
-	}
-	else
+	if (!ok)
 	{
 		LogWarn("Render list overflow guard skipped (signatures not found).");
+		return false;
 	}
+	// All four or none. A guard left behind by a failed undo is harmless: each works on its own.
+	PatchGroup guards("Render list overflow guard");
+	for (int i = 0; i < 4; i++)
+	{
+		g_guardContinue[i] = sites[i].cont;
+		g_guardSkip[i] = sites[i].skip;
+		guards.Hook(sites[i].site, sites[i].hook, PATCH_JUMP, sites[i].cont - sites[i].site);
+	}
+	if (!guards.Ok())
+		return false;
+	LogInfo("Render list overflow guard installed.");
 
 	// Capacities pushed by the list container constructor (0x16B6560): sun cascades
 	// 2500 / 2049 / 1536 / 1537, second cascade set 1097 x4.
@@ -389,19 +394,21 @@ static bool PatchRenderLists(HMODULE patternModule)
 	uintptr_t caps2 = FindUniquePattern("shadow list capacities 2",
 		"8B 4D A0 68 49 04 00 00 E8 ?? ?? ?? ?? 8B 4D 9C 68 49 04 00 00 E8 ?? ?? ?? ?? 8B 4D 98 68 49 04 00 00 E8 ?? ?? ?? ?? "
 		"8B 4D 94 68 49 04 00 00 E8", patternModule);
+	// Every list is allocated with its own capacity and the guard checks against that same number, so
+	// the lists don't depend on each other: the ones that can be enlarged are, and one that can't only
+	// drops its casters sooner. The distances therefore don't depend on this either.
 	uint32_t v = kShadowListCapacity;
+	int enlarged = 0;
 	for (int i = 0; i < 4; i++)
-	{
-		if (caps1)
-			WriteMemory(caps1 + 4 + 13 * i, &v, sizeof(v));
-		if (caps2)
-			WriteMemory(caps2 + 4 + 13 * i, &v, sizeof(v));
-	}
-	if (caps1 && caps2)
+		for (uintptr_t caps : { caps1, caps2 })
+			if (caps && PatchGroup("Shadow caster list capacity").Write(caps + 4 + 13 * i, &v, sizeof(v)))
+				enlarged++;
+	if (enlarged == 8)
 		LogInfo("Shadow caster lists enlarged to %u entries per cascade.", kShadowListCapacity);
 	else
-		LogWarn("Shadow caster list enlargement skipped (signature not found).");
-	return ok;
+		LogWarn("Only %d of the 8 shadow caster lists enlarged to %u entries; the others keep the game's size, so some distant shadows may "
+			"be missing.", enlarged, kShadowListCapacity);
+	return true;
 }
 
 // ---- Live tuning (debug menu) ------------------------------------------------------------------
@@ -487,41 +494,46 @@ void Shadows_Init(HMODULE patternModule, bool forceInstall)
 
 	// The cascade, fade and bias hooks must go in together or the fade/bias would no longer
 	// match the cascades.
+	g_cascadeHooksIn = false;
 	if (cascades && fade && bias)
 	{
 		uintptr_t site = cascades + 0x91;
 		g_SunShadowCascades_Return = site + 6;
-		InjectHook(site, (const void*)SunShadowCascades_Hook, PATCH_JUMP);
-		Nop(site + 5, 1);
-
-		InjectHook(fade + 0x07, (const void*)SunShadowFadeStart_Hook, PATCH_CALL);
-		Nop(fade + 0x07 + 5, 1);
-		InjectHook(fade + 0x18, (const void*)SunShadowFadeEnd_Hook, PATCH_CALL);
-		Nop(fade + 0x18 + 5, 1);
-
-		InjectHook(bias, (const void*)SunShadowDepthRange_Hook, PATCH_CALL);
-		Nop(bias + 5, 1);
-
-		LogInfo("Sun shadow cascades patched: far/fade x%.2f, inner splits x%.2f.", g_ShadowDistanceScale, g_ShadowSplitScale);
+		PatchGroup hooks("Sun shadow cascade patch");
+		hooks.Hook(site, (const void*)SunShadowCascades_Hook, PATCH_JUMP, 6);
+		hooks.Hook(fade + 0x07, (const void*)SunShadowFadeStart_Hook, PATCH_CALL, 6);
+		hooks.Hook(fade + 0x18, (const void*)SunShadowFadeEnd_Hook, PATCH_CALL, 6);
+		hooks.Hook(bias, (const void*)SunShadowDepthRange_Hook, PATCH_CALL, 6);
+		g_cascadeHooksIn = hooks.Ok();
+		if (g_cascadeHooksIn)
+			LogInfo("Sun shadow cascades patched: far/fade x%.2f, inner splits x%.2f.", g_ShadowDistanceScale, g_ShadowSplitScale);
+		else
+			LogWarn("Sun shadow cascade patch not installed (the game's code could not be written); the sun shadow distance stays the game's own.");
 	}
 	else
 	{
 		LogWarn("Sun shadow cascade patch skipped (signatures not found - already patched by another mod?).");
 	}
 
+	// On its own: it doesn't have to match the cascades.
+	bool visHookIn = false;
 	if (visDist)
 	{
-		InjectHook(visDist, (const void*)SetVisibilityDistances_Hook, PATCH_JUMP);
-		LogInfo("Detail object distances patched: shadow x%.2f, draw x%.2f.", g_ShadowCasterScale, g_DetailDrawScale);
+		visHookIn = PatchGroup("Detail object distance patch").Hook(visDist, (const void*)SetVisibilityDistances_Hook, PATCH_JUMP);
+		if (visHookIn)
+			LogInfo("Detail object distances patched: shadow x%.2f, draw x%.2f.", g_ShadowCasterScale, g_DetailDrawScale);
+		else
+			LogWarn("Detail object distance patch not installed (the game's code could not be written); these distances stay the game's own.");
 	}
 	else
 	{
 		LogWarn("Detail object distance patch skipped (signature not found - already patched by another mod?).");
 	}
 
-	g_shadowHooksInstalled = (cascades && fade && bias) || visDist;
+	g_shadowHooksInstalled = g_cascadeHooksIn || visHookIn;
 	g_cfgDistance = g_ShadowDistanceScale;
 	g_cfgSplit = g_ShadowSplitScale;
 	g_cfgCaster = g_ShadowCasterScale;
 	g_cfgDraw = g_DetailDrawScale;
+	ApplyShadowTweaks(g_shadowTweaksOn);
 }

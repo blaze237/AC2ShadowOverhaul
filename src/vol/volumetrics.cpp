@@ -392,6 +392,7 @@ static IDirect3DVertexShader9* g_vs;
 static IDirect3DPixelShader9 *g_psMarch, *g_psBlur, *g_psMask, *g_psRadial, *g_psComposite;
 static IDirect3DVertexDeclaration9* g_decl;
 static bool g_failed = false; // can't run on this device: no shader model 3.0, or the shaders failed (for good)
+static bool g_capsChecked = false;
 static core::CreateRetry g_retry("Volumetrics"); // its render targets / state block couldn't be made: later
 static const UINT kShaftsDiv = 4;
 // The noise volume (noise.h): kNoiseSize^3 L8 with mips, the cube kNoiseTile x NoiseSize metres
@@ -451,10 +452,9 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 		return false;
 	if (!g_vs)
 	{
-		static bool capsChecked = false;
-		if (!capsChecked)
+		if (!g_capsChecked)
 		{
-			capsChecked = true;
+			g_capsChecked = true;
 			D3DCAPS9 caps = {};
 			dev->GetDeviceCaps(&caps);
 			if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || caps.VertexShaderVersion < D3DVS_VERSION(3, 0))
@@ -668,6 +668,7 @@ void Vol_OnDeviceDestroyed()
 	g_decl = nullptr; // not ours (core::FullscreenDecl)
 	Rel(g_noise);
 	g_noiseFailed = false;
+	g_failed = g_capsChecked = false; // the next device may do better
 }
 
 // ---- Frame tracking ----------------------------------------------------------------------------

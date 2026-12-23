@@ -214,6 +214,22 @@ void ReverseZ_OnDeviceReady(IDirect3DSurface9* backBuffer, IDirect3DSurface9* au
 
 void ReverseZ_OnLostDevice() { Forget(); }
 
+void ReverseZ_OnDeviceDestroyed()
+{
+	// The game may go on with this device (if it can't make the new one). Ours left bound would be read
+	// back by the game as its own, so the device gets its automatic depth buffer, as after a Reset, until
+	// the game binds one. Not the game's that ours stands in for: the device doesn't hold that one, and
+	// the game may have released it.
+	IDirect3DDevice9* dev = nullptr;
+	if (g_bound && g_ours && SUCCEEDED(g_ours->GetDevice(&dev)) && dev)
+	{
+		Orig().SetDepthStencilSurface(dev, g_autoDepth);
+		g_gameDs = g_autoDepth;
+		dev->Release();
+	}
+	Forget();
+}
+
 IDirect3DSurface9* ReverseZ_DepthFor(IDirect3DSurface9* s)
 {
 	if (s && s == g_ours && g_target)

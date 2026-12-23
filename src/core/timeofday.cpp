@@ -238,5 +238,6 @@ void TimeOfDay_OnPresent(IDirect3DDevice9* dev)
 
 void TimeOfDay_OnLostDevice() { g_font.OnLostDevice(); }
 void TimeOfDay_OnResetDevice() { g_font.OnResetDevice(); }
+void TimeOfDay_OnDeviceDestroyed() { g_font.Release(); }
 
 } // namespace core

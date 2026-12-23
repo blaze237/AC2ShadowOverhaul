@@ -152,6 +152,8 @@ static void Fail(const char* what, HRESULT hr)
 
 void Mb_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
 {
+	Mb_OnLostDevice(); // what was known of the last device's state
+	g_failed = false;
 	g_canRead = !(flags & D3DCREATE_PUREDEVICE);
 	if (!g_enabled)
 		return;
@@ -464,7 +466,9 @@ void Mb_OnLostDevice()
 
 void Mb_OnDeviceDestroyed()
 {
-	Mb_OnLostDevice();
+	// (g_failed stays, for the game may go on with this device: Mb_OnDeviceCreated.)
+	ReleaseResources();
+	g_retry.Reset();
 	// Made again on the new device.
 	core::ReleaseObject(g_vsFull);
 	core::ReleaseObject(g_psPrep);

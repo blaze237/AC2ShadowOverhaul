@@ -120,6 +120,15 @@ static bool g_failed = false;     // AO can't run on this device (logged once)
 static bool g_capsChecked = false;
 static core::CreateRetry g_retry("Ambient occlusion"); // its render targets / state block couldn't be made: later
 
+// Where the frame is (the opaque pass tracking below).
+static bool g_inPass = false;   // the opaque pass is drawing (our targets, those in use, are bound)
+static bool g_pending = false;  // the pass ended; AO is due before the next thing that draws
+static bool g_done = false;     // AO applied this frame (or skipped for good this frame)
+static bool g_cleared = false;  // this frame's targets chosen (FrameTargets) and cleared
+static int g_passDraws = 0;
+static IDirect3DSurface9* g_depthSurf;  // the game's z/w target during the pass (no reference held, nor on the next)
+static IDirect3DSurface9* g_colourSurf; // the game's scene colour target during the pass
+
 static void ReleaseTargets()
 {
 	g_indirect.Release();
@@ -129,6 +138,7 @@ static void ReleaseTargets()
 	g_state.Release();
 	g_w = g_h = 0;
 	g_removed = false;
+	g_cleared = false; // new targets hold whatever was in that memory: cleared before the pass draws into them
 }
 
 static void Fail(const char* what, HRESULT hr)
@@ -198,10 +208,18 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 	return true;
 }
 
+// A Reset can come in the middle of a frame, with no Present to end it: what comes next is a new
+// frame, on new targets. Left set, g_done, g_inPass or g_pending cost that frame its AO, and g_camOk
+// ran the passes without a camera. Our targets may still be bound as 2 and 3; no reference of ours is
+// left on them, which is what a Reset asks for. (If it fails, the game can only call it again: nothing
+// it draws until then shows.)
 void AO_OnLostDevice()
 {
 	ReleaseTargets();
 	g_retry.Reset(); // the Reset frees video memory: try again at once
+	g_inPass = g_pending = g_done = g_camOk = false;
+	g_passDraws = 0;
+	g_depthSurf = g_colourSurf = nullptr;
 }
 
 void AO_OnDeviceDestroyed()
@@ -212,17 +230,10 @@ void AO_OnDeviceDestroyed()
 	core::ReleaseObject(g_psBlur);
 	core::ReleaseObject(g_psComposite);
 	g_decl = nullptr; // not ours (core::FullscreenDecl)
+	g_failed = g_capsChecked = false; // the next device may do better
 }
 
 // ---- Opaque pass tracking ----------------------------------------------------------------------
-
-static bool g_inPass = false;   // the opaque pass is drawing (our targets, those in use, are bound)
-static bool g_pending = false;  // the pass ended; AO is due before the next thing that draws
-static bool g_done = false;     // AO applied this frame (or skipped for good this frame)
-static bool g_cleared = false;  // this frame's targets chosen (FrameTargets) and cleared
-static int g_passDraws = 0;
-static IDirect3DSurface9* g_depthSurf;  // the game's z/w target during the pass
-static IDirect3DSurface9* g_colourSurf; // the game's scene colour target during the pass
 
 // The game's z/w target being bound as RT1 next to a scene colour target of the same size.
 static bool IsOpaquePass(IDirect3DSurface9* s, IDirect3DSurface9* rt0, UINT& w, UINT& h)

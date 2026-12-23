@@ -8,8 +8,12 @@
 //  - changes are logged and saved to the ini a second after the last one (plus AfterSave's
 //    writes), items without an ini key are not saved, Flush saves at once;
 //  - an item that flushes, then changes the other values (an "All effects" switch) leaves the values
-//    from before it in the ini.
+//    from before it in the ini;
+//  - the keys hidden from the game: all the menus' while one is open, then those still held when it
+//    closed, each until it is released (inputblock_test.cpp has the game's side).
+// And the pass-through scope the text is drawn in (features.h): one thread's doesn't end or keep another's.
 #include "core/menu.h"
+#include "features.h"
 #include "common.h"
 #include <windows.h>
 #include <stdio.h>
@@ -107,8 +111,50 @@ static void Press(int vk)
 
 static int IniGet(const char* key) { return GetPrivateProfileIntA("Test", key, -999, g_ini.c_str()); }
 
+volatile LONG g_fxPassthroughThreads[kFxPassthroughThreads] = {}; // features.cpp's
+
+// Another thread's scope opens inside this thread's and closes after it.
+static HANDLE g_opened, g_close;
+static bool g_otherOk = false;
+static DWORD WINAPI OtherScope(LPVOID)
+{
+	g_otherOk = !Fx_Passthrough();
+	{
+		FxPassthroughScope scope;
+		SetEvent(g_opened);
+		WaitForSingleObject(g_close, INFINITE);
+		g_otherOk = g_otherOk && Fx_Passthrough();
+	}
+	g_otherOk = g_otherOk && !Fx_Passthrough();
+	return 0;
+}
+
+static void TestPassthrough()
+{
+	g_opened = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+	g_close = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+	HANDLE t = nullptr;
+	{
+		FxPassthroughScope scope;
+		{
+			FxPassthroughScope inner;
+			CHECK(Fx_Passthrough(), "no pass-through in a nested scope");
+		}
+		CHECK(Fx_Passthrough(), "a nested scope ended the outer one's pass-through");
+		t = CreateThread(nullptr, 0, OtherScope, nullptr, 0, nullptr);
+		WaitForSingleObject(g_opened, INFINITE);
+		CHECK(Fx_Passthrough(), "another thread's scope took this one's pass-through");
+	}
+	CHECK(!Fx_Passthrough(), "pass-through left on");
+	SetEvent(g_close);
+	WaitForSingleObject(t, INFINITE);
+	CHECK(g_otherOk, "the other thread's pass-through was wrong");
+	CHECK(!Fx_Passthrough(), "pass-through on again after the other thread's scope ended");
+}
+
 int main()
 {
+	TestPassthrough();
 	char dir[MAX_PATH];
 	GetFullPathNameA(".", MAX_PATH, dir, nullptr);
 	g_ini = std::string(dir) + "\\menu_test.ini";
@@ -129,6 +175,35 @@ int main()
 	CHECK(core::MenuOwner() == core::MENU_MAIN && !A.Visible(), "F1 didn't show the main menu");
 	Press('0');
 	CHECK(core::MenuOwner() == core::MENU_NONE, "0 didn't close the main menu");
+
+	// Hidden from the game: every menu key while open; after closing, only what is still held.
+	const unsigned k0 = core::MenuKeyBit('0'), kDown = core::MenuKeyBit(VK_DOWN);
+	CHECK(k0 && kDown && k0 != kDown && core::MenuKeyBit(VK_RETURN) && !core::MenuKeyBit('W') && !core::MenuKeyBit(0), "key bits");
+	CHECK(core::MenuHiddenKeys() == 0, "keys hidden with every menu closed");
+	Press(VK_F1);
+	CHECK((core::MenuHiddenKeys() & (k0 | kDown)) == (k0 | kDown), "the menu keys aren't hidden while a menu is open");
+	Press(VK_RETURN); // into A
+	g_keys['0'] = true;
+	Poll(); // back to the list; still held
+	CHECK(core::MenuOwner() == core::MENU_MAIN && core::MenuHiddenKeys() == ~0u, "going back to the list ended the hiding");
+	g_keys['0'] = false;
+	Poll();
+	g_keys[VK_DOWN] = g_keys['0'] = true;
+	Poll(); // Down moves to B, 0 closes the list
+	CHECK(core::MenuOwner() == core::MENU_NONE && core::MenuHiddenKeys() == (k0 | kDown), "held keys not hidden after closing with 0 (%x)",
+		core::MenuHiddenKeys());
+	g_keys['0'] = false;
+	g_focus = false; // released in another window
+	Poll();
+	CHECK(core::MenuHiddenKeys() == kDown, "0 still hidden after its release (%x)", core::MenuHiddenKeys());
+	g_focus = true;
+	g_keys[VK_DOWN] = false;
+	g_keys['0'] = true; // a new press, with the menus closed: the game's
+	Poll();
+	CHECK(core::MenuHiddenKeys() == 0, "a key pressed with the menus closed is hidden (%x)", core::MenuHiddenKeys());
+	g_keys['0'] = false;
+	Poll();
+	A.shown = A.hidden = 0;
 	Press(VK_F1);
 	Press(VK_RETURN);
 	CHECK(A.Visible() && core::MenuOwner() == core::MENU_SSGI && A.shown == 1, "A not shown");

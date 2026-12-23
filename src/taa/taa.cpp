@@ -243,6 +243,8 @@ static void ReleaseResources()
 	g_historyValid = false;
 }
 
+static void ForgetDevice();
+
 static void Fail(const char* what, HRESULT hr)
 {
 	LogWarn("TAA disabled: %s (0x%08lX).", what, hr);
@@ -252,6 +254,7 @@ static void Fail(const char* what, HRESULT hr)
 
 void Taa_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev)
 {
+	ForgetDevice();
 	D3DCAPS9 caps = {};
 	dev->GetDeviceCaps(&caps);
 	D3DDISPLAYMODE mode = {};
@@ -692,17 +695,26 @@ void Taa_OnLostDevice()
 	g_sceneW = g_sceneH = 0;
 }
 
-void Taa_OnDeviceDestroyed()
+// What was known of the last device's state; the game makes its vertex shaders again on the new one.
+static void ForgetDevice()
 {
 	Taa_OnLostDevice();
-	// Made again on the new device; the game makes its vertex shaders again too.
+	g_failed = false;
+	AcquireSRWLockExclusive(&g_vsReadsLock);
+	g_vsReads.clear();
+	ReleaseSRWLockExclusive(&g_vsReadsLock);
+}
+
+void Taa_OnDeviceDestroyed()
+{
+	// (The rest stays, for the game may go on with this device: ForgetDevice.)
+	ReleaseResources();
+	g_retry.Reset();
+	// Made again on the new device.
 	core::ReleaseObject(g_vsFull);
 	core::ReleaseObject(g_psResolve);
 	core::ReleaseObject(g_psOutput);
 	g_decl = nullptr; // not ours (core::FullscreenDecl)
-	AcquireSRWLockExclusive(&g_vsReadsLock);
-	g_vsReads.clear();
-	ReleaseSRWLockExclusive(&g_vsReadsLock);
 }
 
 // ---- The passes --------------------------------------------------------------------------------

@@ -130,27 +130,58 @@ bool WriteMemory(uintptr_t address, const void* data, size_t size)
 		return false;
 	SIZE_T written = 0;
 	const bool ok = WriteProcessMemory(GetCurrentProcess(), (void*)address, data, size, &written) && written == size;
+	const DWORD error = GetLastError();
 	VirtualProtect((void*)address, size, old, &old);
 	FlushInstructionCache(GetCurrentProcess(), (void*)address, size);
+	if (!ok)
+		SetLastError(error); // the write's, for the caller's log
 	return ok;
 }
 
-bool InjectHook(uintptr_t address, const void* target, int type)
+bool PatchGroup::Write(uintptr_t address, const void* data, size_t size)
 {
-	unsigned char code[5];
+	if (!m_ok)
+		return false;
+	if (m_count == (int)(sizeof(m_sites) / sizeof(m_sites[0])) || size > sizeof(m_sites[0].original))
+	{
+		LogWarn("%s: too many or too large patches for one group.", m_name);
+		Undo();
+		return false;
+	}
+	// Recorded before the write, so a site that was only partly written is put back as well.
+	Site& s = m_sites[m_count++];
+	s.address = address;
+	s.size = size;
+	memcpy(s.original, (const void*)address, size);
+	if (WriteMemory(address, data, size))
+		return true;
+	LogWarn("%s: could not write %u bytes at %p (error %lu); undoing the group.", m_name, (unsigned)size, (void*)address, GetLastError());
+	Undo();
+	return false;
+}
+
+bool PatchGroup::Hook(uintptr_t address, const void* target, int type, size_t size)
+{
+	unsigned char code[sizeof(m_sites[0].original)];
+	memset(code, 0x90, sizeof(code));
 	code[0] = (unsigned char)type;
 	int32_t rel = (int32_t)((uintptr_t)target - address - 5);
 	memcpy(code + 1, &rel, 4);
-	return WriteMemory(address, code, 5);
+	return Write(address, code, size);
 }
 
-bool Nop(uintptr_t address, size_t count)
+// Putting the bytes back can fail for the same reason the write did. Nothing more can be done then
+// than to say so; whoever patches must make sure a leftover hook does no harm.
+void PatchGroup::Undo()
 {
-	unsigned char nops[16];
-	if (count > sizeof(nops))
-		return false;
-	memset(nops, 0x90, count);
-	return WriteMemory(address, nops, count);
+	m_ok = false;
+	while (m_count > 0)
+	{
+		const Site& s = m_sites[--m_count];
+		if (memcmp((const void*)s.address, s.original, s.size) != 0 && !WriteMemory(s.address, s.original, s.size))
+			LogWarn("%s: could not put back the original %u bytes at %p (error %lu); that patch stays in.", m_name, (unsigned)s.size,
+				(void*)s.address, GetLastError());
+	}
 }
 
 static int HexNibble(char c)

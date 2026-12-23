@@ -8,7 +8,9 @@
 // black in the first frame and our GI texture after it, but not outside the scene colour; c216-c218
 // hold the reprojection rows for the camera's move between frames; the SSGI menu (F3) switches,
 // changes and saves settings; a device Reset works; the GI texture's last level starts black, and a
-// frame whose copy into it fails gives no GI. Alone, the menus of the water and motion blur (Enabled=0)
+// frame whose copy into it fails gives no GI; frames whose passes can't run
+// (the shared geometry prep's targets or the copy of the scene colour failing, no scene at all) leave
+// no old light behind, nor an old history. Alone, the menus of the water and motion blur (Enabled=0)
 // still show and step the ini's values, not the defaults.
 //
 // Usage: AssassinsCreedIIGame.exe [all]
@@ -128,6 +130,7 @@ static UINT TexWidth(IDirect3DBaseTexture9* t)
 
 static const UINT kLastLevelW = ((W + 1) / 2) >> (GI_LEVELS - 1); // the GI texture's last level
 static bool g_failLastLevel = false;
+static IDirect3DSurface9* g_failCopyOf = nullptr; // copies of this surface fail
 static std::vector<IDirect3DSurface9*> g_filled;
 static HRESULT(STDMETHODCALLTYPE* g_stretchRect)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
 static HRESULT(STDMETHODCALLTYPE* g_colorFill)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, D3DCOLOR);
@@ -137,7 +140,7 @@ static HRESULT STDMETHODCALLTYPE TestStretchRect(IDirect3DDevice9* dev, IDirect3
 {
 	D3DSURFACE_DESC d = {};
 	dst->GetDesc(&d);
-	if (g_failLastLevel && d.Width == kLastLevelW)
+	if ((g_failLastLevel && d.Width == kLastLevelW) || (g_failCopyOf && src == g_failCopyOf))
 		return D3DERR_INVALIDCALL;
 	return g_stretchRect(dev, src, sr, dst, dr, filter);
 }
@@ -258,7 +261,12 @@ int main(int argc, char** argv)
 		bool aoBeforeOurs;              // every AO pass came before our first one
 		bool sharedFirst;               // the shared geometry prep came before both
 		bool shadingNormals;            // ... with the opaque shaders' normals (AO's targets bound for them)
+		bool reprojected;               // the temporal pass used the history
 	};
+	int failTargets = 0; // render targets that fail once the opaque pass is over (the geometry prep's)
+	PFN_MockFailRenderTargets failRts = MockExport<PFN_MockFailRenderTargets>("MockFailRenderTargets");
+	if (!failRts)
+		return printf("the mock d3d9.dll has no MockFailRenderTargets\n"), 1;
 	IDirect3DPixelShader9* skyPsSet = gamePs.empty() ? nullptr : gamePs[0];
 	auto frame = [&](const Mat4& vp) {
 		FrameResult r = {};
@@ -279,6 +287,9 @@ int main(int argc, char** argv)
 			memcpy(r.rows, st->c216, sizeof(r.rows));
 			dev->SetRenderTarget(1, nullptr);
 		}
+		if (failTargets)
+			failRts(failTargets);
+		failTargets = 0;
 		// Instanced foliage left a stream frequency set; then the sky.
 		dev->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1);
 		dev->SetPixelShader(skyPsSet);
@@ -307,6 +318,8 @@ int main(int argc, char** argv)
 				firstAo = i;
 			if (e == FX_SSGI && firstOurs == (size_t)-1)
 				firstOurs = i;
+			if (e == FX_SSGI && !strcmp(E2E_PassName(log->draws[i]), "gi-temporal"))
+				r.reprojected = log->draws[i].psConst[9][2] != 0; // c9.z
 			if (e == FX_SHARED)
 			{
 				shared = i;
@@ -511,6 +524,65 @@ int main(int argc, char** argv)
 		"GI with an unwritten last level was used, or it didn't come back");
 	CHECK(passesOk(f10, ours) && passesOk(f11, ours), "the passes should go on while the copy fails");
 	CHECK(E2E_LogCount("could not copy the GI texture's last level") == 1, "the failed copy wasn't logged once");
+
+	// A frame without the scene in between: the last result is two frames old, not used.
+	{
+		dev->Present(nullptr, nullptr, nullptr, nullptr);
+		FrameResult a = frame(vp1), b = frame(vp1);
+		CHECK(a.opaqueS13 == 1 && !a.reprojected && b.opaqueS13 == (W + 1) / 2 && b.reprojected,
+			"a frame without the scene: s13 %u then %u wide, history used %d then %d", a.opaqueS13, b.opaqueS13, a.reprojected, b.reprojected);
+	}
+
+	// The scene colour isn't a texture, and the copy of it fails for three frames: no passes. The first
+	// still reads the last good frame's light; after it black, not that light frozen. Once it works
+	// again, the history starts afresh (with every effect on, ambient occlusion went on making the
+	// geometry the old one would have been checked against).
+	{
+		IDirect3DSurface9* textureColour = colour;
+		dev->CreateRenderTarget(W, H, D3DFMT_A16B16G16R16F, D3DMULTISAMPLE_NONE, 0, FALSE, &colour, nullptr);
+		frame(vp0);
+		FrameResult good = frame(vp1);
+		CHECK(passesOk(good, ours) && good.opaqueS13 == (W + 1) / 2 && good.reprojected, "the scene colour copied: %s, s13 %u wide, history used %d",
+			describe(good).c_str(), good.opaqueS13, good.reprojected);
+		g_failCopyOf = colour;
+		FrameResult bad[3];
+		for (FrameResult& b : bad)
+			b = frame(vp1);
+		g_failCopyOf = nullptr;
+		FrameResult back = frame(vp1), next = frame(vp1);
+		printf("the scene colour's copy failing for three frames: s13 %u, %u, %u, then %u, %u wide; history used %d, %d\n", bad[0].opaqueS13,
+			bad[1].opaqueS13, bad[2].opaqueS13, back.opaqueS13, next.opaqueS13, back.reprojected, next.reprojected);
+		for (const FrameResult& b : bad)
+			CHECK(b.fx.n[FX_SSGI] == 0 && b.fx.n[FX_AO] == ao && b.skyRt0 == colour && b.skyRt1 == nullptr && b.skyPs == skyPsSet,
+				"the scene colour's copy failing: %s, or the game's state not restored", describe(b).c_str());
+		CHECK(bad[0].opaqueS13 == (W + 1) / 2 && bad[1].opaqueS13 == 1 && bad[2].opaqueS13 == 1, "old GI stayed on while the passes couldn't run");
+		CHECK(passesOk(back, ours) && back.opaqueS13 == 1 && !back.reprojected, "the first frame back used the old GI or history");
+		CHECK(next.opaqueS13 == (W + 1) / 2 && next.reprojected, "GI didn't come back");
+		colour = textureColour;
+		frame(vp1);
+	}
+
+	// The shared geometry prep can't make its targets after a Reset: no GI (nor AO) and black at s13
+	// while it waits to try again, then both come back.
+	{
+		dev->Reset(&pp);
+		dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+		failTargets = 1;
+		int failed = 0, notBlack = 0;
+		FrameResult r = frame(vp1);
+		while (!r.fx.n[FX_SHARED] && failed < 200)
+		{
+			failed++;
+			notBlack += r.opaqueS13 != 1;
+			CHECK(r.up == 0 && r.skyRt0 == colour && r.skyPs == skyPsSet, "the geometry prep failing: %s, or the game's state not restored", describe(r).c_str());
+			r = frame(vp1);
+		}
+		FrameResult next = frame(vp1);
+		printf("the geometry prep failing: %d frames without GI, then s13 %u and %u wide\n", failed, r.opaqueS13, next.opaqueS13);
+		CHECK(failed == 60 && notBlack == 0, "the geometry prep failing: %d frames (expected 60), s13 not black in %d", failed, notBlack);
+		CHECK(passesOk(r, ours) && r.opaqueS13 == 1 && !r.reprojected && next.opaqueS13 == (W + 1) / 2 && next.reprojected,
+			"after the geometry prep came back: %s, s13 %u then %u wide", describe(r).c_str(), r.opaqueS13, next.opaqueS13);
+	}
 
 	if (!all)
 	{

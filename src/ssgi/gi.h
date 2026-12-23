@@ -130,6 +130,6 @@ bool GI_InPass();
 bool GI_BeforeOther(IDirect3DDevice9* dev);   // Clear, StretchRect, ColorFill, EndScene...
 bool GI_BeforePresent(IDirect3DDevice9* dev); // also ends the frame
 void GI_OnLostDevice();                       // before Reset: releases our textures
-void GI_OnDeviceDestroyed();                  // the game made a new device: also releases our shaders
+void GI_OnDeviceDestroyed();                  // the game is making a new device: also releases our shaders
 
 } // namespace ssgi

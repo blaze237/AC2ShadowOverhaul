@@ -6,7 +6,9 @@
 // end; a set still in flight when its turn comes again means that frame isn't measured.
 
 #include "core/gputimer.h"
+#include "core/fxpass.h"
 #include "common.h"
+#include <initializer_list>
 
 namespace core
 {
@@ -54,7 +56,8 @@ int g_next = 0;
 Slot* g_open = nullptr;    // the frame being measured
 bool g_skipFrame = false;  // this frame's slot was still in flight
 volatile bool g_on = false;
-bool g_failed = false;
+bool g_failed = false;     // this device has no timestamp queries
+CreateRetry g_retry("Frame times"); // they couldn't be made: later
 
 // Results (read by the overlay on the same thread).
 GpuTimes g_times;
@@ -65,20 +68,30 @@ const char* const kNames[GT_COUNT] = { "AO + contact shadows", "SSGI", "Volumetr
 
 float Smooth(float old, float v, bool first) { return first ? v : old + (v - old) * 0.08f; }
 
-bool MakeQuery(IDirect3DDevice9* dev, D3DQUERYTYPE type, IDirect3DQuery9** q)
+HRESULT MakeQuery(IDirect3DDevice9* dev, D3DQUERYTYPE type, IDirect3DQuery9** q)
 {
 	if (*q)
-		return true;
-	return SUCCEEDED(dev->CreateQuery(type, q)) && *q;
+		return S_OK;
+	HRESULT hr = dev->CreateQuery(type, q);
+	return SUCCEEDED(hr) && !*q ? E_FAIL : hr;
 }
 
-void Fail()
+// A query of slot s couldn't be made. For good if the driver has none of a type we need (asked without
+// an out pointer, CreateQuery only says that); otherwise it may pass. The other slots keep theirs, so
+// that each attempt takes up where the last one failed.
+void Fail(IDirect3DDevice9* dev, Slot& s, HRESULT hr)
 {
-	g_failed = true;
-	g_times.failed = true;
 	g_open = nullptr;
-	for (Slot& s : g_slots)
-		s.Release();
+	s.Release();
+	for (D3DQUERYTYPE t : { D3DQUERYTYPE_TIMESTAMPDISJOINT, D3DQUERYTYPE_TIMESTAMPFREQ, D3DQUERYTYPE_TIMESTAMP })
+		g_failed = g_failed || dev->CreateQuery(t, nullptr) == D3DERR_NOTAVAILABLE;
+	if (!g_failed)
+	{
+		g_retry.Failed("could not create its timestamp queries", hr);
+		return;
+	}
+	for (Slot& o : g_slots)
+		o.Release();
 	LogInfo("Frame times: the driver has no GPU timestamp queries; the effects' GPU times can't be shown.");
 }
 
@@ -139,9 +152,7 @@ void GpuTimer_SetOn(bool on)
 		return;
 	g_on = on;
 	// A fresh start each time the list is shown.
-	bool failed = g_times.failed;
 	g_times = GpuTimes();
-	g_times.failed = failed;
 	for (DWORD& t : g_lastRun)
 		t = 0;
 	g_lastPresent.QuadPart = 0;
@@ -155,6 +166,8 @@ void GpuTimer_Begin(IDirect3DDevice9* dev, int id)
 		return;
 	if (!g_open)
 	{
+		if (!g_retry.Due())
+			return;
 		Slot& s = g_slots[g_next];
 		if (s.issued)
 		{
@@ -165,9 +178,11 @@ void GpuTimer_Begin(IDirect3DDevice9* dev, int id)
 				return;
 			}
 		}
-		if (!MakeQuery(dev, D3DQUERYTYPE_TIMESTAMPDISJOINT, &s.disjoint) || !MakeQuery(dev, D3DQUERYTYPE_TIMESTAMPFREQ, &s.freq))
+		HRESULT hr;
+		if (FAILED(hr = MakeQuery(dev, D3DQUERYTYPE_TIMESTAMPDISJOINT, &s.disjoint)) ||
+			FAILED(hr = MakeQuery(dev, D3DQUERYTYPE_TIMESTAMPFREQ, &s.freq)))
 		{
-			Fail();
+			Fail(dev, s, hr);
 			return;
 		}
 		s.pairs = 0;
@@ -178,9 +193,10 @@ void GpuTimer_Begin(IDirect3DDevice9* dev, int id)
 	if (s.pairs >= kPairs)
 		return;
 	const int i = s.pairs;
-	if (!MakeQuery(dev, D3DQUERYTYPE_TIMESTAMP, &s.begin[i]) || !MakeQuery(dev, D3DQUERYTYPE_TIMESTAMP, &s.end[i]))
+	HRESULT hr;
+	if (FAILED(hr = MakeQuery(dev, D3DQUERYTYPE_TIMESTAMP, &s.begin[i])) || FAILED(hr = MakeQuery(dev, D3DQUERYTYPE_TIMESTAMP, &s.end[i])))
 	{
-		Fail();
+		Fail(dev, s, hr);
 		return;
 	}
 	s.id[i] = id;
@@ -216,6 +232,7 @@ void GpuTimer_EndFrame(IDirect3DDevice9* dev)
 		s.disjoint->Issue(D3DISSUE_END);
 		s.issued = true;
 		g_open = nullptr;
+		g_retry.Succeeded(); // a whole frame has its queries
 		g_next = (g_next + 1) % kSlots;
 	}
 	Poll();
@@ -240,11 +257,20 @@ void GpuTimer_OnLostDevice()
 	g_skipFrame = false;
 	for (Slot& s : g_slots)
 		s.Release();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
+
+void GpuTimer_OnDeviceDestroyed()
+{
+	GpuTimer_OnLostDevice();
+	g_failed = false;
 }
 
 GpuTimes GpuTimer_Get()
 {
 	GpuTimes t = g_times;
+	t.failed = g_failed;
+	t.waiting = g_retry.Waiting();
 	const DWORD now = GetTickCount();
 	for (int id = 0; id < GT_COUNT; id++)
 		t.active[id] = g_lastRun[id] && now - g_lastRun[id] < 500;

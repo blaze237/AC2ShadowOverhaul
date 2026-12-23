@@ -42,31 +42,39 @@ int MenuOwner();
 void MenuClaim(int id);   // this menu was opened
 void MenuRelease(int id); // this menu was closed (only clears ownership if it still has it)
 
+// The menus' keys (arrows, Enter, 0-9 and numpad 0-9), one bit each; 0 for any other key.
+unsigned MenuKeyBit(int vk);
+// The menu keys the game must not see right now (inputblock.cpp): all of them while a menu is open;
+// once the menus have closed, the ones that were still held then, each until it is released (seen at
+// a Present). Any thread may ask, without a lock.
+unsigned MenuHiddenKeys();
+
 // ---- Text ----------------------------------------------------------------------------------------
 
 // A bold Consolas ID3DXFont (only the few methods used here are declared).
 class TextFont
 {
 public:
-	// Creates the font, or re-creates it when the height or the device changes. False if D3DX can't make one;
-	// then `failLog` (if any) is logged, once, and it isn't tried again.
+	// Creates the font, or re-creates it when the height or the device changes. False without one: if
+	// there is no D3DX, for good (then `failLog`, if any, is logged once); if D3DX could not make it, until
+	// it is tried again (core::CreateRetry, one for all fonts; at once after a Reset or on a new device).
 	bool Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog = nullptr);
 	UINT Height() const { return m_height; }
 	void Draw(const char* text, RECT r, DWORD format, D3DCOLOR color) const;
 	void OnLostDevice();
 	void OnResetDevice();
+	void Release(); // it holds a reference on its device: goes when the game makes a new one
 
 private:
 	struct Font;
 	Font* m_font = nullptr;
 	IDirect3DDevice9* m_dev = nullptr; // the device it was made on
 	UINT m_height = 0;
-	bool m_failed = false;
 };
 
-// Draws on the back buffer with a full viewport, then puts the game's render target 0 and viewport
-// back: construct, check Ok(), Begin() (binds it and begins a scene), draw; the destructor ends the
-// scene and restores.
+// Draws on the back buffer with a full viewport, then puts the game's render target 0, viewport and
+// scissor rectangle back: construct, check Ok(), Begin() (binds it and begins a scene), draw; the
+// destructor ends the scene and restores.
 class BackBufferOverlay
 {
 public:
@@ -82,6 +90,8 @@ private:
 	IDirect3DSurface9* m_bb = nullptr;
 	IDirect3DSurface9* m_oldRt = nullptr;
 	D3DVIEWPORT9 m_oldVp = {};
+	RECT m_oldScissor = {};
+	bool m_oldScissorOk = false;
 	UINT m_w = 0, m_h = 0;
 	bool m_bound = false, m_inScene = false;
 };
@@ -161,6 +171,7 @@ int Menu_MainKey(); // [Menu] MainMenuKey (0 = no menus)
 // The menus' font (all of them share it) across a device reset.
 void Menu_OnLostDevice();
 void Menu_OnResetDevice();
+void Menu_OnDeviceDestroyed(); // the game is making a new device: releases it
 
 // Tests: replaces GetAsyncKeyState and the game-focus check (null = the real ones).
 void Menu_SetInputForTests(SHORT(WINAPI* keyState)(int vk), bool (*hasFocus)());

@@ -3,7 +3,8 @@
 // Each effect brackets the passes it runs in a frame with GpuTimer_Begin / GpuTimer_End (D3D9
 // timestamp queries); GpuTimer_EndFrame at Present closes the frame. The results are read back a few
 // frames later without waiting (a ring of query sets) and smoothed. Nothing is issued while the list
-// is off. Drivers without timestamp queries: logged once, the list says so.
+// is off. Drivers without timestamp queries: logged once, the list says so. Queries that can't be made
+// for another reason are tried again later (core::CreateRetry), and the list says that.
 //
 // What is measured: the passes the effects add. Not the extra work they put into the game's own
 // shaders (soft shadow filtering, AO's outputs, SSGI's bounce light in the lit shaders) or the
@@ -36,10 +37,12 @@ void GpuTimer_End(int id);
 // Just before Present: closes this frame's measurements and reads finished ones back.
 void GpuTimer_EndFrame(IDirect3DDevice9* dev);
 void GpuTimer_OnLostDevice(); // releases the queries (made again when needed)
+void GpuTimer_OnDeviceDestroyed(); // the game is making a new device, which may have timestamp queries
 
 struct GpuTimes
 {
 	bool failed = false;           // the driver has no timestamp queries
+	bool waiting = false;          // they couldn't be made: tried again later
 	bool valid = false;            // at least one frame measured
 	bool active[GT_COUNT] = {};    // ran in the last half second
 	float ms[GT_COUNT] = {};       // smoothed GPU time per frame while it runs

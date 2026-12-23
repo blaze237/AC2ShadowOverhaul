@@ -44,6 +44,7 @@ void Geo_OnDeviceDestroyed()
 	Release();
 	ReleaseObject(g_ps); // made again on the new device
 	ReleaseObject(g_psNormals);
+	g_failed = false; // the next device may do better
 }
 
 unsigned Geo_Runs() { return g_runs; }

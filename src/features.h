@@ -30,23 +30,45 @@
 #include <stdint.h>
 
 // Pass-through for the device calls of one thread: the render thread while an effect runs its
-// passes or the overlays draw. Only that thread's calls may skip the hooks: the game creates its
-// shaders on its loading threads as well (core/scene.cpp), and one created there while the render
-// thread is inside an effect must still get the soft shadow, AO / SSGI and TAA jitter rewrites and
-// be registered with the scene. The owner's thread id rather than a thread_local flag, so nothing
-// depends on how the toolchain implements TLS in a DLL loaded with LoadLibrary; thread ids are never
-// 0, so 0 means no owner. Only the render thread sets it (from Present and the hooks of its
-// drawing calls), so one owner at a time is enough.
-extern volatile DWORD g_fxPassthroughThread;
-inline bool Fx_Passthrough() { return g_fxPassthroughThread == GetCurrentThreadId(); }
+// passes or the overlays draw, or while the game's Present, EndScene or Reset runs below our hooks
+// (another overlay hooked there draws its own things through the device's vtable). Only that thread's
+// calls may skip the hooks: the game creates its shaders on its loading threads as well
+// (core/scene.cpp), and one created there while the render thread is inside an effect must still get
+// the soft shadow, AO / SSGI and TAA jitter rewrites and be registered with the scene. The owner's
+// thread id rather than a thread_local flag, so nothing depends on how the toolchain implements TLS
+// in a DLL loaded with LoadLibrary; thread ids are never
+// 0, so 0 means a free entry. Nearly always the render thread alone, but its scope lasts through the
+// game's Present (which may wait for the screen), and a hook on another thread may open one
+// meanwhile: each has its own entry, so neither can end or keep the other's.
+enum { kFxPassthroughThreads = 8 };
+extern volatile LONG g_fxPassthroughThreads[kFxPassthroughThreads];
+inline bool Fx_Passthrough()
+{
+	const LONG me = (LONG)GetCurrentThreadId();
+	for (const volatile LONG& t : g_fxPassthroughThreads)
+		if (t == me)
+			return true;
+	return false;
+}
 
-// Makes this thread's device calls pass straight through for the scope's lifetime; nests (restores
-// what it found, so an inner scope doesn't end an outer one's pass-through early).
+// Makes this thread's device calls pass straight through for the scope's lifetime; nests (an inner
+// scope finds the thread's entry there and leaves it to the outer one).
 struct FxPassthroughScope
 {
-	DWORD was;
-	FxPassthroughScope() : was(g_fxPassthroughThread) { g_fxPassthroughThread = GetCurrentThreadId(); }
-	~FxPassthroughScope() { g_fxPassthroughThread = was; }
+	int entry = -1; // the one this scope took
+	FxPassthroughScope()
+	{
+		if (Fx_Passthrough())
+			return;
+		for (int i = 0; i < kFxPassthroughThreads && entry < 0; i++)
+			if (InterlockedCompareExchange(&g_fxPassthroughThreads[i], (LONG)GetCurrentThreadId(), 0) == 0)
+				entry = i;
+	}
+	~FxPassthroughScope()
+	{
+		if (entry >= 0)
+			InterlockedExchange(&g_fxPassthroughThreads[entry], 0);
+	}
 	FxPassthroughScope(const FxPassthroughScope&) = delete;
 	FxPassthroughScope& operator=(const FxPassthroughScope&) = delete;
 };
@@ -60,7 +82,11 @@ void Fx_Flush(); // at exit and before the all-effects key: saves pending menu c
 
 void Fx_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, DWORD behaviourFlags, const D3DPRESENT_PARAMETERS* pp);
 void Fx_OnLostDevice();                                   // before Reset
-void Fx_OnDeviceDestroyed(); // the game made a new device: what the effects made on the old one goes (before Fx_OnDeviceCreated)
+// The game is making a new device: what the effects made on the last one goes, so it can too. Called
+// before CreateDevice, which can fail: then the game may go on with the last device, and everything is
+// made again there when next needed. So what is known of the game's state is left alone here, and
+// forgotten in Fx_OnDeviceCreated.
+void Fx_OnDeviceDestroyed();
 void Fx_OnResetDevice(IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp); // after a successful Reset
 
 // Device calls. Before* may run effect passes first.

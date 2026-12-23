@@ -25,7 +25,7 @@
 #include <string.h>
 #include <string>
 
-volatile DWORD g_fxPassthroughThread = 0;
+volatile LONG g_fxPassthroughThreads[kFxPassthroughThreads] = {};
 
 static bool g_gi = false, g_vol = false, g_taa = false, g_mb = false, g_water = false; // configured on (hooks and shader rewrites set up)
 static bool g_volMenu = false;
@@ -225,6 +225,8 @@ static void DrawFrameTimes(IDirect3DDevice9* dev)
 	snprintf(line(white), sizeof(lines[0]), "GPU frame times (# to hide)");
 	if (t.failed)
 		snprintf(line(light), sizeof(lines[0]), "not available: the driver has no timestamp queries");
+	else if (t.waiting)
+		snprintf(line(light), sizeof(lines[0]), "waiting: could not create the timestamp queries, trying again");
 	else if (!t.valid)
 		snprintf(line(light), sizeof(lines[0]), "measuring...");
 	else
@@ -339,7 +341,12 @@ void Fx_OnLostDevice()
 
 void Fx_OnDeviceDestroyed()
 {
-	Fx_OnLostDevice(); // the menus' fonts are made again for the new device (core::TextFont)
+	core::GpuTimer_OnDeviceDestroyed();
+	core::Menu_OnDeviceDestroyed();
+	g_warnFont.Release();
+	g_noteFont.Release();
+	g_timesFont.Release();
+	core::TimeOfDay_OnDeviceDestroyed();
 	if (g_gi)
 		ssgi::GI_OnDeviceDestroyed();
 	if (g_vol)

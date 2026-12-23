@@ -33,6 +33,23 @@
 //   taaoff   [TAA] Enabled=0: no jitter, offsets 0, the passes as without TAA
 //   noassist [TAA] AssistEffects=0: the jitter is still folded in (that is correctness), but the
 //            noise offsets stay 0, the wide AO blur and SSGI's own blend stay
+//   reset    a device Reset in the middle of a frame (no Present to end it) at each point of the opaque
+//            pass, and one that fails first: nothing keeps a reference to the game's or our own targets,
+//            and the very next frame has its AO and SSGI, on targets cleared before the pass draws
+//   scissor  the game draws with a scissor rectangle of its own: after every effect's passes, and after a
+//            menu drawn over the frame, it is as the game set it
+//   newdevice  the game makes its device again. CreateDevice fails while the last one is in use: the
+//            effects go on there, and the device has neither our depth buffer nor our textures left
+//            bound. Then the game releases the last device and makes a fullscreen one, which Direct3D
+//            only does once every object of the last one is gone: ours are. A throwaway device of an
+//            overlay's, also one at the address of the game's released device, changes nothing
+//   failed   effects that can't run on one device (its shader model, shaders it won't create) run on
+//            the next
+//   overlay  another overlay draws inside the original Present and EndScene, through the device's
+//            vtable, and restores the state with a state block: the effects' passes are the same
+//   retry    the on-screen text's font and the frame times' queries fail for a while: tried again
+//            after a pause, at once after a Reset; no timestamp queries at all: not tried again until
+//            there is a new device
 //   refusal  a dummy AC2SSGI.asi next to the plugin: it logs the refusal and installs no hooks (the
 //            message box it shows on its own thread is closed by the test, if it appears)
 #include <windows.h>
@@ -164,12 +181,38 @@ struct Game
 	IDirect3DDevice9* dev = nullptr;
 	MockLog* log = nullptr;
 	UINT W = 640, H = 360;
+	bool fullscreen = false;
+	bool keepState = false; // sets its vertex shader once, and ends and begins the scene with everything set for a draw
+	float vp[16] = {}, world[16] = {};
+	IDirect3DSurface9* sceneDs = nullptr;
 	bool msaa = false; // the scene is drawn into multisampled targets and resolved with StretchRect
 	IDirect3DTexture9 *sceneTex = nullptr, *zwTex = nullptr, *atlasTex = nullptr, *cloudTex = nullptr, *bloomTex = nullptr;
 	IDirect3DSurface9 *sceneSurf = nullptr, *zwSurf = nullptr, *atlas = nullptr, *bloom = nullptr, *bb = nullptr;
 	IDirect3DSurface9 *scene = nullptr, *zw = nullptr; // the targets the opaque pass draws into
 	IDirect3DVertexShader9* gameVs = nullptr;
 	IDirect3DPixelShader9 *litPs = nullptr, *skyPs = nullptr, *transPs = nullptr, *bloomPs = nullptr, *postPs = nullptr, *casterPs = nullptr;
+
+	// Where Frame() stops, without a Present (a Reset comes in the middle of the frame).
+	enum Stop
+	{
+		WHOLE,
+		BOUND,   // the z/w target is bound for the first batch, nothing drawn with it
+		IN_PASS, // drawing the second batch
+		ENDED,   // the pass's last batch is over, nothing drawn after it
+		AFTER,   // the sky is drawn
+	};
+	Stop stop = WHOLE;
+	// A scissor rectangle set after each render target (which resets it), another each time.
+	bool scissor = false;
+	RECT clip = {};
+	std::vector<std::pair<size_t, RECT>> clipped; // the last frame's draws and the rectangle in force
+	void Clip()
+	{
+		if (!scissor)
+			return;
+		clip = { clip.left % 50 + 7, clip.top % 50 + 9, clip.left % 50 + 107, clip.top % 50 + 89 };
+		dev->SetScissorRect(&clip);
+	}
 
 	// Indices (in the draw log) of the game's draws in the last frame.
 	struct Tags
@@ -179,14 +222,14 @@ struct Game
 		int rebindDescs, rebindContainers;
 	};
 
+	D3DPRESENT_PARAMETERS pp = {};
 	bool Create()
 	{
 		IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
-		D3DPRESENT_PARAMETERS pp = {};
 		pp.BackBufferWidth = W;
 		pp.BackBufferHeight = H;
 		pp.BackBufferFormat = D3DFMT_X8R8G8B8;
-		pp.Windowed = TRUE;
+		pp.Windowed = !fullscreen;
 		pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
 		pp.EnableAutoDepthStencil = TRUE;
 		pp.AutoDepthStencilFormat = D3DFMT_D24S8;
@@ -196,24 +239,7 @@ struct Game
 		log = getLog ? getLog() : nullptr;
 		if (!log)
 			return false;
-
-		dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &sceneTex, nullptr);
-		dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &zwTex, nullptr);
-		dev->CreateTexture(4096, 1024, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &atlasTex, nullptr);
-		dev->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &cloudTex, nullptr);
-		dev->CreateTexture(W / 2, H / 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &bloomTex, nullptr);
-		sceneTex->GetSurfaceLevel(0, &sceneSurf);
-		zwTex->GetSurfaceLevel(0, &zwSurf);
-		atlasTex->GetSurfaceLevel(0, &atlas);
-		bloomTex->GetSurfaceLevel(0, &bloom);
-		dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-		scene = sceneSurf;
-		zw = zwSurf;
-		if (msaa)
-		{
-			dev->CreateRenderTarget(W, H, D3DFMT_A16B16G16R16F, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &scene, nullptr);
-			dev->CreateRenderTarget(W, H, D3DFMT_R32F, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &zw, nullptr);
-		}
+		MakeTargets();
 
 		auto vsCode = Compile(kGameVs, "vs_3_0");
 		auto litCode = Compile(kLitPs, "ps_3_0");
@@ -226,7 +252,34 @@ struct Game
 		dev->CreatePixelShader(otherCode.data(), &bloomPs);
 		dev->CreatePixelShader(otherCode.data(), &postPs);
 		dev->CreatePixelShader(casterCode.data(), &casterPs);
+		SetConstants();
+		return true;
+	}
 
+	void MakeTargets()
+	{
+		dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &sceneTex, nullptr);
+		dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &zwTex, nullptr);
+		dev->CreateTexture(4096, 1024, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &atlasTex, nullptr);
+		dev->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &cloudTex, nullptr);
+		dev->CreateTexture(W / 2, H / 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &bloomTex, nullptr);
+		dev->CreateDepthStencilSurface(W, H, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &sceneDs, nullptr);
+		sceneTex->GetSurfaceLevel(0, &sceneSurf);
+		zwTex->GetSurfaceLevel(0, &zwSurf);
+		atlasTex->GetSurfaceLevel(0, &atlas);
+		bloomTex->GetSurfaceLevel(0, &bloom);
+		dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+		scene = sceneSurf;
+		zw = zwSurf;
+		if (msaa)
+		{
+			dev->CreateRenderTarget(W, H, D3DFMT_A16B16G16R16F, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &scene, nullptr);
+			dev->CreateRenderTarget(W, H, D3DFMT_R32F, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &zw, nullptr);
+		}
+	}
+
+	void SetConstants() // a Reset clears them
+	{
 		const float nearZ = 0.1f, farZ = 1779.0f;
 		const float A = farZ / (farZ - nearZ), B = -nearZ * farZ / (farZ - nearZ), P00 = 1.317f, P11 = 1.317f * 16.0f / 9.0f;
 		const V3 eye = { 93.5417f, 211.7695f, 15.05303f };
@@ -239,8 +292,9 @@ struct Game
 		const V3 u = Cross(r, f);
 		const float view[16] = { r.x, r.y, r.z, -Dot(r, eye), u.x, u.y, u.z, -Dot(u, eye), f.x, f.y, f.z, -Dot(f, eye), 0, 0, 0, 1 };
 		const float proj[16] = { P00, 0, 0, 0, 0, P11, 0, 0, 0, 0, A, B, 0, 0, 1, 0 };
-		const float world[16] = { 0, -1, 0, 94.9995f, 1, 0, 0, 207.0036f, 0, 0, 1, 11.99986f, 0, 0, 0, 1 };
-		float vp[16], wvp[16];
+		const float worldM[16] = { 0, -1, 0, 94.9995f, 1, 0, 0, 207.0036f, 0, 0, 1, 11.99986f, 0, 0, 0, 1 };
+		float wvp[16];
+		memcpy(world, worldM, sizeof(world));
 		Mul(proj, view, vp);
 		Mul(vp, world, wvp);
 		const float light[12] = { 0.8418254f, -0.5397499f, 0, 32.35132f, 0.4623303f, 0.7210772f, 0.516041f, -200.695f, -0.2785331f, -0.4344164f,
@@ -272,31 +326,69 @@ struct Game
 		dev->SetPixelShaderConstantF(85, ofY, 1);
 		dev->SetPixelShaderConstantF(86, mapSize, 1);
 		dev->SetPixelShaderConstantF(115, cloudUV, 1);
-		return true;
 	}
 
+	// Lets go of everything it made, then of the device; returns the references that has left.
+	LONG Destroy()
+	{
+		dev->SetVertexShader(nullptr);
+		dev->SetPixelShader(nullptr);
+		for (IUnknown* u : { (IUnknown*)sceneTex, (IUnknown*)zwTex, (IUnknown*)atlasTex, (IUnknown*)cloudTex, (IUnknown*)bloomTex, (IUnknown*)sceneSurf,
+				 (IUnknown*)zwSurf, (IUnknown*)atlas, (IUnknown*)bloom, (IUnknown*)bb, (IUnknown*)sceneDs, (IUnknown*)gameVs, (IUnknown*)litPs,
+				 (IUnknown*)skyPs, (IUnknown*)transPs, (IUnknown*)bloomPs, (IUnknown*)postPs, (IUnknown*)casterPs })
+			u->Release();
+		return (LONG)dev->Release();
+	}
+
+	// The camera a step to the side (still, there is no motion blur).
+	void Step()
+	{
+		for (int r = 0; r < 4; r++)
+			vp[r * 4 + 3] -= vp[r * 4] * 0.05f;
+		float wvp[16];
+		Mul(vp, world, wvp);
+		dev->SetVertexShaderConstantF(0, wvp, 4);
+	}
+
+	bool vsSet = false;
 	Tags Frame()
 	{
 		Tags t = {};
 		auto draw = [&]() {
 			dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+			if (scissor)
+				clipped.push_back({ log->draws.size() - 1, clip });
 			return log->draws.size() - 1; // the game's draw comes after any passes the hooks run before it
 		};
+		clipped.clear();
+		if (scissor)
+			dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
 		t.begin = log->draws.size();
 		dev->BeginScene();
-		dev->SetVertexShader(gameVs);
+		if (!keepState || !vsSet)
+			dev->SetVertexShader(gameVs);
+		vsSet = true;
 		// Sun shadow atlas.
 		dev->SetRenderTarget(0, atlas);
+		Clip();
 		dev->SetPixelShader(casterPs);
 		t.shadow = draw();
 		// Opaque pass in two batches.
 		dev->SetRenderTarget(0, scene);
 		D3DVIEWPORT9 vpScene = { 0, 0, W, H, 0.0f, 0.9999f };
 		dev->SetViewport(&vpScene);
+		Clip();
 		dev->SetTexture(14, cloudTex);
 		dev->SetTexture(15, atlasTex);
 		dev->SetRenderTarget(1, zw);
+		if (stop == BOUND)
+			return t;
 		dev->SetPixelShader(litPs);
+		if (keepState)
+		{
+			dev->EndScene();
+			dev->BeginScene();
+		}
 		t.firstOpaque = draw();
 		for (int i = 0; i < 2; i++)
 			draw();
@@ -307,12 +399,18 @@ struct Game
 		t.rebindContainers = log->surfaceGetContainers - containers;
 		dev->SetPixelShader(litPs);
 		t.lastOpaque = draw();
+		if (stop == IN_PASS)
+			return t;
 		dev->SetRenderTarget(1, nullptr);
+		if (stop == ENDED)
+			return t;
 		// Sky.
 		D3DVIEWPORT9 vpSky = { 0, 0, W, H, 1.0f, 1.0f };
 		dev->SetViewport(&vpSky);
 		dev->SetPixelShader(skyPs);
 		t.sky = draw();
+		if (stop == AFTER)
+			return t;
 		// Transparents.
 		dev->SetViewport(&vpScene);
 		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -325,10 +423,12 @@ struct Game
 			dev->StretchRect(scene, nullptr, sceneSurf, nullptr, D3DTEXF_NONE); // resolve the multisampled scene
 		// Bloom into a target of its own, without reading the scene colour.
 		dev->SetRenderTarget(0, bloom);
+		Clip();
 		dev->SetPixelShader(bloomPs);
 		t.bloom = draw();
 		// Post-processing: the first read of the scene colour.
 		dev->SetRenderTarget(0, bb);
+		Clip();
 		dev->SetTexture(0, sceneTex);
 		dev->SetTexture(1, bloomTex);
 		dev->SetPixelShader(postPs);
@@ -660,7 +760,21 @@ static int TestSaving()
 
 // A D3DX font that keeps the text it is asked to draw: the menus as shown.
 static std::string g_drawn;
-static ULONG __stdcall FontRelease(void*) { return 0; }
+// Like D3DX's, it holds a reference on its device.
+struct FakeFont
+{
+	void** vt;
+	IDirect3DDevice9* dev;
+};
+static int g_fontsAlive = 0, g_fontsTried = 0, g_failFonts = 0; // the next g_failFonts can't be made
+static ULONG __stdcall FontRelease(void* self)
+{
+	FakeFont* f = (FakeFont*)self;
+	f->dev->Release();
+	delete f;
+	g_fontsAlive--;
+	return 0;
+}
 static HRESULT __stdcall FontOk(void*) { return S_OK; }
 static INT __stdcall FontDraw(void*, void*, LPCSTR text, INT, RECT*, DWORD, D3DCOLOR)
 {
@@ -668,14 +782,22 @@ static INT __stdcall FontDraw(void*, void*, LPCSTR text, INT, RECT*, DWORD, D3DC
 	g_drawn += "\n";
 	return 1;
 }
-static HRESULT WINAPI FakeCreateFont(IDirect3DDevice9*, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void** out)
+static HRESULT WINAPI FakeCreateFont(IDirect3DDevice9* dev, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void** out)
 {
 	static void* vt[18] = {}; // ID3DXFont's: 2 Release, 14 DrawTextA, 16 OnLostDevice, 17 OnResetDevice
-	static void** font = vt;
 	vt[2] = (void*)FontRelease;
 	vt[14] = (void*)FontDraw;
 	vt[16] = vt[17] = (void*)FontOk;
-	*out = &font;
+	*out = nullptr;
+	g_fontsTried++;
+	if (g_failFonts > 0)
+	{
+		g_failFonts--;
+		return E_OUTOFMEMORY;
+	}
+	dev->AddRef();
+	*out = new FakeFont{ vt, dev };
+	g_fontsAlive++;
 	return S_OK;
 }
 static FARPROC WINAPI FontGetProcAddress(HMODULE m, LPCSTR name)
@@ -1062,6 +1184,144 @@ static int TestTaa(const char* mode)
 	return 0;
 }
 
+// ---- reset ---------------------------------------------------------------------------------------
+
+// The references left on a surface, and on its texture (the mock keeps the objects, so this works
+// after the last Release too; a texture keeps one on its surface).
+static ULONG Refs(IDirect3DSurface9* s)
+{
+	IDirect3DTexture9* t = nullptr;
+	s->AddRef();
+	ULONG n = s->Release() - 1;
+	if (SUCCEEDED(s->GetContainer({ 0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 } }, (void**)&t)) && t)
+		n += t->Release();
+	return n;
+}
+
+static int TestReset()
+{
+	Game g;
+	if (!Setup(g, false))
+		return 1;
+	PFN_MockFailResets failResets = MockExport<PFN_MockFailResets>("MockFailResets");
+	if (!failResets)
+		return printf("FAIL  the mock d3d9.dll has no MockFailResets\n"), 1;
+	const MockLog& L = *g.log;
+	auto whole = [&](const Game::Tags& t, const char* when, size_t since) {
+		const E2EPassCount c = E2E_CountPasses(g.log, t.begin, t.end);
+		Check(c.n[FX_SHARED] == 1 && c.n[FX_AO] == 4 && c.n[FX_SSGI] == 7, "%s: all of AO and SSGI (geometry prep %d, AO %d, SSGI %d)", when,
+			c.n[FX_SHARED], c.n[FX_AO], c.n[FX_SSGI]);
+		// The light targets the opaque pass draws into were cleared for this frame.
+		const MockDraw& opaque = L.draws[t.firstOpaque];
+		int cleared = 0;
+		for (int i = 2; i <= 3; i++)
+			for (const MockFill& f : L.fills)
+				if (opaque.rt[i] && f.surf == opaque.rt[i] && f.draws >= since && f.draws <= t.firstOpaque)
+				{
+					cleared++;
+					break;
+				}
+		Check(cleared == 2, "%s: AO's two light targets are bound and were cleared before the pass (%d)", when, cleared);
+		bool camera = false;
+		for (size_t i = t.begin; i < t.end; i++)
+			if (const char* name = E2E_PassName(L.draws[i]))
+				if (!strcmp(name, "gtao"))
+					camera = L.draws[i].psConst[2][2] > 1.3f; // P00
+		Check(camera, "%s: AO has the frame's camera", when);
+	};
+	for (int i = 0; i < 3; i++)
+		g.Frame();
+	const struct
+	{
+		Game::Stop stop;
+		int fails;
+		const char* name;
+	} cases[] = {
+		{ Game::BOUND, 0, "Reset with the z/w target just bound" },
+		{ Game::IN_PASS, 0, "Reset in the opaque pass" },
+		{ Game::ENDED, 0, "Reset right after the opaque pass" },
+		{ Game::AFTER, 0, "Reset after AO ran" },
+		{ Game::IN_PASS, 2, "Reset in the opaque pass, failing twice" },
+	};
+	for (const auto& c : cases)
+	{
+		g.stop = c.stop;
+		g.Frame();
+		g.stop = Game::WHOLE;
+		// Bound now: the game's scene and z/w (the test's own references go first), and ours.
+		IDirect3DSurface9* bound[4] = {};
+		for (DWORD i = 0; i < 4; i++)
+			if (SUCCEEDED(g.dev->GetRenderTarget(i, &bound[i])) && bound[i])
+				bound[i]->Release();
+		if (c.stop == Game::BOUND || c.stop == Game::IN_PASS)
+			Check(bound[1] == g.zw && bound[2] && bound[3], "%s: AO's targets were bound", c.name);
+		for (IDirect3DSurface9* s : { g.sceneSurf, g.zwSurf, g.atlas, g.bloom, g.bb })
+			s->Release();
+		for (IDirect3DTexture9* t : { g.sceneTex, g.zwTex, g.atlasTex, g.bloomTex })
+			t->Release();
+		IDirect3DSurface9* const game[] = { g.sceneSurf, g.zwSurf, g.atlas, g.bloom };
+		failResets(c.fails);
+		for (int i = 0; i < c.fails; i++)
+			Check(FAILED(g.dev->Reset(&g.pp)), "%s: attempt %d fails", c.name, i + 1);
+		Check(SUCCEEDED(g.dev->Reset(&g.pp)), "%s: it succeeds", c.name);
+		ULONG left = 0;
+		for (IDirect3DSurface9* s : game)
+			left += Refs(s);
+		for (int i = 2; i < 4; i++)
+			if (bound[i])
+				left += Refs(bound[i]);
+		Check(left == 0, "%s: no reference left on the game's targets or ours (%lu), which would make it fail", c.name, left);
+		g.MakeTargets();
+		g.SetConstants();
+		const size_t since = L.draws.size();
+		const std::string next = std::string(c.name) + ", the next frame";
+		whole(g.Frame(), next.c_str(), since);
+		const size_t since2 = L.draws.size();
+		const std::string after = std::string(c.name) + ", the one after";
+		whole(g.Frame(), after.c_str(), since2);
+	}
+	return 0;
+}
+
+// ---- scissor -------------------------------------------------------------------------------------
+
+static int TestScissor()
+{
+	Game g;
+	if (!Setup(g, false))
+		return 1;
+	E2E_PatchImport(GetModuleHandleA("AC2ShadowOverhaul.asi"), "GetProcAddress", (void*)FontGetProcAddress); // so the menus draw
+	g.scissor = true;
+	auto same = [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; };
+	auto check = [&](const char* when) {
+		Game::Tags t = g.Frame();
+		const E2EPassCount c = E2E_CountPasses(g.log, t.begin, t.end);
+		Check(c.n[FX_AO] == 4 && c.n[FX_SSGI] == 7 && c.n[FX_VOL] == 7 && c.n[FX_TAA] == 2, "%s: every effect's passes ran", when);
+		int right = 0;
+		for (const auto& d : g.clipped)
+		{
+			const MockDraw& m = g.log->draws[d.first];
+			const bool ok = m.scissorTest && same(m.scissor, d.second);
+			right += ok;
+			if (!ok)
+				printf("      draw %zu: scissor test %lu, rectangle %ld,%ld,%ld,%ld (the game's %ld,%ld,%ld,%ld)\n", d.first - t.begin, m.scissorTest,
+					m.scissor.left, m.scissor.top, m.scissor.right, m.scissor.bottom, d.second.left, d.second.top, d.second.right, d.second.bottom);
+		}
+		Check(right == (int)g.clipped.size() && right == 9, "%s: all of the game's 9 draws have its scissor rectangle and test (%d)", when, right);
+		RECT now = {};
+		g.dev->GetScissorRect(&now);
+		Check(same(now, g.clip), "%s: the rectangle is still the game's after Present (%ld,%ld,%ld,%ld)", when, now.left, now.top, now.right, now.bottom);
+	};
+	for (int i = 0; i < 3; i++)
+		g.Frame();
+	check("no menu");
+	OpenMenu(g, '1');
+	g_drawn.clear();
+	check("a menu shown");
+	Check(!g_drawn.empty(), "the menu was drawn over the frame");
+	return 0;
+}
+
 // ---- refusal -------------------------------------------------------------------------------------
 
 struct FoundBox
@@ -1148,6 +1408,385 @@ static int TestRefusal()
 	return 0;
 }
 
+// ---- The game's device made again, and what fails for a while -------------------------------------
+
+// The effects' passes of the last of `frames` frames, the camera moving, with the scene's own depth buffer.
+static std::string Passes(Game& g, int frames)
+{
+	Game::Tags t = {};
+	for (int i = 0; i < frames; i++)
+	{
+		g.Step();
+		g.dev->SetDepthStencilSurface(g.sceneDs);
+		t = g.Frame();
+	}
+	std::string s;
+	for (size_t i = t.begin; i < t.end; i++)
+		if (const char* name = E2E_PassName(g.log->draws[i]))
+			s += std::string(s.empty() ? "" : " ") + name;
+	return s;
+}
+
+static bool HasAll(const std::string& passes, bool on)
+{
+	bool ok = true;
+	for (const char* p : { "geo-prep", "gtao", "gi-trace", "march", "taa-resolve", "mb-reconstruct" })
+		ok = ok && (passes.find(p) != std::string::npos) == on;
+	return ok;
+}
+
+// Fonts: the frame times' (ShowFrameTimes), the clock's (TimeOfDay: "not available", drawn all the same)
+// and the menus' once one is open.
+static const char* const kDeviceIni[] = { "MotionBlur", "StartEnabled", "1", "Debug", "ShowFrameTimes", "1", "Debug", "TimeOfDay", "1", nullptr };
+
+static bool SetupDevice(Game& g)
+{
+	if (!Setup(g, false, kDeviceIni))
+		return false;
+	E2E_PatchImport(GetModuleHandleA("AC2ShadowOverhaul.asi"), "GetProcAddress", (void*)FontGetProcAddress);
+	return true;
+}
+
+static int TestNewDevice()
+{
+	Game g;
+	auto failDevices = MockExport<PFN_MockFailCreateDevice>("MockFailCreateDevice");
+	auto reuse = MockExport<PFN_MockReuseDeviceAddress>("MockReuseDeviceAddress");
+	auto refs = MockExport<PFN_MockDeviceRefs>("MockDeviceRefs");
+	auto queries = MockExport<PFN_MockSetQueries>("MockSetQueries");
+	if (!failDevices || !reuse || !refs || !queries)
+		return printf("FAIL  not the mock d3d9.dll\n"), 1;
+	queries(1, 0);
+	if (!SetupDevice(g))
+		return 1;
+	Tap(g, VK_F1); // the main menu's list, for its font
+	const std::string before = Passes(g, 6);
+	printf("passes: %s\n", before.c_str());
+	Check(HasAll(before, true), "every effect runs on the first device");
+	Check(g_fontsAlive == 3, "the on-screen text has its fonts (%d)", g_fontsAlive);
+
+	// A throwaway device: nothing of ours goes.
+	auto create = (IDirect3D9 * (WINAPI*)(UINT)) GetProcAddress(GetModuleHandleA("d3d9.dll"), "Direct3DCreate9");
+	D3DPRESENT_PARAMETERS tiny = {};
+	tiny.Windowed = TRUE;
+	tiny.BackBufferWidth = tiny.BackBufferHeight = 64;
+	IDirect3DDevice9* other = nullptr;
+	const LONG refsBefore = refs(g.dev);
+	create(D3D_SDK_VERSION)->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &tiny, &other);
+	Check(other && refs(g.dev) == refsBefore && g_fontsAlive == 3, "an overlay's throwaway device: nothing of ours is released");
+	other->Release();
+
+	// The new device can't be made, and the game goes on with this one. The depth buffer bound now is
+	// ours (the reversed one), in place of the scene's.
+	Check(E2E_LogCount("Reversed depth buffer: the main scene is drawn into") == 1, "the reversed depth buffer is in use");
+	Game failed;
+	failDevices(1);
+	Check(!failed.Create(), "a CreateDevice that fails");
+	Check(g_fontsAlive == 0 && refs(g.dev) < refsBefore, "what we had on the device was released for it (fonts left: %d, references %ld, were %ld)",
+		g_fontsAlive, refs(g.dev), refsBefore);
+	IDirect3DSurface9* bound = nullptr;
+	D3DSURFACE_DESC d = {};
+	g.dev->GetDepthStencilSurface(&bound);
+	if (bound)
+		bound->GetDesc(&d);
+	Check(bound && d.Format == D3DFMT_D24S8, "the depth buffer bound isn't ours (format %d)", (int)d.Format);
+	if (bound)
+		bound->Release();
+	IDirect3DBaseTexture9* t13 = nullptr;
+	g.dev->GetTexture(13, &t13);
+	Check(!t13, "nor is a texture of ours left on sampler 13");
+	if (t13)
+		t13->Release();
+	const std::string after = Passes(g, 6);
+	Check(after == before, "every effect goes on with the last device, as before: %s", after == before ? "yes" : after.c_str());
+	Check(g_fontsAlive == 3, "the text too (%d fonts)", g_fontsAlive);
+	Check(E2E_LogCount("disabled:") == 0, "no effect disabled itself");
+
+	// Released, and a fullscreen one made: the mock refuses while anything still holds the last one.
+	const IDirect3DDevice9* last = g.dev;
+	const LONG left = g.Destroy();
+	printf("the game's last Release left %ld references (ours)\n", left);
+	failDevices(1);
+	Check(!failed.Create() && refs((IDirect3DDevice9*)last) == 0, "released by the game, the last device is gone at the next CreateDevice (%ld references)",
+		refs((IDirect3DDevice9*)last));
+
+	// An overlay's device at its address, drawn on: not the game's.
+	reuse();
+	create(D3D_SDK_VERSION)->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &tiny, &other);
+	const int presents = E2E_LogCount("Main menu");
+	g_keys[VK_F1] = true;
+	other->Present(nullptr, nullptr, nullptr, nullptr);
+	g_keys[VK_F1] = false;
+	Check(other == last && E2E_LogCount("Main menu") == presents && g_fontsAlive == 0, "an overlay's device at the released one's address isn't taken for it");
+	other->Release();
+
+	Game g2;
+	g2.fullscreen = true;
+	Check(g2.Create(), "the game's fullscreen device can be made");
+	if (!g2.dev)
+		return 0;
+	const std::string fresh = Passes(g2, 6);
+	Check(fresh == before, "every effect runs on the new device: %s", fresh == before ? "yes" : fresh.c_str());
+	Check(g_fontsAlive == 3, "the text too (%d fonts)", g_fontsAlive);
+
+	// Straight to another, without the failure in between.
+	g2.Destroy();
+	Game g3;
+	g3.fullscreen = true;
+	Check(g3.Create(), "and another fullscreen one");
+	if (!g3.dev)
+		return 0;
+	Check(Passes(g3, 6) == before, "every effect runs on that too");
+	Check(g3.log->goneDeviceCalls == 0, "no call on a device that is gone (%d)", g3.log->goneDeviceCalls);
+	Check(MockExport<PFN_MockGetGiStats>("MockGetGiStats")()->psOverReleased == 0, "no shader released twice");
+	return 0;
+}
+
+static int TestFailed()
+{
+	auto shaderModel = MockExport<PFN_MockSetShaderModel>("MockSetShaderModel");
+	auto failShaders = MockExport<PFN_MockFailShaders>("MockFailShaders");
+	auto failDevices = MockExport<PFN_MockFailCreateDevice>("MockFailCreateDevice");
+	if (!shaderModel || !failShaders || !failDevices)
+		return printf("FAIL  not the mock d3d9.dll\n"), 1;
+	shaderModel(2);
+	Game g;
+	if (!SetupDevice(g))
+		return 1;
+	Check(HasAll(Passes(g, 6), false), "device 1, shader model 2: no effect runs");
+	Check(E2E_LogCount("TAA disabled: the GPU lacks shader model 3") == 1, "... and says so");
+	// What the device lacks isn't forgotten by a CreateDevice that fails.
+	Game no;
+	failDevices(1);
+	no.Create();
+	Check(HasAll(Passes(g, 6), false), "still none after a CreateDevice that fails");
+	g.Destroy();
+
+	shaderModel(3);
+	Game g2;
+	if (!g2.Create())
+		return 1;
+	failShaders(nullptr, true);
+	Check(HasAll(Passes(g2, 6), false), "device 2, its shaders can't be created: no effect runs");
+	Check(E2E_LogCount("TAA disabled: could not create its shaders") == 1, "... and says so");
+	failShaders(nullptr, false);
+	Check(HasAll(Passes(g2, 6), false), "not tried again on the same device");
+	g2.Destroy();
+
+	Game g3;
+	if (!g3.Create())
+		return 1;
+	failShaders(core::kGeoPrepPs, false);
+	const std::string noGeo = Passes(g3, 6);
+	Check(noGeo.find("gtao") == std::string::npos && noGeo.find("gi-trace") == std::string::npos && noGeo.find("march") != std::string::npos &&
+			noGeo.find("taa-resolve") != std::string::npos && noGeo.find("mb-reconstruct") != std::string::npos,
+		"device 3, only the shared geometry prep fails: no AO or SSGI, the others run (%s)", noGeo.c_str());
+	failShaders(nullptr, false);
+	g3.Destroy();
+
+	Game g4;
+	if (!g4.Create())
+		return 1;
+	const std::string all = Passes(g4, 6);
+	Check(HasAll(all, true), "device 4: every effect runs (%s)", all.c_str());
+	return 0;
+}
+
+// What an overlay hooked below us does in Present and EndScene: draws through the device's vtable with
+// shaders and textures of its own, then restores with a state block (and the target by hand).
+static IDirect3DPixelShader9* g_overlayPs;
+static IDirect3DTexture9* g_overlayTex;
+static int g_overlayDraws = 0;
+static void WINAPI DrawOverlay(IDirect3DDevice9* dev, bool present)
+{
+	static bool inside = false;
+	if (inside)
+		return; // its own EndScene
+	inside = true;
+	IDirect3DStateBlock9* block = nullptr;
+	IDirect3DSurface9 *rt = nullptr, *rt1 = nullptr, *bb = nullptr;
+	dev->CreateStateBlock(D3DSBT_ALL, &block);
+	dev->GetRenderTarget(0, &rt);
+	if (FAILED(dev->GetRenderTarget(1, &rt1)))
+		rt1 = nullptr;
+	dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+	if (present)
+		dev->BeginScene();
+	dev->SetRenderTarget(1, nullptr);
+	dev->SetRenderTarget(0, bb);
+	D3DVIEWPORT9 vp = { 0, 0, 100, 50, 0, 1 };
+	dev->SetViewport(&vp);
+	dev->SetVertexShader(nullptr);
+	dev->SetPixelShader(g_overlayPs);
+	dev->SetTexture(0, g_overlayTex);
+	dev->SetTexture(14, nullptr);
+	dev->SetTexture(15, g_overlayTex);
+	dev->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0);
+	const float tri[3][4] = {};
+	dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
+	dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1);
+	g_overlayDraws += 2;
+	if (present)
+		dev->EndScene();
+	dev->SetRenderTarget(0, rt);
+	dev->SetRenderTarget(1, rt1);
+	block->Apply();
+	block->Release();
+	for (IDirect3DSurface9* s : { rt, rt1, bb })
+		if (s)
+			s->Release();
+	inside = false;
+}
+
+static int TestOverlay()
+{
+	Game g;
+	auto setOverlay = MockExport<PFN_MockSetOverlay>("MockSetOverlay");
+	if (!setOverlay)
+		return printf("FAIL  not the mock d3d9.dll\n"), 1;
+	if (!SetupDevice(g))
+		return 1;
+	g.keepState = true;
+	auto code = Compile(kOtherPs, "ps_3_0");
+	g.dev->CreatePixelShader(code.data(), &g_overlayPs);
+	g.dev->CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_overlayTex, nullptr);
+
+	// Every draw of a frame but the overlay's: what drew, into what, and the state the effects depend on.
+	auto frames = [&](std::string& passes) {
+		passes = Passes(g, 8);
+		std::string s;
+		size_t n = 0, from = g.log->draws.size();
+		for (int f = 0; f < 2; f++)
+		{
+			g.Step();
+			g.dev->SetDepthStencilSurface(g.sceneDs);
+			g.Frame();
+		}
+		for (size_t i = from; i < g.log->draws.size(); i++)
+		{
+			const MockDraw& d = g.log->draws[i];
+			if (d.ps == g_overlayPs)
+				continue;
+			const char* name = E2E_PassName(d);
+			char b[200];
+			snprintf(b, sizeof(b), "%s %d%d %lux%lu %.0f-%.0f t%d%d%d%d j%d; ", name ? name : "game", d.rt[0] == g.scene, d.rt[1] != nullptr, d.vp.Width,
+				d.vp.Height, d.vp.MinZ, d.vp.MaxZ, d.tex[0] != nullptr, d.tex[13] != nullptr, d.tex[14] != nullptr, d.tex[15] != nullptr,
+				d.c255[0] != 0 || d.c255[1] != 0);
+			s += b;
+			n++;
+		}
+		printf("%zu draws of the game and the effects in two frames\n", n);
+		return s;
+	};
+	std::string passes, passesWith;
+	const std::string without = frames(passes);
+	Check(HasAll(passes, true), "every effect runs (%s)", passes.c_str());
+	setOverlay(DrawOverlay);
+	const std::string with = frames(passesWith);
+	Check(g_overlayDraws > 0, "the overlay drew (%d draws)", g_overlayDraws);
+	Check(passesWith == passes, "the same passes with an overlay drawing in Present and EndScene: %s", passesWith == passes ? "yes" : passesWith.c_str());
+	Check(with == without, "every other draw of two frames is the same");
+	if (with != without)
+		printf("without: %s\nwith:    %s\n", without.c_str(), with.c_str());
+
+	// The device the overlay holds state of is reset by the game while the overlay is there.
+	D3DPRESENT_PARAMETERS pp = {};
+	pp.BackBufferWidth = g.W;
+	pp.BackBufferHeight = g.H;
+	pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+	pp.Windowed = TRUE;
+	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+	const int before = E2E_LogCount("Device Reset:");
+	g.dev->Reset(&pp);
+	Check(E2E_LogCount("Device Reset:") == before + 1, "a Reset is still seen");
+	setOverlay(nullptr);
+	return 0;
+}
+
+static int TestRetry()
+{
+	auto queries = MockExport<PFN_MockSetQueries>("MockSetQueries");
+	if (!queries)
+		return printf("FAIL  not the mock d3d9.dll\n"), 1;
+	Game g;
+	if (!SetupDevice(g))
+		return 1;
+	auto shows = [&](const char* text) {
+		g_drawn.clear();
+		Passes(g, 1);
+		return g_drawn.find(text) != std::string::npos;
+	};
+	auto reset = [&]() {
+		D3DPRESENT_PARAMETERS pp = {};
+		pp.BackBufferWidth = g.W;
+		pp.BackBufferHeight = g.H;
+		pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+		pp.Windowed = TRUE;
+		pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+		g.dev->Reset(&pp);
+		g.SetConstants();
+	};
+
+	printf("-- fonts\n");
+	queries(1, 0);
+	g_failFonts = 2;
+	Passes(g, 1);
+	Check(g_fontsTried == 1 && g_fontsAlive == 0, "a font can't be made: tried once (%d), not once for each text", g_fontsTried);
+	int n = 1;
+	for (; n < 400 && !g_fontsAlive; n++)
+		Passes(g, 1);
+	Check(g_fontsAlive == 2 && n == 181 && g_fontsTried == 4, "tried again 60 frames later, then 120 more: the text is there (frame %d, expected 181; %d attempts, expected 4)",
+		n, g_fontsTried);
+	Check(E2E_LogCount("could not create a D3DX font") == 2 && E2E_LogCount("On-screen text: resources created after 2 failed attempts") == 1,
+		"logged with its pauses, and that it works again");
+	Check(shows("GPU frame times"), "the frame times are drawn");
+	Tap(g, VK_F1);
+	g_failFonts = 0;
+	Check(g_fontsAlive == 3, "the menus' font comes when a menu is shown (%d)", g_fontsAlive);
+
+	printf("-- timestamp queries\n");
+	Check(shows("Whole frame"), "the times are shown");
+	const int tried = g.log->queryAttempts;
+	reset();
+	queries(1, 2);
+	Passes(g, 1);
+	Check(g.log->queryAttempts == tried + 1, "a query can't be made: one attempt in the frame (%d)", g.log->queryAttempts - tried);
+	Check(shows("waiting: could not create the timestamp queries"), "the list says so");
+	Passes(g, 50);
+	Check(g.log->queryAttempts == tried + 1, "not tried again within the pause (%d attempts)", g.log->queryAttempts - tried);
+	Passes(g, 200);
+	Check(!shows("waiting:") && shows("Whole frame") && shows("TAA "), "tried again later: the times are shown");
+	Check(E2E_LogCount("Frame times: could not create its timestamp queries") == 2 && E2E_LogCount("Frame times: resources created after 2 failed") == 1,
+		"logged with its pauses, and that it works again");
+	reset();
+	queries(1, 1);
+	Passes(g, 2);
+	Check(shows("waiting:"), "fails again after a Reset");
+	reset();
+	Passes(g, 6);
+	Check(!shows("waiting:"), "the next Reset ends the pause at once");
+
+	printf("-- no timestamp queries at all\n");
+	reset();
+	queries(2, 0);
+	Passes(g, 3);
+	Check(shows("not available: the driver has no timestamp queries"), "the list says so");
+	reset();
+	queries(1, 0);
+	const int now = g.log->queryAttempts;
+	Passes(g, 200);
+	Check(g.log->queryAttempts == now && shows("not available:"), "not tried again on this device");
+	Check(E2E_LogCount("the driver has no GPU timestamp queries") == 1, "logged once");
+	g.Destroy();
+	Game g2;
+	if (!g2.Create())
+		return 1;
+	g_drawn.clear();
+	Passes(g2, 6);
+	Check(g_drawn.find("Whole frame") != std::string::npos, "the next device has them: the times are shown");
+	return 0;
+}
+
 int main(int argc, char** argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1164,12 +1803,24 @@ int main(int argc, char** argv)
 		r = TestDisabled(!strcmp(mode, "noao"));
 	else if (!strcmp(mode, "msaa"))
 		r = TestMsaa();
+	else if (!strcmp(mode, "reset"))
+		r = TestReset();
+	else if (!strcmp(mode, "scissor"))
+		r = TestScissor();
 	else if (!strcmp(mode, "refusal"))
 		r = TestRefusal();
+	else if (!strcmp(mode, "newdevice"))
+		r = TestNewDevice();
+	else if (!strcmp(mode, "failed"))
+		r = TestFailed();
+	else if (!strcmp(mode, "overlay"))
+		r = TestOverlay();
+	else if (!strcmp(mode, "retry"))
+		r = TestRetry();
 	else if (!strcmp(mode, "taa") || !strcmp(mode, "taaoff") || !strcmp(mode, "noassist"))
 		r = TestTaa(mode);
 	else
-		return printf("usage: AssassinsCreedIIGame.exe order|menus|saving|noao|nocs|msaa|refusal|taa|taaoff|noassist\n"), 2;
+		return printf("usage: AssassinsCreedIIGame.exe order|menus|saving|noao|nocs|msaa|reset|scissor|refusal|taa|taaoff|noassist|newdevice|failed|overlay|retry\n"), 2;
 	if (r)
 		return r;
 	printf("%s: %d failure(s)\n", g_fails ? "FAILED" : "ALL PASSED", g_fails);

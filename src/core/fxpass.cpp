@@ -59,9 +59,12 @@ HRESULT PassState::Create(IDirect3DDevice9* dev, const PassStateDesc& desc)
 		g_fns.SetVertexShaderConstantF(dev, kJitterRegister, zero[0], 1);
 		if (desc.psConstants)
 			dev->SetPixelShaderConstantF(0, zero[0], desc.psConstants < 224 ? desc.psConstants : 224);
-		// Every SetRenderTarget resets it.
+		// Every SetRenderTarget(0) resets these two to the whole target (even the target already bound),
+		// so Restore applies the block after the targets.
 		D3DVIEWPORT9 vp = { 0, 0, 1, 1, 0.0f, 1.0f };
 		g_fns.SetViewport(dev, &vp);
+		const RECT scissor = { 0, 0, 1, 1 };
+		dev->SetScissorRect(&scissor);
 		hr = dev->EndStateBlock(&m_block);
 		if (SUCCEEDED(hr) && !m_block)
 			hr = E_FAIL;
@@ -127,7 +130,7 @@ void PassState::Restore(IDirect3DDevice9* dev)
 		if (i == 0 || m_rt[i])
 			g_fns.SetRenderTarget(dev, i, m_rt[i]);
 	g_fns.SetDepthStencilSurface(dev, m_ds);
-	m_block->Apply();
+	m_block->Apply(); // after the targets: they reset the viewport and the scissor rectangle
 	if (m_decl)
 		dev->SetVertexDeclaration(m_decl);
 	else
@@ -160,13 +163,14 @@ void PassState::Restore(IDirect3DDevice9* dev)
 
 // ---- Fullscreen passes ---------------------------------------------------------------------------
 
+static IDirect3DDevice9* s_dev = nullptr;
+static IDirect3DVertexDeclaration9* s_decl = nullptr;
+
 IDirect3DVertexDeclaration9* FullscreenDecl(IDirect3DDevice9* dev)
 {
 	// Declarations aren't in D3DPOOL_DEFAULT: one per device, kept across resets. A new device (the
 	// game made its device again) gets its own; the old one's goes, as it keeps that device alive
 	// (so the address can't have come back as the new one's).
-	static IDirect3DDevice9* s_dev = nullptr;
-	static IDirect3DVertexDeclaration9* s_decl = nullptr;
 	if (s_decl && s_dev == dev)
 		return s_decl;
 	ReleaseObject(s_decl);
@@ -177,6 +181,12 @@ IDirect3DVertexDeclaration9* FullscreenDecl(IDirect3DDevice9* dev)
 	s_dev = dev;
 	s_decl = d;
 	return d;
+}
+
+void ReleaseFullscreenDecl()
+{
+	ReleaseObject(s_decl);
+	s_dev = nullptr;
 }
 
 void DrawFullscreen(IDirect3DDevice9* dev)

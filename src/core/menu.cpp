@@ -1,5 +1,6 @@
 // See menu.h.
 #include "core/menu.h"
+#include "core/fxpass.h"
 #include "common.h"
 #include <stdio.h>
 #include <string.h>
@@ -44,19 +45,19 @@ struct TextFont::Font
 };
 typedef HRESULT(WINAPI* PFN_D3DXCreateFontA)(IDirect3DDevice9*, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void**);
 
+// A font D3DX couldn't make: that may pass. One for all of them, as what stops one stops the others.
+static CreateRetry g_fontRetry("On-screen text");
+
 bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 {
 	if (m_font && height == m_height && dev == m_dev)
 		return true;
-	if (m_font)
-		m_font->vt->Release(m_font); // also one made on the game's last device, if it made a new one
-	m_font = nullptr;
-	m_dev = nullptr;
-	if (m_failed)
-		return false;
-	// D3DX: the version the game loads, else the last one.
+	if (!g_fontRetry.Due())
+		return false; // (a font of another height stays until then)
+	// D3DX: the version the game loads, else the last one. Without it there is no text, for good.
 	static PFN_D3DXCreateFontA create = nullptr;
-	if (!create)
+	static bool looked = false;
+	if (!looked)
 		for (const char* d : { "d3dx9_42.dll", "d3dx9_43.dll" })
 		{
 			HMODULE m = GetModuleHandleA(d);
@@ -65,17 +66,30 @@ bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 			if (m && (create = (PFN_D3DXCreateFontA)GetProcAddress(m, "D3DXCreateFontA")) != nullptr)
 				break;
 		}
-	void* font = nullptr;
-	HRESULT hr = create ? create(dev, (INT)height, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-							  DEFAULT_PITCH | FF_DONTCARE, "Consolas", &font)
-						: E_FAIL;
-	if (FAILED(hr) || !font)
+	looked = true;
+	if (!create)
 	{
-		m_failed = true;
-		if (failLog)
+		static bool logged = false;
+		if (failLog && !logged)
+		{
+			logged = true;
 			LogWarn("%s", failLog);
+		}
 		return false;
 	}
+	if (m_font)
+		m_font->vt->Release(m_font);
+	m_font = nullptr;
+	m_dev = nullptr;
+	void* font = nullptr;
+	HRESULT hr = create(dev, (INT)height, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+		DEFAULT_PITCH | FF_DONTCARE, "Consolas", &font);
+	if (FAILED(hr) || !font)
+	{
+		g_fontRetry.Failed("could not create a D3DX font", FAILED(hr) ? hr : E_FAIL);
+		return false;
+	}
+	g_fontRetry.Succeeded();
 	m_font = (Font*)font;
 	m_height = height;
 	m_dev = dev;
@@ -90,6 +104,7 @@ void TextFont::Draw(const char* text, RECT r, DWORD format, D3DCOLOR color) cons
 
 void TextFont::OnLostDevice()
 {
+	g_fontRetry.Reset(); // the Reset frees video memory: try again at once
 	if (m_font)
 		m_font->vt->OnLostDevice(m_font);
 }
@@ -98,6 +113,15 @@ void TextFont::OnResetDevice()
 {
 	if (m_font)
 		m_font->vt->OnResetDevice(m_font);
+}
+
+void TextFont::Release()
+{
+	g_fontRetry.Reset();
+	if (m_font)
+		m_font->vt->Release(m_font);
+	m_font = nullptr;
+	m_dev = nullptr;
 }
 
 // ---- Drawing on the back buffer ----------------------------------------------------------------------
@@ -126,7 +150,8 @@ bool BackBufferOverlay::Begin()
 		return false;
 	m_dev->GetRenderTarget(0, &m_oldRt);
 	m_dev->GetViewport(&m_oldVp);
-	m_dev->SetRenderTarget(0, m_bb);
+	m_oldScissorOk = SUCCEEDED(m_dev->GetScissorRect(&m_oldScissor));
+	m_dev->SetRenderTarget(0, m_bb); // resets both
 	D3DVIEWPORT9 vp = { 0, 0, m_w, m_h, 0.0f, 1.0f };
 	m_dev->SetViewport(&vp);
 	m_bound = true;
@@ -144,6 +169,8 @@ BackBufferOverlay::~BackBufferOverlay()
 			m_dev->EndScene();
 		m_dev->SetRenderTarget(0, m_oldRt ? m_oldRt : m_bb);
 		m_dev->SetViewport(&m_oldVp);
+		if (m_oldScissorOk)
+			m_dev->SetScissorRect(&m_oldScissor);
 		if (m_oldRt)
 			m_oldRt->Release();
 	}
@@ -158,6 +185,7 @@ static bool (*g_focusForTests)() = nullptr;
 
 void Menu_OnLostDevice() { g_font.OnLostDevice(); }
 void Menu_OnResetDevice() { g_font.OnResetDevice(); }
+void Menu_OnDeviceDestroyed() { g_font.Release(); }
 
 void Menu_SetInputForTests(SHORT(WINAPI* keyState)(int), bool (*hasFocus)())
 {
@@ -183,6 +211,48 @@ static void KeyName(int vk, char* buf, size_t n)
 		snprintf(buf, n, "F%d", vk - VK_F1 + 1);
 	else
 		snprintf(buf, n, "key 0x%02X", vk);
+}
+
+// ---- The keys hidden from the game --------------------------------------------------------------
+
+static const BYTE kMenuKeys[] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', VK_NUMPAD0,
+	VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9 };
+static volatile LONG g_heldKeys = 0; // held when the menus closed and not released since
+
+unsigned MenuKeyBit(int vk)
+{
+	for (unsigned i = 0; i < sizeof(kMenuKeys); i++)
+		if (vk == kMenuKeys[i])
+			return 1u << i;
+	return 0;
+}
+
+// The owner is read first: CloseMenus sets the held keys before it clears the owner, so there is no
+// moment between the two when a reader finds neither.
+unsigned MenuHiddenKeys() { return MenuOwner() != MENU_NONE ? ~0u : (unsigned)g_heldKeys; }
+
+// Closes whatever is open. Without the held keys the game would see the key that closed the menu (it
+// is still down) as a fresh press.
+static void CloseMenus()
+{
+	LONG held = 0;
+	for (BYTE vk : kMenuKeys)
+		if (KeyDown(vk))
+			held |= (LONG)MenuKeyBit(vk);
+	InterlockedExchange(&g_heldKeys, held);
+	InterlockedExchange(&g_menuOwner, MENU_NONE);
+}
+
+// Every poll, with or without focus: a key let go in another window must not stay hidden.
+static void UpdateHeldKeys()
+{
+	LONG held = g_heldKeys;
+	if (!held)
+		return;
+	for (BYTE vk : kMenuKeys)
+		if ((held & (LONG)MenuKeyBit(vk)) && !KeyDown(vk))
+			held &= ~(LONG)MenuKeyBit(vk);
+	InterlockedExchange(&g_heldKeys, held);
 }
 
 // ---- The main menu ------------------------------------------------------------------------------
@@ -441,7 +511,10 @@ static void PollMain()
 	if (key && !g_mainKeyWas)
 	{
 		bool open = MenuOwner() != MENU_NONE;
-		InterlockedExchange(&g_menuOwner, open ? MENU_NONE : MENU_MAIN);
+		if (open)
+			CloseMenus();
+		else
+			InterlockedExchange(&g_menuOwner, MENU_MAIN);
 		LogInfo("Main menu %s.", open ? "hidden" : "shown");
 		g_mainKeyWas = true;
 		g_mainUpWas = g_mainDownWas = g_mainOpenWas = true;
@@ -466,7 +539,7 @@ static void PollMain()
 		g_mainNumWas[i] = down;
 		if (press && i == 9)
 		{
-			InterlockedCompareExchange(&g_menuOwner, MENU_NONE, MENU_MAIN);
+			CloseMenus();
 			LogInfo("Main menu hidden.");
 			return;
 		}
@@ -490,6 +563,7 @@ void Menu_MainOnPresent(IDirect3DDevice9* dev)
 {
 	if (Menu_MainKey() == 0)
 		return;
+	UpdateHeldKeys();
 	PollMain();
 	if (MenuOwner() == MENU_MAIN && dev)
 		DrawMain(dev);

@@ -12,6 +12,7 @@
 #include "mock_api.h"
 #include <stdio.h>
 #include <string.h>
+#include <new>
 #include <vector>
 
 static const GUID kIID_Tex = { 0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 } };
@@ -27,10 +28,73 @@ extern "C" __declspec(dllexport) MockLog* WINAPI MockGetLog() { return &g_log; }
 // The next n render target textures fail with D3DERR_OUTOFVIDEOMEMORY (a passing shortage).
 static int g_failRenderTargets = 0;
 extern "C" __declspec(dllexport) void WINAPI MockFailRenderTargets(int n) { g_failRenderTargets = n; }
+static int g_failResets = 0;
+extern "C" __declspec(dllexport) void WINAPI MockFailResets(int n) { g_failResets = n; }
+// The next n CreateDevice calls fail.
+static int g_failDevices = 0;
+extern "C" __declspec(dllexport) void WINAPI MockFailCreateDevice(int n) { g_failDevices = n; }
+// The next device is made at the address of one that is gone (its memory given out again).
+static bool g_reuseDevice = false;
+extern "C" __declspec(dllexport) void WINAPI MockReuseDeviceAddress() { g_reuseDevice = true; }
+// The shader model the devices' caps give.
+static int g_shaderModel = 3;
+extern "C" __declspec(dllexport) void WINAPI MockSetShaderModel(int major) { g_shaderModel = major; }
+// Creating the shader with this bytecode fails, or with `all` every shader (null, false: none).
+static const DWORD* g_failShader = nullptr;
+static bool g_failShaders = false;
+extern "C" __declspec(dllexport) void WINAPI MockFailShaders(const DWORD* code, bool all)
+{
+	g_failShader = code;
+	g_failShaders = all;
+}
+static bool ShaderFails(const DWORD* code)
+{
+	if (g_failShaders)
+		return true;
+	for (size_t i = 0; g_failShader && code[i] == g_failShader[i]; i++)
+		if (code[i] == 0x0000FFFF)
+			return true;
+	return false;
+}
+// Timestamp queries: 0 as before (nothing made, no error), 1 there, 2 not supported. With 1, the next
+// `fail` creations fail.
+static int g_queries = 0, g_failQueries = 0;
+extern "C" __declspec(dllexport) void WINAPI MockSetQueries(int mode, int fail)
+{
+	g_queries = mode;
+	g_failQueries = fail;
+}
+// Called inside the original Present and EndScene, like an overlay with a detour in d3d9.dll's code.
+typedef void(WINAPI* PFN_Overlay)(IDirect3DDevice9* dev, bool present);
+static PFN_Overlay g_overlay = nullptr;
+extern "C" __declspec(dllexport) void WINAPI MockSetOverlay(PFN_Overlay f) { g_overlay = f; }
 // The device was created with D3DCREATE_PUREDEVICE: its shader constants can't be read back.
 static bool g_pureDevice = false;
 
 struct MockTexture;
+struct MockDevice;
+
+// Every object holds a reference on its device while it has references of its own, as in the runtime.
+static void DeviceAddRef(MockDevice* dev);
+static void DeviceRelease(MockDevice* dev);
+static HRESULT OwnerDevice(MockDevice* dev, IDirect3DDevice9** out);
+// The device whose method makes the object.
+static MockDevice* g_maker = nullptr;
+struct DeviceRef
+{
+	MockDevice* dev = g_maker;
+	DeviceRef() { DeviceAddRef(dev); }
+	void Up(LONG refWas, LONG held = 0)
+	{
+		if (refWas == held)
+			DeviceAddRef(dev);
+	}
+	void Down(LONG refNow, LONG held = 0)
+	{
+		if (refNow == held)
+			DeviceRelease(dev);
+	}
+};
 
 struct MockSurface : Gen_IDirect3DSurface9
 {
@@ -38,6 +102,9 @@ struct MockSurface : Gen_IDirect3DSurface9
 	D3DSURFACE_DESC desc = {};
 	MockTexture* container = nullptr;
 	bool depthCopy = false; // an INTZ texture was drawn into this target (see DrawPrimitiveUP)
+	DeviceRef owner;
+	LONG held = 0; // references that aren't the game's: 1 for a texture's level, the back buffer...
+	void HeldInside() { held = 1; DeviceRelease(owner.dev); }
 	std::vector<unsigned char> data;
 	UINT Bpp() const { return desc.Format == D3DFMT_R32F || desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8 ? 4 : desc.Format == D3DFMT_R16F ? 2 : 8; }
 	void Alloc()
@@ -53,8 +120,17 @@ struct MockSurface : Gen_IDirect3DSurface9
 		return S_OK;
 	}
 	STDMETHOD(UnlockRect)() override { return S_OK; }
-	STDMETHOD_(ULONG, AddRef)() override { return ++ref; }
-	STDMETHOD_(ULONG, Release)() override { return --ref; } // never freed (keeps pointers unique)
+	STDMETHOD_(ULONG, AddRef)() override
+	{
+		owner.Up(ref, held);
+		return ++ref;
+	}
+	STDMETHOD_(ULONG, Release)() override // never freed (keeps pointers unique)
+	{
+		owner.Down(--ref, held);
+		return ref;
+	}
+	STDMETHOD(GetDevice)(IDirect3DDevice9** out) override { return OwnerDevice(owner.dev, out); }
 	STDMETHOD(GetDesc)(D3DSURFACE_DESC* d) override
 	{
 		g_log.surfaceGetDescs++;
@@ -69,8 +145,18 @@ struct MockTexture : Gen_IDirect3DTexture9
 	LONG ref = 1;
 	MockSurface* levels[4] = {};
 	DWORD count = 0;
-	STDMETHOD_(ULONG, AddRef)() override { return ++ref; }
-	STDMETHOD_(ULONG, Release)() override { return --ref; }
+	DeviceRef owner;
+	STDMETHOD_(ULONG, AddRef)() override
+	{
+		owner.Up(ref);
+		return ++ref;
+	}
+	STDMETHOD_(ULONG, Release)() override
+	{
+		owner.Down(--ref);
+		return ref;
+	}
+	STDMETHOD(GetDevice)(IDirect3DDevice9** out) override { return OwnerDevice(owner.dev, out); }
 	STDMETHOD_(DWORD, GetLevelCount)() override { return count; }
 	STDMETHOD_(D3DRESOURCETYPE, GetType)() override { return D3DRTYPE_TEXTURE; }
 	STDMETHOD(GetLevelDesc)(UINT i, D3DSURFACE_DESC* d) override
@@ -117,18 +203,26 @@ static MockSurface* NewSurface(UINT w, UINT h, D3DFORMAT f, DWORD usage, D3DMULT
 
 template <class I> struct MockUnknown : I
 {
+	LONG ref = 1;
+	DeviceRef owner;
 	STDMETHOD(QueryInterface)(REFIID, void** out) override
 	{
 		*out = nullptr;
 		return E_NOINTERFACE;
 	}
-	STDMETHOD_(ULONG, AddRef)() override { return 1; }
-	STDMETHOD_(ULONG, Release)() override { return 0; }
-	STDMETHOD(GetDevice)(IDirect3DDevice9** out) override
+	STDMETHOD_(ULONG, AddRef)() override
 	{
-		*out = nullptr;
-		return E_NOTIMPL;
+		owner.Up(ref);
+		return ++ref;
 	}
+	STDMETHOD_(ULONG, Release)() override
+	{
+		if (ref <= 0)
+			return 0;
+		owner.Down(--ref);
+		return ref;
+	}
+	STDMETHOD(GetDevice)(IDirect3DDevice9** out) override { return OwnerDevice(owner.dev, out); }
 };
 
 static std::vector<DWORD> CopyCode(const DWORD* code)
@@ -149,8 +243,10 @@ struct MockPS : Gen_IDirect3DPixelShader9
 {
 	std::vector<DWORD> code;
 	LONG ref = 1;
+	DeviceRef owner;
 	STDMETHOD_(ULONG, AddRef)() override
 	{
+		owner.Up(ref);
 		if (ref++ == 0)
 			g_gi.psLive++;
 		return ref;
@@ -164,6 +260,7 @@ struct MockPS : Gen_IDirect3DPixelShader9
 		}
 		if (--ref == 0)
 			g_gi.psLive--;
+		owner.Down(ref);
 		return ref;
 	}
 	STDMETHOD(GetFunction)(void* data, UINT* size) override
@@ -218,6 +315,27 @@ template <class I, class Desc> struct MockBuffer : MockUnknown<I>
 	STDMETHOD(GetDesc)(Desc*) override { return E_NOTIMPL; }
 };
 
+// Finished at once; the timestamps are a millisecond apart.
+struct MockQuery : MockUnknown<IDirect3DQuery9>
+{
+	D3DQUERYTYPE type = D3DQUERYTYPE_TIMESTAMP;
+	UINT64 stamp = 0;
+	STDMETHOD_(D3DQUERYTYPE, GetType)() override { return type; }
+	STDMETHOD_(DWORD, GetDataSize)() override { return type == D3DQUERYTYPE_TIMESTAMPDISJOINT ? sizeof(BOOL) : sizeof(UINT64); }
+	STDMETHOD(Issue)(DWORD) override
+	{
+		static UINT64 clock = 0;
+		stamp = clock += 1000;
+		return S_OK;
+	}
+	STDMETHOD(GetData)(void* out, DWORD size, DWORD) override
+	{
+		const UINT64 v = type == D3DQUERYTYPE_TIMESTAMPDISJOINT ? 0 : type == D3DQUERYTYPE_TIMESTAMPFREQ ? 1000000 : stamp;
+		memcpy(out, &v, size < sizeof(v) ? size : sizeof(v));
+		return S_OK;
+	}
+};
+
 // The state a D3DSBT_ALL state block holds (not render targets or depth).
 struct State
 {
@@ -228,6 +346,7 @@ struct State
 	IDirect3DVertexShader9* vs = nullptr;
 	IDirect3DPixelShader9* ps = nullptr;
 	D3DVIEWPORT9 vp = {};
+	RECT scissor = {};
 	State()
 	{
 		// The runtime's defaults for the render states the tests look at.
@@ -249,7 +368,7 @@ struct StateMask
 	bool tex[21] = {};
 	bool samp[21][14] = {};
 	bool rs[256] = {};
-	bool vs = false, ps = false, vp = false;
+	bool vs = false, ps = false, vp = false, scissor = false;
 	void SetAll() { memset(this, 1, sizeof(*this)); }
 };
 
@@ -278,6 +397,8 @@ static void CopyMasked(State& to, const State& from, const StateMask& m)
 		to.ps = from.ps;
 	if (m.vp)
 		to.vp = from.vp;
+	if (m.scissor)
+		to.scissor = from.scissor;
 }
 
 struct MockStateBlock : MockUnknown<IDirect3DStateBlock9>
@@ -334,20 +455,34 @@ struct MockDevice : Gen_IDirect3DDevice9
 	MockSurface* autoDs = nullptr;
 	MockStateBlock* lastSb = nullptr;
 	UINT freq[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+	LONG refs = 1; // the game's and one for each object; 0: the device is gone
+	bool Gone()
+	{
+		g_log.goneDeviceCalls += refs <= 0;
+		return refs <= 0;
+	}
 
 	void CreateSwapChain(const D3DPRESENT_PARAMETERS* pp)
 	{
+		g_maker = this;
 		bb = NewSurface(pp->BackBufferWidth, pp->BackBufferHeight, pp->BackBufferFormat, D3DUSAGE_RENDERTARGET, pp->MultiSampleType);
 		autoDs = NewSurface(pp->BackBufferWidth, pp->BackBufferHeight, pp->AutoDepthStencilFormat, D3DUSAGE_DEPTHSTENCIL, pp->MultiSampleType);
+		bb->HeldInside();
+		autoDs->HeldInside();
 		memset(rts, 0, sizeof(rts));
 		rts[0] = bb;
 		ds = autoDs;
 		st = State();
 		st.vp = { 0, 0, pp->BackBufferWidth, pp->BackBufferHeight, 0, 1 };
+		st.scissor = { 0, 0, (LONG)pp->BackBufferWidth, (LONG)pp->BackBufferHeight };
 	}
 	MockDevice(const D3DPRESENT_PARAMETERS* pp) { CreateSwapChain(pp); }
-	STDMETHOD_(ULONG, AddRef)() override { return 1; }
-	STDMETHOD_(ULONG, Release)() override { return 0; }
+	STDMETHOD_(ULONG, AddRef)() override
+	{
+		Gone();
+		return ++refs;
+	}
+	STDMETHOD_(ULONG, Release)() override { return refs > 0 ? --refs : 0; } // never freed
 	STDMETHOD(GetDirect3D)(IDirect3D9** out) override;
 	STDMETHOD(GetDeviceCaps)(D3DCAPS9* caps) override
 	{
@@ -355,8 +490,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 		caps->DeviceType = D3DDEVTYPE_HAL;
 		caps->NumSimultaneousRTs = 4;
 		caps->PrimitiveMiscCaps = D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING;
-		caps->PixelShaderVersion = D3DPS_VERSION(3, 0);
-		caps->VertexShaderVersion = D3DVS_VERSION(3, 0);
+		caps->PixelShaderVersion = D3DPS_VERSION(g_shaderModel, 0);
+		caps->VertexShaderVersion = D3DVS_VERSION(g_shaderModel, 0);
 		caps->MaxPixelShader30InstructionSlots = 32768;
 		caps->MaxPShaderInstructionsExecuted = 65535;
 		caps->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR;
@@ -371,10 +506,12 @@ struct MockDevice : Gen_IDirect3DDevice9
 		rts[i] = s;
 		if (i == 0)
 		{
-			// Like the runtime: the viewport is reset to the whole new target.
+			// Like the runtime: the viewport and the scissor rectangle are reset to the whole new target,
+			// also when it is the one already bound (seen on a NULLREF device).
 			D3DSURFACE_DESC d;
 			s->GetDesc(&d);
 			st.vp = { 0, 0, d.Width, d.Height, 0, 1 };
+			st.scissor = { 0, 0, (LONG)d.Width, (LONG)d.Height };
 		}
 		return S_OK;
 	}
@@ -388,6 +525,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(SetDepthStencilSurface)(IDirect3DSurface9* s) override
 	{
+		if (Gone())
+			return D3DERR_INVALIDCALL;
 		ds = s;
 		return S_OK;
 	}
@@ -427,6 +566,17 @@ struct MockDevice : Gen_IDirect3DDevice9
 		*v = st.vp;
 		return S_OK;
 	}
+	STDMETHOD(SetScissorRect)(const RECT* r) override
+	{
+		st.scissor = *r;
+		recMask.scissor |= recording;
+		return S_OK;
+	}
+	STDMETHOD(GetScissorRect)(RECT* r) override
+	{
+		*r = st.scissor;
+		return S_OK;
+	}
 	STDMETHOD(SetRenderState)(D3DRENDERSTATETYPE t, DWORD v) override
 	{
 		if ((UINT)t < 256)
@@ -459,7 +609,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(SetTexture)(DWORD s, IDirect3DBaseTexture9* t) override
 	{
 		int k = Slot(s);
-		if (k < 0)
+		if (k < 0 || Gone())
 			return D3DERR_INVALIDCALL;
 		st.tex[k] = t;
 		recMask.tex[k] |= recording;
@@ -540,6 +690,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreateStateBlock)(D3DSTATEBLOCKTYPE, IDirect3DStateBlock9** out) override
 	{
+		g_maker = this;
 		auto sb = new MockStateBlock;
 		sb->live = &st;
 		sb->saved = st;
@@ -568,6 +719,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 		if (!recording || !out)
 			return D3DERR_INVALIDCALL;
 		recording = false;
+		g_maker = this;
 		auto sb = new MockStateBlock;
 		sb->live = &st;
 		sb->saved = st; // the recorded values (only the masked ones count)
@@ -579,6 +731,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreateVertexDeclaration)(const D3DVERTEXELEMENT9*, IDirect3DVertexDeclaration9** out) override
 	{
+		g_maker = this;
 		*out = new MockDecl;
 		return S_OK;
 	}
@@ -586,6 +739,9 @@ struct MockDevice : Gen_IDirect3DDevice9
 	// ---- Shaders ---------------------------------------------------------------------------------
 	STDMETHOD(CreateVertexShader)(const DWORD* code, IDirect3DVertexShader9** out) override
 	{
+		if (ShaderFails(code))
+			return D3DERR_INVALIDCALL;
+		g_maker = this;
 		auto vs = new MockVS;
 		vs->code = CopyCode(code);
 		g_log.vsCode.push_back(vs->code);
@@ -594,6 +750,9 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreatePixelShader)(const DWORD* code, IDirect3DPixelShader9** out) override
 	{
+		if (ShaderFails(code))
+			return D3DERR_INVALIDCALL;
+		g_maker = this;
 		auto ps = new MockPS;
 		ps->code = CopyCode(code);
 		g_gi.psCreated++;
@@ -661,6 +820,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 		d.slopeBias = st.rs[D3DRS_SLOPESCALEDEPTHBIAS];
 		memcpy(d.c254, st.vsConst[254], sizeof(d.c254));
 		memcpy(d.vsConst, st.vsConst[0], sizeof(d.vsConst));
+		d.scissor = st.scissor;
+		d.scissorTest = st.rs[D3DRS_SCISSORTESTENABLE];
 		g_log.draws.push_back(d);
 	}
 	STDMETHOD(DrawPrimitive)(D3DPRIMITIVETYPE, UINT, UINT) override
@@ -698,9 +859,10 @@ struct MockDevice : Gen_IDirect3DDevice9
 		}
 		return S_OK;
 	}
-	STDMETHOD(ColorFill)(IDirect3DSurface9*, const RECT*, D3DCOLOR) override
+	STDMETHOD(ColorFill)(IDirect3DSurface9* s, const RECT*, D3DCOLOR c) override
 	{
 		g_ao.colorFills++;
+		g_log.fills.push_back({ s, c, g_log.draws.size() });
 		return S_OK;
 	}
 
@@ -709,6 +871,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	IDirect3DIndexBuffer9* ib = nullptr;
 	STDMETHOD(CreateVertexBuffer)(UINT n, DWORD, DWORD, D3DPOOL, IDirect3DVertexBuffer9** out, HANDLE*) override
 	{
+		g_maker = this;
 		auto b = new MockBuffer<IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC>;
 		b->data.resize(n);
 		*out = b;
@@ -716,6 +879,7 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 	STDMETHOD(CreateIndexBuffer)(UINT n, DWORD, D3DFORMAT, D3DPOOL, IDirect3DIndexBuffer9** out, HANDLE*) override
 	{
+		g_maker = this;
 		auto b = new MockBuffer<IDirect3DIndexBuffer9, D3DINDEXBUFFER_DESC>;
 		b->data.resize(n);
 		*out = b;
@@ -730,6 +894,8 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(GetStreamSource)(UINT i, IDirect3DVertexBuffer9** b, UINT* offset, UINT* stride) override
 	{
 		*b = i == 0 ? vb0 : nullptr;
+		if (*b)
+			(*b)->AddRef();
 		*offset = i == 0 ? vb0Offset : 0;
 		*stride = i == 0 ? vb0Stride : 0;
 		return S_OK;
@@ -742,12 +908,19 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(GetIndices)(IDirect3DIndexBuffer9** b) override
 	{
 		*b = ib;
+		if (ib)
+			ib->AddRef();
 		return S_OK;
 	}
 
 	// ---- Resources and the swap chain --------------------------------------------------------------
 	STDMETHOD(Reset)(D3DPRESENT_PARAMETERS* pp) override
 	{
+		if (g_failResets > 0)
+		{
+			g_failResets--;
+			return D3DERR_DEVICELOST;
+		}
 		g_log.resets++;
 		CreateSwapChain(pp);
 		return S_OK;
@@ -755,6 +928,34 @@ struct MockDevice : Gen_IDirect3DDevice9
 	STDMETHOD(Present)(const RECT*, const RECT*, HWND, const RGNDATA*) override
 	{
 		g_log.presents++;
+		if (g_overlay)
+			g_overlay(this, true);
+		return S_OK;
+	}
+	STDMETHOD(EndScene)() override
+	{
+		if (g_overlay)
+			g_overlay(this, false);
+		return S_OK;
+	}
+	STDMETHOD(CreateQuery)(D3DQUERYTYPE type, IDirect3DQuery9** out) override
+	{
+		if (g_queries == 2)
+			return D3DERR_NOTAVAILABLE;
+		if (!g_queries || !out)
+			return S_OK;
+		*out = nullptr;
+		const bool stamps = type != D3DQUERYTYPE_OCCLUSION; // (the reversed depth's self-check)
+		g_log.queryAttempts += stamps;
+		if (stamps && g_failQueries > 0)
+		{
+			g_failQueries--;
+			return D3DERR_OUTOFVIDEOMEMORY;
+		}
+		g_maker = this;
+		auto q = new MockQuery;
+		q->type = type;
+		*out = q;
 		return S_OK;
 	}
 	STDMETHOD(CreateTexture)(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL, IDirect3DTexture9** out, HANDLE*) override
@@ -765,28 +966,33 @@ struct MockDevice : Gen_IDirect3DDevice9
 			*out = nullptr;
 			return D3DERR_OUTOFVIDEOMEMORY;
 		}
+		g_maker = this;
 		auto t = new MockTexture;
 		t->count = levels ? (levels > 4 ? 4 : levels) : 1;
 		for (DWORD i = 0; i < t->count; i++)
 		{
 			t->levels[i] = NewSurface(w >> i, h >> i, f, usage);
 			t->levels[i]->container = t;
+			t->levels[i]->HeldInside();
 		}
 		*out = t;
 		return S_OK;
 	}
 	STDMETHOD(CreateRenderTarget)(UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD, WINBOOL, IDirect3DSurface9** out, HANDLE*) override
 	{
+		g_maker = this;
 		*out = NewSurface(w, h, f, D3DUSAGE_RENDERTARGET, ms);
 		return S_OK;
 	}
 	STDMETHOD(CreateDepthStencilSurface)(UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD, WINBOOL, IDirect3DSurface9** out, HANDLE*) override
 	{
+		g_maker = this;
 		*out = NewSurface(w, h, f, D3DUSAGE_DEPTHSTENCIL, ms);
 		return S_OK;
 	}
 	STDMETHOD(CreateOffscreenPlainSurface)(UINT w, UINT h, D3DFORMAT f, D3DPOOL, IDirect3DSurface9** out, HANDLE*) override
 	{
+		g_maker = this;
 		*out = NewSurface(w, h, f, 0);
 		return S_OK;
 	}
@@ -811,6 +1017,18 @@ struct MockDevice : Gen_IDirect3DDevice9
 	}
 };
 
+static void DeviceAddRef(MockDevice* dev) { dev->refs++; }
+static void DeviceRelease(MockDevice* dev) { dev->refs--; }
+static HRESULT OwnerDevice(MockDevice* dev, IDirect3DDevice9** out)
+{
+	dev->AddRef();
+	*out = dev;
+	return S_OK;
+}
+extern "C" __declspec(dllexport) LONG WINAPI MockDeviceRefs(IDirect3DDevice9* dev) { return static_cast<MockDevice*>(dev)->refs; }
+
+static std::vector<MockDevice*> g_devices;
+
 struct MockD3D : Gen_IDirect3D9
 {
 	STDMETHOD_(ULONG, AddRef)() override { return 1; }
@@ -832,8 +1050,29 @@ struct MockD3D : Gen_IDirect3D9
 	}
 	STDMETHOD(CreateDevice)(UINT, D3DDEVTYPE, HWND, DWORD flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) override
 	{
+		*out = nullptr;
+		if (g_failDevices > 0)
+		{
+			g_failDevices--;
+			return D3DERR_NOTAVAILABLE;
+		}
+		// Exclusive fullscreen: not while another device is there.
+		if (!pp->Windowed && pp->BackBufferWidth)
+			for (MockDevice* d : g_devices)
+				if (d->refs > 0)
+					return D3DERR_DEVICELOST;
 		g_pureDevice = (flags & D3DCREATE_PUREDEVICE) != 0;
-		*out = new MockDevice(pp);
+		if (g_reuseDevice)
+			for (MockDevice* d : g_devices)
+				if (d->refs <= 0)
+				{
+					g_reuseDevice = false;
+					*out = new (d) MockDevice(pp);
+					return S_OK;
+				}
+		auto dev = new MockDevice(pp);
+		g_devices.push_back(dev);
+		*out = dev;
 		return S_OK;
 	}
 };

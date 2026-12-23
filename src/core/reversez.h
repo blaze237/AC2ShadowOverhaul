@@ -41,6 +41,7 @@ void ReverseZ_OnDeviceReady(IDirect3DSurface9* backBuffer, IDirect3DSurface9* au
 // `blocked`: why it can't run on this device (null if it can).
 void ReverseZ_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* dev, const D3DPRESENT_PARAMETERS* pp, const char* blocked);
 void ReverseZ_OnLostDevice();
+void ReverseZ_OnDeviceDestroyed(); // the game is making a new device: releases ours, unbound
 
 // Every vertex shader the game creates: what the rewrite gave it.
 void ReverseZ_OnCreateVertexShader(IDirect3DVertexShader9* vs, const DWORD* gameCode, bool hasDepthPart, bool world);

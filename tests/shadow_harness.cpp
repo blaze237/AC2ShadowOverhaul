@@ -1,7 +1,30 @@
 // Offline test: maps the real AssassinsCreedIIGame.exe (UPlay) into this 32-bit process without
 // running it, installs the shadow hooks via the real signature scanner, and calls the game's own
-// cascade builder / visibility-distance setter with synthetic inputs, patched vs. unpatched.
+// cascade builder / visibility-distance setter with synthetic inputs, patched vs. unpatched. Also
+// installs them with each of their writes failing in turn: a group goes in whole or not at all.
+#include <windows.h>
+#include <string.h>
+
+// WriteMemory's copies come here, so a test can make them fail and see where they went.
+enum FailMode { FAIL_NONE, FAIL_ONCE, FAIL_ONCE_HALF_WRITTEN, FAIL_FROM_THEN_ON };
+static FailMode g_failMode = FAIL_NONE;
+static int g_failAt = 0, g_writes = 0;
+static struct { uintptr_t address; size_t size; } g_writeLog[64];
+static BOOL WINAPI TestWriteProcessMemory(HANDLE process, LPVOID to, LPCVOID from, SIZE_T size, SIZE_T* written)
+{
+	const int n = g_writes++;
+	if (n < 64)
+		g_writeLog[n] = { (uintptr_t)to, size };
+	if (g_failMode == FAIL_NONE || n < g_failAt || (n > g_failAt && g_failMode != FAIL_FROM_THEN_ON))
+		return WriteProcessMemory(process, to, from, size, written);
+	*written = g_failMode == FAIL_ONCE_HALF_WRITTEN ? size / 2 : 0;
+	memcpy(to, from, *written);
+	SetLastError(ERROR_NOACCESS);
+	return FALSE;
+}
+#define WriteProcessMemory TestWriteProcessMemory
 #include "../src/common.cpp"
+#undef WriteProcessMemory
 #include "../src/shadows.cpp"
 #include <stdio.h>
 #include <string.h>
@@ -245,6 +268,85 @@ static bool CheckCascadeHookFlags()
 	return ok;
 }
 
+// Installs with every write failing in turn. `game` is unpatched before and after.
+static bool CheckFailedWrites(HMODULE game)
+{
+	auto nt = (IMAGE_NT_HEADERS*)((unsigned char*)game + ((IMAGE_DOS_HEADER*)game)->e_lfanew);
+	const size_t size = nt->OptionalHeader.SizeOfImage;
+	unsigned char *vanilla = Alloc(size), *patched = Alloc(size), *want = Alloc(size);
+	memcpy(vanilla, game, size);
+	const float splits[4] = { 5.0f, 15.0f, 40.0f, 80.0f };
+	const CascadeResult vanillaCascades = RunCascades(splits);
+
+	auto install = [&](FailMode mode, int at) {
+		memcpy(game, vanilla, size);
+		g_shadowHooksInstalled = false;
+		g_failMode = mode;
+		g_failAt = at;
+		g_writes = 0;
+		Shadows_Init(game);
+		g_failMode = FAIL_NONE;
+	};
+	// The writes, in order: 4 list guards, 8 list capacities, 4 cascade hooks, the detail distances.
+	enum { GUARDS = 0, CAPS = 4, CASCADES = 12, DETAIL = 16, TOTAL = 17 };
+	install(FAIL_NONE, 0);
+	memcpy(patched, game, size);
+	bool ok = g_writes == TOTAL && Shadows_Installed();
+	printf("failed writes: %d writes when all succeed (expected %d): %s\n", g_writes, (int)TOTAL, ok ? "PASS" : "FAIL");
+	uintptr_t offset[TOTAL];
+	size_t length[TOTAL];
+	for (int i = 0; i < TOTAL; i++)
+	{
+		offset[i] = g_writeLog[i].address - (uintptr_t)game;
+		length[i] = g_writeLog[i].size;
+	}
+
+	const char* modes[] = { "", "one fails", "one fails half written", "all fail from there on" };
+	for (int mode = FAIL_ONCE; mode <= FAIL_FROM_THEN_ON; mode++)
+	{
+		int bad = 0;
+		for (int n = 0; n < TOTAL; n++)
+		{
+			install((FailMode)mode, n);
+			memcpy(want, vanilla, size);
+			for (int i = 0; i < TOTAL; i++)
+			{
+				bool in = i < n; // from there on nothing can be written, the original bytes neither
+				if (mode != FAIL_FROM_THEN_ON)
+					in = n >= CAPS && i != n && !(n >= CASCADES && n < DETAIL && i >= CASCADES && i < DETAIL);
+				if (in)
+					memcpy(want + offset[i], patched + offset[i], length[i]);
+			}
+			const bool bytes = memcmp(game, want, size) == 0;
+			// Longer shadows only with every guard in; the cascades' scales only with all four hooks in.
+			const bool lastOnly = mode == FAIL_FROM_THEN_ON; // then the detail distances fail with any before them
+			const bool installed = Shadows_Installed() == (lastOnly ? n >= DETAIL : n >= CAPS);
+			const bool cascades = lastOnly ? n >= DETAIL : n >= CAPS && (n < CASCADES || n >= DETAIL);
+			bool scales = g_ShadowDistanceScale == 1.0f && g_ShadowSplitScale == (cascades ? 6.0f : 1.0f);
+			if (n < CAPS)
+				scales &= g_ShadowCasterScale == 1.0f && g_DetailDrawScale == 1.0f;
+			// Whatever was left behind, the cascades are the game's own.
+			CascadeResult r = RunCascades(splits);
+			const bool same = (memcmp(&r, &vanillaCascades, sizeof(r)) == 0) == !cascades;
+			if (!bytes || !installed || !scales || !same)
+			{
+				bad++;
+				printf("failed writes, %s, write %d: bytes %s, installed %d, scales %g %g %g %g, cascades %s\n", modes[mode], n,
+					bytes ? "ok" : "WRONG", Shadows_Installed(), g_ShadowDistanceScale, g_ShadowSplitScale, g_ShadowCasterScale, g_DetailDrawScale,
+					same ? "ok" : "WRONG");
+			}
+		}
+		printf("failed writes, %s: %s\n", modes[mode], bad ? "FAIL" : "PASS");
+		ok &= !bad;
+	}
+	memcpy(game, vanilla, size);
+	g_shadowHooksInstalled = false;
+	_aligned_free(vanilla);
+	_aligned_free(patched);
+	_aligned_free(want);
+	return ok;
+}
+
 static float CallFadeStub(void* stub, unsigned char* settings)
 {
 	float result;
@@ -307,6 +409,8 @@ int main(int argc, char** argv)
 	if (*(uint32_t*)GAME(0x00414A54 + 1) != 0x01CA6FC8 + g_delta)
 		printf("WARNING: UPlay version check bytes differ\n");
 
+	const bool failedWritesOk = CheckFailedWrites(game);
+
 	const float splits[4] = { 5.0f, 15.0f, 40.0f, 80.0f };
 	CascadeResult before = RunCascades(splits);
 	Print("vanilla ", before);
@@ -353,7 +457,7 @@ int main(int argc, char** argv)
 	bool toggleOk = memcmp(&off, &before, sizeof(off)) == 0 && memcmp(&on, &after, sizeof(on)) == 0;
 	printf("toggle off == vanilla, on == patched: %s\n", toggleOk ? "PASS" : "FAIL");
 
-	bool ok = toggleOk && listsOk;
+	bool ok = toggleOk && listsOk && failedWritesOk;
 	// Defaults (no ini): far cascade edge x1 (ShadowDistanceScale), inner splits x6
 	// (ShadowCascadeSplitScale), each held to at most half the split outside it (never inside the
 	// game's own). RangesMax = far, s1, s2, s3; RangesMin = s1, s2, s3, 0.

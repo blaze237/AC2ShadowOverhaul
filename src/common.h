@@ -26,8 +26,33 @@ bool IniWrite(const char* section, const char* key, const char* value); // keeps
 // ---- Patching --------------------------------------------------------------------------------
 enum { PATCH_CALL = 0xE8, PATCH_JUMP = 0xE9 };
 bool WriteMemory(uintptr_t address, const void* data, size_t size);
-bool InjectHook(uintptr_t address, const void* target, int type);
-bool Nop(uintptr_t address, size_t count);
+
+// Code patches that go in whole or not at all. The first write that fails puts back the original
+// bytes of every site written so far; later writes are then refused, so only Ok() at the end needs
+// checking. Keeps no hold on the code once it goes out of scope.
+class PatchGroup
+{
+public:
+	explicit PatchGroup(const char* name) : m_name(name) {} // the name is for the log
+	bool Write(uintptr_t address, const void* data, size_t size);
+	// A call / jump (PATCH_CALL / PATCH_JUMP) over `size` bytes of code, NOPs after its five. All in
+	// one write, so the site never holds the jump with the tail of the old instruction behind it.
+	bool Hook(uintptr_t address, const void* target, int type, size_t size = 5);
+	bool Ok() const { return m_ok; }
+
+private:
+	void Undo();
+	struct Site
+	{
+		uintptr_t address;
+		size_t size;
+		unsigned char original[16];
+	};
+	const char* m_name;
+	Site m_sites[8];
+	int m_count = 0;
+	bool m_ok = true;
+};
 
 // Scans the executable sections of `module` (NULL = game exe) for a byte pattern such as
 // "8B 45 ?? 85 C0". Returns the first match; *outCount receives the number of matches.

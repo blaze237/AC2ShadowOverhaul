@@ -173,6 +173,9 @@ static int g_frameOn = -1; // GI_Active() at this frame's first opaque pass (-1:
 static unsigned g_frame = 0;
 
 static bool g_inPass, g_pending, g_giBound;
+static bool g_done = false; // our passes ran this frame (or were skipped for good)
+static bool g_cut = false;  // this frame's camera jumped (GiNeedsReset): no GI from the last frame
+static int g_passDraws = 0;
 static IDirect3DSurface9 *g_depthSurf, *g_colourSurf;
 static IDirect3DBaseTexture9* g_gameTex13; // holds a reference (SetGameTex13)
 
@@ -341,7 +344,10 @@ void GI_OnLostDevice()
 {
 	ReleaseTargets(nullptr);
 	g_retry.Reset(); // the Reset frees video memory: try again at once
+	// It can come in the middle of a frame, with no Present to end it (as in AO_OnLostDevice).
 	g_inPass = g_pending = g_giBound = false;
+	g_done = g_cut = g_camOk = false;
+	g_passDraws = 0;
 	g_frameOn = -1;
 	g_depthSurf = g_colourSurf = nullptr;
 	SetGameTex13(nullptr);
@@ -349,7 +355,16 @@ void GI_OnLostDevice()
 
 void GI_OnDeviceDestroyed()
 {
+	// No Reset clears the bindings here, and the game may go on with this device (if it can't make the
+	// new one): the game's texture goes back on s13. (Our black one is there whenever ours may be.)
+	IDirect3DDevice9* dev = nullptr;
+	if (g_black.tex && SUCCEEDED(g_black.tex->GetDevice(&dev)) && dev)
+	{
+		ReleaseTargets(dev);
+		dev->Release();
+	}
 	GI_OnLostDevice();
+	g_failed = g_capsChecked = false; // the next device may do better
 	// Made again on the new device.
 	for (IDirect3DPixelShader9** ps : { &g_psRadiance, &g_psTrace, &g_psTraceQuarter, &g_psUpsample, &g_psTemporal, &g_psBlur, &g_psCoarse, &g_psDebug })
 		core::ReleaseObject(*ps);
@@ -363,10 +378,7 @@ void GI_OnDeviceDestroyed()
 // before the next thing that draws. g_giBound: s13 holds our texture (else black or the game's).
 // g_depthSurf / g_colourSurf: the game's z/w and scene colour targets of the pass. g_gameTex13:
 // what the game itself last bound to s13. (Declared above ReleaseTargets.)
-static bool g_done = false;      // our passes ran this frame (or were skipped for good)
 static bool g_constsDirty = false;
-static bool g_cut = false;       // this frame's camera jumped (GiNeedsReset): no GI from the last frame
-static int g_passDraws = 0;
 
 void GI_OnSetTexture(DWORD stage, IDirect3DBaseTexture9* tex)
 {
@@ -592,7 +604,12 @@ bool GI_BeforePresent(IDirect3DDevice9* dev)
 		g_cur = 1 - g_cur;
 		g_prevCam = Cam();
 	}
-	if (!GI_Active())
+	// The passes didn't run (the geometry prep's targets or the copy of the scene colour couldn't be
+	// made, no camera, no opaque pass, switched off): the last result is of an older frame. Kept, the
+	// game would go on lighting with it, frozen, for as long as that lasts, and the history would come
+	// back against the wrong frame's geometry (ambient occlusion goes on making that). No bounce light
+	// until there is a new one.
+	if (!g_wroteThisFrame || !GI_Active())
 		g_outValid = g_histValid = false;
 	g_done = g_pending = g_wroteThisFrame = g_cut = false;
 	g_camOk = false;
@@ -726,10 +743,10 @@ static void RunPasses(IDirect3DDevice9* dev)
 		{ (float)g_qw, (float)g_qh, traced[0], traced[1] },
 	};
 	dev->SetPixelShaderConstantF(0, &c[0][0], 16);
-	g_frame++;
 
-	if (geo)
+	if (geo) // else nothing is written, and GI_BeforePresent drops the last result
 	{
+		g_frame++;
 		// The lit colour at half res: the scene colour now, after the ambient occlusion and contact
 		// shadows (composited just before this), so the bounce light comes from the occluded light.
 		core::SetTarget(dev, g_rad.surf, g_hw, g_hh);

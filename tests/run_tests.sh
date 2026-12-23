@@ -7,6 +7,8 @@
 #   - the camera maths (bit for bit what the effects computed before they shared it) and the
 #     reprojection helpers; the constant table reader on our shaders and the game's (*); the menu
 #     engine's keys, exclusive opening and saving
+#   - the menus' keys kept from the game (core/inputblock_test.cpp): while a menu is open and until
+#     released, on fake DirectInput devices; other tools hooking the same vtables
 #   - the reversed depth buffer end to end (core/reversez_test.cpp): the depths, tests and clears the
 #     device gets, worked out into what is in front of what; off, F5, a Reset
 #  Shadows, soft shadows, ambient occlusion, contact shadows, frame dump (tests/)
@@ -51,8 +53,12 @@
 #     state put back; off; through the F7 menu; with every effect on
 #  Everything at once (combined_test.cpp, combined/)
 #   - the frame order of all effects, one menu open at a time, MSAA, refusal next to an old plugin
+#   - the game making its device again: the last one can go first (fullscreen), a CreateDevice that
+#     fails, effects that couldn't run on the last device; another overlay drawing inside Present and
+#     EndScene; the on-screen text's font and the frame times' queries failing for a while
 #   - the effects with TAA: the jitter they get is the game's c255, their noise offsets move only while
 #     TAA runs (on, switched off and on in the menu, disabled in the ini, AssistEffects=0)
+#   - a device Reset in the middle of a frame; the game's scissor rectangle after every effect's passes
 #
 # (**) needs the game's water pixel shader ps_93A7C4A2.cso from a frame dump's _allshaders folder in
 #     ../re/shaders/water (or set WATER_SHADERS=dir). Skipped if absent.
@@ -157,8 +163,10 @@ build "camera test" $CXX $SUB -o camera_test.exe camera_test.cpp ../../src/core/
 	run "core: camera / reprojection maths" . -- ./camera_test.exe
 build "constant table test" $CXX $SUB -o shaderinfo_test.exe shaderinfo_test.cpp ../../src/core/shaderinfo.cpp &&
 	run "core: constant tables (our shaders and the game's)" . -- ./shaderinfo_test.exe "$SHADERS" "$VS_SHADERS"
-build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp ../../src/core/menu.cpp ../../src/common.cpp &&
+build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp &&
 	run "core: menu engine (keys, exclusive opening, saving)" . -- ./menu_test.exe
+build "input blocking test" $CXX $SUB -o inputblock_test.exe inputblock_test.cpp $CORE ../../src/crashlog.cpp &&
+	run "core: the menus' keys kept from the game (fake DirectInput)" . -- ./inputblock_test.exe
 cd ..
 if build "reversed depth end to end" $CXX $FLAGS -o reversez_test.exe core/reversez_test.cpp -ld3d9; then
 	e2e_dir reversez
@@ -319,7 +327,7 @@ cd ..
 if build "combined end to end" $CXX $FLAGS -o combined_test.exe combined_test.cpp -ld3d9; then
 	e2e_dir combined
 	mv combined_test.exe combined/AssassinsCreedIIGame.exe
-	for mode in order menus msaa taa taaoff noassist refusal; do
+	for mode in order menus msaa taa taaoff noassist reset scissor refusal newdevice failed overlay retry; do
 		run "combined: $mode" combined -- ./AssassinsCreedIIGame.exe $mode
 	done
 fi

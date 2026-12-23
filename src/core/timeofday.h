@@ -12,6 +12,7 @@ void TimeOfDay_Init();                            // reads the ini
 void TimeOfDay_OnPresent(IDirect3DDevice9* dev); // keys, keeps the forced hour, draws the clock
 void TimeOfDay_OnLostDevice();
 void TimeOfDay_OnResetDevice();
+void TimeOfDay_OnDeviceDestroyed(); // the game is making a new device: releases the font
 // The game's hour (0-24), or -1 where this build's clock isn't the one known (works with the control off).
 float TimeOfDay_Hour();
 

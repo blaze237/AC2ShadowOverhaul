@@ -45,8 +45,9 @@ inline const GUID kIID_Texture9 = { 0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0x
 
 // What an effect's passes change beyond what every pass does, for PassState's state block. Every
 // block holds BeginPasses' render states and the blend states (SRCBLEND, DESTBLEND, BLENDOP), both
-// shaders, the viewport, c255 and the texture on every sampler (0-15, the displacement map and the
-// vertex samplers: TAA and motion blur unbind the scene colour wherever the game left it bound).
+// shaders, the viewport, the scissor rectangle, c255 and the texture on every sampler (0-15, the
+// displacement map and the vertex samplers: TAA and motion blur unbind the scene colour wherever the
+// game left it bound).
 // Anything a pass sets that isn't in its block stays changed for the game afterwards: keep these in
 // step with the passes.
 struct PassStateDesc
@@ -69,9 +70,10 @@ public:
 	bool Ready() const { return m_block != nullptr; }
 
 	// Saves everything the passes touch. The state block holds the render and sampler states,
-	// shaders, constants, textures and viewport the passes set (PassStateDesc); render targets, the
-	// depth buffer and the vertex input are saved by hand (state blocks don't hold render targets
-	// or depth; the vertex input isn't recorded in the block). The game draws instanced geometry
+	// shaders, constants, textures, viewport and scissor rectangle the passes set or that come with
+	// their targets (PassStateDesc); render targets, the depth buffer and the vertex input are saved
+	// by hand (state blocks don't hold render targets or depth; the vertex input isn't recorded in
+	// the block). The game draws instanced geometry
 	// (foliage), and our DrawPrimitiveUP calls reset stream 0 and must run with instancing off: a
 	// stale stream or frequency on the game's next instanced draw shows up as long stretched
 	// triangles. So the streams and their frequencies are saved too, and instancing is switched off
@@ -101,6 +103,7 @@ private:
 // The vertex declaration of the fullscreen triangle (float4 position), for every effect's passes.
 // One per device: a new device gets its own (the last one's is released).
 IDirect3DVertexDeclaration9* FullscreenDecl(IDirect3DDevice9* dev);
+void ReleaseFullscreenDecl(); // the game is making a new device: it would keep the last one alive
 // A triangle covering the target (the vertex shaders pass the position through).
 void DrawFullscreen(IDirect3DDevice9* dev);
 // Render target 0 and a viewport covering it.

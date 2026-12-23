@@ -53,6 +53,6 @@ void Mb_BeforeDraw(IDirect3DDevice9* dev);                              // the s
 void Mb_BeforeCopyFrom(IDirect3DDevice9* dev, IDirect3DSurface9* src); // StretchRect / GetRenderTargetData source
 void Mb_OnPresent(IDirect3DDevice9* dev);
 void Mb_OnLostDevice(); // before Reset
-void Mb_OnDeviceDestroyed(); // the game made a new device: also releases our shaders
+void Mb_OnDeviceDestroyed(); // the game is making a new device: also releases our shaders
 
 } // namespace mb

@@ -111,6 +111,8 @@ static void CameraConstants(IDirect3DDevice9* dev, double eyeX)
 	dev->SetVertexShaderConstantF(8, c[4], 4);
 }
 
+static const RECT kPostScissor = { 11, 22, 333, 444 }; // the game's at its post draw
+
 struct Game
 {
 	IDirect3DDevice9* dev;
@@ -169,6 +171,8 @@ struct Game
 		dev->SetTexture(0, t2);
 		if (leaveBound)
 			dev->SetTexture(5, t2);
+		const RECT clip = kPostScissor;
+		dev->SetScissorRect(&clip);
 		t.post = draw();
 		if (!leaveBound)
 			dev->SetTexture(0, nullptr);
@@ -278,6 +282,8 @@ int main(int argc, char** argv)
 		CHECK(po.tex[0] == g.t2, "%s: the scene texture binding not restored", what);
 		CHECK(po.ps == g.postPs && po.vs == g.fsVs, "%s: shaders not restored", what);
 		CHECK(po.colorWrite == 0xF, "%s: colour write mask not restored", what);
+		CHECK(EqualRect(&po.scissor, &kPostScissor), "%s: scissor rectangle not restored (%ld,%ld,%ld,%ld)", what, po.scissor.left, po.scissor.top,
+			po.scissor.right, po.scissor.bottom);
 	};
 
 	const bool on = !g_off;

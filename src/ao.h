@@ -104,5 +104,5 @@ bool AO_BeforePresent(IDirect3DDevice9* dev); // also ends the frame
 // reads as a dark ring on the water's surface around whatever stands in it.
 void AO_PutBack(IDirect3DDevice9* dev, IDirect3DSurface9* copy, IDirect3DSurface9* scene);
 void AO_OnLostDevice();                       // before Reset: releases our render targets
-void AO_OnDeviceDestroyed();                  // the game made a new device: also releases our shaders
+void AO_OnDeviceDestroyed();                  // the game is making a new device: also releases our shaders
 std::string AO_FrameInfo();                   // the constants of the last AO pass, for the frame dump
