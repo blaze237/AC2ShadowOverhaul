@@ -41,8 +41,6 @@ enum
 	ITEM_SATURATION,
 	ITEM_BRIGHTNESS,
 	ITEM_SSR,
-	ITEM_FADES,
-	ITEM_FADE,
 	ITEM_REFL_STRENGTH,
 	ITEM_WAVE_FRESNEL,
 	ITEM_FRESNEL_FAR,
@@ -79,8 +77,6 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Saturation", "Water", "Saturation", true },
 	{ "Brightness", "Water", "Brightness", true },
 	{ "Screen-space reflections", "Water", "ScreenSpaceReflections", true },
-	{ "Distortion fades", "Water", "DistortionFades", false },
-	{ "Distortion fades by", "Water", "DistortionFadeDistance", true },
 	{ "Reflection strength", "Water", "ReflectionStrength", true },
 	{ "Wave Fresnel (near)", "Water", "WaveFresnel", true },
 	{ "Wave Fresnel far", "Water", "WaveFresnelFar", true },
@@ -116,7 +112,6 @@ float* FloatOf(WaterSettings& s, int item)
 	case ITEM_SATURATION: return &s.saturation;
 	case ITEM_BRIGHTNESS: return &s.brightness;
 	case ITEM_SSR: return &s.ssr;
-	case ITEM_FADE: return &s.distortionFade;
 	case ITEM_REFL_STRENGTH: return &s.reflectionStrength;
 	case ITEM_WAVE_FRESNEL: return &s.waveFresnel;
 	case ITEM_FRESNEL_FAR: return &s.waveFresnelFar;
@@ -131,7 +126,6 @@ float StepOf(int item)
 	switch (item)
 	{
 	case ITEM_DIRECTION: return 15.0f;
-	case ITEM_FADE: return 25.0f;
 	case ITEM_FRESNEL_DIST: return 10.0f;
 	case ITEM_FRESNEL_FAR: return 0.05f;
 	case ITEM_FRESNEL_CURVE: return 0.25f;
@@ -183,8 +177,6 @@ protected:
 		}
 		else if (item == ITEM_ON)
 			snprintf(buf, n, "%s", s.on ? "ON" : "OFF");
-		else if (item == ITEM_FADES)
-			snprintf(buf, n, "%s", s.distortionFades ? "ON" : "OFF (never fades)");
 		else if (item == ITEM_FRESNEL_CURVE)
 		{
 			if (s.waveFresnelCurve <= 0.0f)
@@ -198,8 +190,6 @@ protected:
 			snprintf(buf, n, "%s", Water_DebugViewName(s.debugView));
 		else if (item == ITEM_DIRECTION)
 			snprintf(buf, n, "%.0f deg", (double)s.windDirection);
-		else if (item == ITEM_FADE)
-			snprintf(buf, n, "%.0f m%s", (double)s.distortionFade, s.distortionFades ? "" : " (fade off)");
 		else if (item == ITEM_FRESNEL_DIST)
 			snprintf(buf, n, "%.0f m", (double)s.waveFresnelDistance);
 		else if (item == ITEM_CLARITY)
@@ -215,8 +205,6 @@ protected:
 			snprintf(buf, n, "%d", s.on ? 1 : 0);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%d", s.debugView);
-		else if (item == ITEM_FADES)
-			snprintf(buf, n, "%d", s.distortionFades ? 1 : 0);
 		else if (item == ITEM_DIRECTION)
 			snprintf(buf, n, "%.0f", (double)s.windDirection);
 		else
@@ -242,8 +230,6 @@ protected:
 		const WaterSettings before = s;
 		if (item == ITEM_ON)
 			s.on = dir > 0;
-		else if (item == ITEM_FADES)
-			s.distortionFades = dir > 0;
 		else if (item == ITEM_DEBUG)
 			s.debugView = (s.debugView + dir + kDebugViews) % kDebugViews;
 		else

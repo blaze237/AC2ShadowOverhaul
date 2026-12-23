@@ -23,7 +23,7 @@ namespace water
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, false, 300.0f, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
+static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
 // The settings in use now (the current location's, with the shared on/off and debug view), and each
 // location's.
 static WaterSettings g_set = kDefaults;
@@ -98,8 +98,6 @@ static void Store(WaterSettings& out, const WaterSettings& s)
 	out.saturation = Clamp(s.saturation, 0.0f, 4.0f);
 	out.brightness = Clamp(s.brightness, 0.01f, 4.0f);
 	out.ssr = Clamp(s.ssr, 0.0f, 1.0f);
-	out.distortionFades = s.distortionFades;
-	out.distortionFade = Clamp(s.distortionFade, 25.0f, 3000.0f);
 	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 2.0f);
 	out.waveFresnel = Clamp(s.waveFresnel, 0.0f, 1.0f);
 	out.waveFresnelFar = Clamp(s.waveFresnelFar, 0.0f, 1.0f);
@@ -150,8 +148,6 @@ static void ReadSettings(const char* S, WaterSettings& s)
 	s.saturation = IniFloat(S, "Saturation", s.saturation);
 	s.brightness = IniFloat(S, "Brightness", s.brightness);
 	s.ssr = IniFloat(S, "ScreenSpaceReflections", s.ssr);
-	s.distortionFades = IniInt(S, "DistortionFades", s.distortionFades ? 1 : 0) != 0;
-	s.distortionFade = IniFloat(S, "DistortionFadeDistance", s.distortionFade);
 	s.reflectionStrength = IniFloat(S, "ReflectionStrength", s.reflectionStrength);
 	s.waveFresnel = IniFloat(S, "WaveFresnel", s.waveFresnel);
 	s.waveFresnelFar = IniFloat(S, "WaveFresnelFar", s.waveFresnelFar);
@@ -179,11 +175,10 @@ bool Water_Init()
 			continue;
 		const WaterSettings& v = g_loc[l];
 		LogInfo("Water, %s: waves size %.2f, strength %.2f, depth %.2f, speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
-				"distortion %.2f, glints %.2f, shore foam %.2f, caustics %.2f (in shade %.2f, size %.2f), night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, distortion %s%.0f m, reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
+				"distortion %.2f, glints %.2f, shore foam %.2f, caustics %.2f (in shade %.2f, size %.2f), night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
 			core::LocationName(l), (double)v.waveSize, (double)v.waveStrength, (double)v.waveDepth, (double)v.waveSpeed, (double)v.windDirection, (double)v.clarity,
 			(double)v.refraction, (double)v.reflectionDistortion, (double)v.sunGlints, (double)v.shoreFoam, (double)v.caustics, (double)v.causticsShade, (double)v.causticsSize, (double)v.nightBrightness, (double)v.nightReflections,
 			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr,
-			v.distortionFades ? "fades by " : "never fades, fade distance ", (double)v.distortionFade,
 			(double)v.reflectionStrength, (double)v.waveFresnel, (double)v.waveFresnelFar, (double)v.waveFresnelDistance,
 			(double)v.waveFresnelCurve);
 	}
@@ -1250,7 +1245,7 @@ static void Swap(IDirect3DDevice9* dev)
 		{ cosf(a), sinf(a), kSwellWeight, g_set.waveStrength },
 		{ 1.0f / g_set.clarity, g_set.refraction, g_set.reflectionDistortion, g_set.sunGlints },
 		{ 0.12f * s, 0.35f * s, g_set.shoreFoam, (float)g_set.debugView },
-		{ 0.0004f, 0.0003f, 40.0f, g_set.distortionFades ? 1.0f / g_set.distortionFade : 0.0f },
+		{ 0.0004f, 0.0003f, 40.0f, 0.0f },
 		{ 2.4f / hue[0], 1.0f / hue[1], 1.15f / hue[2], g_set.waveFresnel },
 		{ tint[0], tint[1], tint[2], core::Location_WaterLevel() },
 		{ 1.0f + g_set.nightBrightness * night, 1.0f + g_set.nightReflections * night, night, g_set.reflectionStrength },

@@ -67,8 +67,6 @@ struct WaterSettings
 	float saturation;   // of the water's colour (0 = grey, 1 = the game's, up to 4)
 	float brightness;   // of the water's colour (0.01-4, 1 = the game's)
 	float ssr;          // screen-space reflections over the game's planar one: 0 = off, else strength (0..1)
-	bool distortionFades; // false: the waves' bend never fades with distance
-	float distortionFade; // metres: the waves' bend of refraction and reflections fades to none by here (when distortionFades)
 	float reflectionStrength; // the reflection's share (Fresnel) times this (0-2)
 	float waveFresnel;    // 0: the Fresnel of the calm surface everywhere; 1: of each wave's slope (patches at grazing angles)
 	// waveFresnel is the value at 0 m; with waveFresnelCurve > 0 it changes to waveFresnelFar by

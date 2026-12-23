@@ -70,7 +70,7 @@ float4 c_Tiles REG(c200); // x, y: Relief's limits, at grazing views (squared) a
 float4 c_Rot REG(c201); // tile A2's rotation: cos, sin; swell weight; wave strength
 float4 c_Optics REG(c202); // 1 / clarity (m), refraction, reflection distortion, sun glints
 float4 c_Shore REG(c203); // edge softness (m), foam width (m), foam amount, debug view
-float4 c_Rough REG(c204); // base roughness^2, sun disc^2, max specular, 1 / distance the waves' bend has faded out by (m; 0: never fades)
+float4 c_Rough REG(c204); // base roughness^2, sun disc^2, max specular, unused
 float4 c_Absorb REG(c205); // extinction per metre per channel at clarity 1 (relative, follows the tint), wave Fresnel (0-1)
 float4 c_Tint REG(c206); // the water body's colour multipliers (1 = the game's; tint, saturation, brightness: water.cpp), the world's sea level (m; -1e5: unknown)
 float4 c_Night REG(c207); // night: the water's own light x, the reflection x, how much it's night (0-1); reflection strength
@@ -323,7 +323,6 @@ struct Surface
 	float2 px, uv;  // the pixel, and where it is on the screen (0-1)
 	float zWater;   // the mesh's view depth
 	float2 Ph;      // view -> uv: xy * Ph / -z + 0.5
-	float bendFade; // how much of the waves' bend is left at this distance
 };
 
 // The mesh, without its waves (SetRelief adds them).
@@ -366,10 +365,6 @@ Surface MeshAt(WaterIn i)
 	s.uv = (s.px + 0.5) * g_VPosToUV.xy;
 	s.zWater = -dot(g_WorldToView[2], float4(s.world, 1.0));
 	s.Ph = float2(0.5, -0.5) / abs(g_ReverseProjectionParams.xy);
-	// The waves' bend fades smoothly to none by the fade distance: far away a pixel covers many waves,
-	// and the few slopes it lands on change every frame, so the bend flickers. Off (c_Rough.w 0): no fade.
-	s.bendFade = saturate(1.0 - s.dist * c_Rough.w);
-	s.bendFade *= s.bendFade;
 	s.d = 0;
 	s.w = (Slope)0;
 	return s;
@@ -556,7 +551,7 @@ float4 Reflections(Surface s)
 	// The reflected view ray through the waves (as bent as the planar reflection's distortion
 	// setting bends that one), in world space then view space. Rays turned down into the water by
 	// steep waves at grazing angles fade out: they'd find the bottom, not a reflection.
-	float3 Ns = normalize(s.Ng + float3(-s.w.s * (c_Optics.z * s.bendFade), 0));
+	float3 Ns = normalize(s.Ng + float3(-s.w.s * c_Optics.z, 0));
 	float3 R = reflect(-s.V, Ns);
 	// From where the view ray meets the sea level, like the waves: the same on both meshes. But
 	// never further than the mesh: water above the sea level (a canal a metre up) would start the
@@ -625,7 +620,7 @@ float4 Water(WaterIn i, bool shadowed)
 	// (From the waves' surface. Where that is behind what's there, a wall or a step stands out of the water:
 	// no depth, and none of the water's colour below.)
 	float depthV = max(zBottom - zWater, 0.0) * toRay * cosD;
-	float2 refrOffset = tiltScreen * c_Optics.y * s.bendFade * min(depthV, 3.0) / max(zWater, 0.5);
+	float2 refrOffset = tiltScreen * c_Optics.y * min(depthV, 3.0) / max(zWater, 0.5);
 	float2 uvR = uv + clamp(refrOffset, -0.08, 0.08);
 	float zR = SceneViewZ(uvR);
 	float4 lightR = BedLight(uvR);
@@ -668,9 +663,7 @@ float4 Water(WaterIn i, bool shadowed)
 	float3 under = refr * T + body * (1.0 - T);
 
 	// Reflection: the game's planar reflection, bent by the waves; tinted by the material.
-	// The waves' bend fades out far away (from about 100 m, half by 200 m): there a pixel covers many
-	// waves, and the few slopes it lands on change every frame, so the bend flickers.
-	float2 uvRefl = uv + clamp(tiltScreen * c_Optics.z * s.bendFade / max(zWater * 0.25, 1.0), -0.06, 0.06);
+	float2 uvRefl = uv + clamp(tiltScreen * c_Optics.z / max(zWater * 0.25, 1.0), -0.06, 0.06);
 	float3 refl = tex2D(s_Reflection, uvRefl).rgb;
 	// Over it the screen-space one, which the pre-pass made for this very pixel (point sampled).
 #ifdef WATER_ONE_PASS

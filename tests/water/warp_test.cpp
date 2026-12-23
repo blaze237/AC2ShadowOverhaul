@@ -938,7 +938,6 @@ struct Settings
 	float ssr = 0;        // > 0: screen-space reflections at that strength
 	bool ssrEven = false; // ... with its steps the same for every pixel (WATER_SSR_EVEN)
 	float frameOffset = 0; // c_Frame.x: the SSR noise's per-frame offset (water.cpp: core::Scene_NoiseOffset)
-	float fade = 300;     // the distortion fade distance (m)
 	float waveFresnel = 1; // the reference below is physical
 	float reflStrength = 1;
 	bool onePass = false; // PS_Water makes the reflections itself (WATER_ONE_PASS)
@@ -1142,7 +1141,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	Set4(p, "c_Rot", cosf(a), sinf(a), ws ? (float)atof(ws) : kSwellWeight, s.strength);
 	Set4(p, "c_Optics", 1.0f / s.clarity, s.refraction, s.reflDistort, s.glints);
 	Set4(p, "c_Shore", 0.12f, 0.35f, s.foam, (float)s.debug);
-	Set4(p, "c_Rough", 0.0004f, 0.0003f, 40.0f, 1.0f / s.fade);
+	Set4(p, "c_Rough", 0.0004f, 0.0003f, 40.0f, 0.0f);
 	// As water.cpp's Swap: the absorption divided by the tint's hue (the tint over its mean).
 	const float tintMean = (s.tint[0] + s.tint[1] + s.tint[2]) / 3.0f;
 	float hue[3];
