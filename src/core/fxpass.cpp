@@ -2,6 +2,7 @@
 #include "core/fxpass.h"
 #include "core/scene.h"
 #include "common.h"
+#include <string.h>
 
 namespace core
 {
@@ -9,6 +10,69 @@ namespace core
 static DeviceFns g_fns;
 void SetDeviceFns(const DeviceFns& fns) { g_fns = fns; }
 const DeviceFns& Orig() { return g_fns; }
+
+// ---- Recording state blocks ----------------------------------------------------------------------
+
+KeepHooks::KeepHooks(IDirect3DDevice9* dev) : m_dev(dev), m_unlock(g_fns.LockHooks ? g_fns.UnlockHooks : nullptr)
+{
+	if (g_fns.LockHooks)
+		g_fns.LockHooks();
+	m_vt = *(void***)dev;
+	memcpy(m_slots, m_vt, sizeof(m_slots));
+}
+
+KeepHooks::~KeepHooks()
+{
+	// (Another vtable altogether is left to the watchdog.)
+	if (*(void***)m_dev == m_vt)
+	{
+		int failed = 0;
+		for (int i = 0; i < kSlots; i++)
+			if (m_vt[i] != m_slots[i] && !WriteMemory((uintptr_t)&m_vt[i], &m_slots[i], sizeof(void*)))
+				failed++;
+		if (failed)
+			LogWarn("Device hooks: %d methods could not be put back after recording a state block.", failed);
+	}
+	if (m_unlock)
+		m_unlock();
+}
+
+StateRecorder::StateRecorder(IDirect3DDevice9* dev) : m_keep(dev), m_dev(dev), m_begun(dev->BeginStateBlock()), m_open(SUCCEEDED(m_begun)) {}
+
+StateRecorder::~StateRecorder()
+{
+	IDirect3DStateBlock9* block = nullptr;
+	if (m_open && SUCCEEDED(End(&block)) && block)
+		block->Release();
+}
+
+HRESULT StateRecorder::End(IDirect3DStateBlock9** block)
+{
+	m_open = false;
+	const HRESULT hr = m_dev->EndStateBlock(block);
+	return SUCCEEDED(hr) && !*block ? E_FAIL : hr;
+}
+
+// The runtime's recording method where BeginStateBlock put one in the vtable; else what is there may be
+// our hook, so the original below it.
+template <class Fn> Fn StateRecorder::Method(int slot, Fn orig) const
+{
+	void* now = (*(void***)m_dev)[slot];
+	return now != m_keep.Before(slot) ? (Fn)now : orig;
+}
+
+// IDirect3DDevice9's vtable slots (as in framedump.cpp, checked by tools/vtbl_check.c).
+enum { SLOT_SetViewport = 47, SLOT_SetTexture = 65, SLOT_SetSamplerState = 69, SLOT_SetVertexShader = 92, SLOT_SetVertexShaderConstantF = 94, SLOT_SetPixelShader = 107 };
+
+void StateRecorder::SetTexture(DWORD s, IDirect3DBaseTexture9* t) { Method(SLOT_SetTexture, g_fns.SetTexture)(m_dev, s, t); }
+void StateRecorder::SetSamplerState(DWORD s, D3DSAMPLERSTATETYPE t, DWORD v) { Method(SLOT_SetSamplerState, g_fns.SetSamplerState)(m_dev, s, t, v); }
+void StateRecorder::SetVertexShader(IDirect3DVertexShader9* vs) { Method(SLOT_SetVertexShader, g_fns.SetVertexShader)(m_dev, vs); }
+void StateRecorder::SetPixelShader(IDirect3DPixelShader9* ps) { Method(SLOT_SetPixelShader, g_fns.SetPixelShader)(m_dev, ps); }
+void StateRecorder::SetVertexShaderConstantF(UINT r, const float* c, UINT n)
+{
+	Method(SLOT_SetVertexShaderConstantF, g_fns.SetVertexShaderConstantF)(m_dev, r, c, n);
+}
+void StateRecorder::SetViewport(const D3DVIEWPORT9* vp) { Method(SLOT_SetViewport, g_fns.SetViewport)(m_dev, vp); }
 
 // ---- PassState -----------------------------------------------------------------------------------
 
@@ -27,47 +91,48 @@ HRESULT PassState::Create(IDirect3DDevice9* dev, const PassStateDesc& desc)
 {
 	Release();
 	// Recording: the Set calls between BeginStateBlock and EndStateBlock go into the block, not to the
-	// device, so the values don't matter (each Save captures the current ones). The hooked functions
-	// are called below the hooks. A full block is captured around it all the same and applied after,
+	// device, so the values don't matter (each Save captures the current ones). A full block is captured around it all the same and applied after,
 	// so a wrapper (an overlay, a d3d9 proxy) that got recording wrong couldn't leave the game's state
 	// changed: this runs only when the effect makes its resources.
 	IDirect3DStateBlock9* guard = nullptr;
 	if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &guard)))
 		guard = nullptr;
-	HRESULT hr = dev->BeginStateBlock();
-	if (SUCCEEDED(hr))
+	HRESULT hr;
 	{
-		static const float zero[224][4] = {}; // as many as there are pixel shader constants
-		for (const auto& r : kPassRenderStates)
-			dev->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
-		for (D3DRENDERSTATETYPE r : kBlendStates)
-			dev->SetRenderState(r, 0);
-		for (UINT i = 0; i < desc.renderStateCount; i++)
-			dev->SetRenderState(desc.renderStates[i], 0);
-		// Every sampler's texture (cheap, and the scene colour may be unbound from any of them).
-		for (DWORD s = 0; s < 16; s++)
-			g_fns.SetTexture(dev, s, nullptr);
-		for (DWORD s = D3DDMAPSAMPLER; s <= D3DVERTEXTEXTURESAMPLER3; s++)
-			g_fns.SetTexture(dev, s, nullptr);
-		// Every sampler state of the samplers the passes set (D3DSAMP_DMAPOFFSET is the displacement
-		// map's only).
-		for (DWORD s = 0; s < desc.samplers && s < 16; s++)
-			for (DWORD t = D3DSAMP_ADDRESSU; t <= D3DSAMP_ELEMENTINDEX; t++)
-				g_fns.SetSamplerState(dev, s, (D3DSAMPLERSTATETYPE)t, 0);
-		g_fns.SetVertexShader(dev, nullptr);
-		g_fns.SetPixelShader(dev, nullptr);
-		g_fns.SetVertexShaderConstantF(dev, kJitterRegister, zero[0], 1);
-		if (desc.psConstants)
-			dev->SetPixelShaderConstantF(0, zero[0], desc.psConstants < 224 ? desc.psConstants : 224);
-		// Every SetRenderTarget(0) resets these two to the whole target (even the target already bound),
-		// so Restore applies the block after the targets.
-		D3DVIEWPORT9 vp = { 0, 0, 1, 1, 0.0f, 1.0f };
-		g_fns.SetViewport(dev, &vp);
-		const RECT scissor = { 0, 0, 1, 1 };
-		dev->SetScissorRect(&scissor);
-		hr = dev->EndStateBlock(&m_block);
-		if (SUCCEEDED(hr) && !m_block)
-			hr = E_FAIL;
+		StateRecorder rec(dev);
+		hr = rec.Begun();
+		if (SUCCEEDED(hr))
+		{
+			static const float zero[224][4] = {}; // as many as there are pixel shader constants
+			for (const auto& r : kPassRenderStates)
+				dev->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
+			for (D3DRENDERSTATETYPE r : kBlendStates)
+				dev->SetRenderState(r, 0);
+			for (UINT i = 0; i < desc.renderStateCount; i++)
+				dev->SetRenderState(desc.renderStates[i], 0);
+			// Every sampler's texture (cheap, and the scene colour may be unbound from any of them).
+			for (DWORD s = 0; s < 16; s++)
+				rec.SetTexture(s, nullptr);
+			for (DWORD s = D3DDMAPSAMPLER; s <= D3DVERTEXTEXTURESAMPLER3; s++)
+				rec.SetTexture(s, nullptr);
+			// Every sampler state of the samplers the passes set (D3DSAMP_DMAPOFFSET is the displacement
+			// map's only).
+			for (DWORD s = 0; s < desc.samplers && s < 16; s++)
+				for (DWORD t = D3DSAMP_ADDRESSU; t <= D3DSAMP_ELEMENTINDEX; t++)
+					rec.SetSamplerState(s, (D3DSAMPLERSTATETYPE)t, 0);
+			rec.SetVertexShader(nullptr);
+			rec.SetPixelShader(nullptr);
+			rec.SetVertexShaderConstantF(kJitterRegister, zero[0], 1);
+			if (desc.psConstants)
+				dev->SetPixelShaderConstantF(0, zero[0], desc.psConstants < 224 ? desc.psConstants : 224);
+			// Every SetRenderTarget(0) resets these two to the whole target (even the target already bound),
+			// so Restore applies the block after the targets.
+			D3DVIEWPORT9 vp = { 0, 0, 1, 1, 0.0f, 1.0f };
+			rec.SetViewport(&vp);
+			const RECT scissor = { 0, 0, 1, 1 };
+			dev->SetScissorRect(&scissor);
+			hr = rec.End(&m_block);
+		}
 	}
 	if (guard)
 	{

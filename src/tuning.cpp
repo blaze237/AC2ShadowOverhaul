@@ -1,8 +1,7 @@
 // In-game menu: live tuning of the shadow settings, ambient occlusion and contact shadows.
 //
-// Opened from the main menu ([Menu] MainMenuKey, default F1); [Menu] StartVisible opens it at
-// start. Left / Right change the selected setting: scales by 0.5, whole-number settings by 1,
-// on/off settings switch. The keys, drawing and saving are the shared menu engine's (core/menu.h).
+// Opened from the main menu ([Menu] MainMenuKey, default F1). Left / Right change the
+// selected setting: scales by 0.5, whole-number settings by 1, on/off settings switch. The keys, drawing and saving are the shared menu engine's (core/menu.h).
 
 #include "common.h"
 #include "softshadows.h"
@@ -39,25 +38,26 @@ enum
 	ITEM_FRAME_DUMP, // writes a frame dump ([Debug] FrameDump=1 only); not a setting
 	ITEM_COUNT
 };
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Shadow distance", "Shadows", "ShadowDistanceScale", true },
-	{ "Cascade splits", "Shadows", "ShadowCascadeSplitScale", true },
-	{ "Caster distance", "Shadows", "ShadowCasterDistanceScale", true },
+	{ "Cascade splits", "Shadows", "ShadowCascadeSplitScale", true, true },
+	{ "Caster distance", "Shadows", "ShadowCasterDistanceScale", true, true },
 	{ "Detail draw distance", "Shadows", "DetailDrawDistanceScale", true },
 	{ "Soft shadow width", "SoftShadows", "FilterWidth", true },
 	{ "Ambient occlusion", "AmbientOcclusion", "DebugView", true }, // StartEnabled too (AfterSave)
-	{ "AO radius", "AmbientOcclusion", "Radius", true },
+	{ "AO radius", "AmbientOcclusion", "Radius", true, true },
 	{ "AO strength", "AmbientOcclusion", "Strength", true },
 	{ "Contact shadows", "ContactShadows", "StartEnabled", true },
-	{ "Contact shadow length", "ContactShadows", "Length", true },
-	{ "Contact shadow strength", "ContactShadows", "Strength", true },
-	{ "Shading normals", "AmbientOcclusion", "ShadingNormals", true },
-	{ "Contact hardening", "SoftShadows", "ContactHardening", true },
-	{ "Hardening penumbra", "SoftShadows", "PenumbraScale", true },
-	{ "Hardening min width", "SoftShadows", "MinWidth", true },
-	{ "Hardening max width", "SoftShadows", "MaxWidth", true },
-	{ "Precise far depth", "DepthBuffer", "StartEnabled", true },
-	{ "All shadow effects", nullptr, nullptr, true },
+	{ "Contact shadow length", "ContactShadows", "Length", true, true },
+	{ "Contact shadow strength", "ContactShadows", "Strength", true, true },
+	{ "Shading normals", "AmbientOcclusion", "ShadingNormals", true, true },
+	{ "Contact hardening", "SoftShadows", "ContactHardening", true, true },
+	{ "Hardening penumbra", "SoftShadows", "PenumbraScale", true, true },
+	{ "Hardening min width", "SoftShadows", "MinWidth", true, true },
+	{ "Hardening max width", "SoftShadows", "MaxWidth", true, true },
+	{ "Precise far depth", "DepthBuffer", "StartEnabled", true, true },
+	{ "All shadow effects", nullptr, nullptr, true, true },
 	{ "Frame dump", nullptr, nullptr, false },
 };
 const core::MenuDef kDef = { core::MENU_SHADOWS, "AC2 Shadow Overhaul - Shadows & AO", "Shadow menu", "Shadows & AO settings", kItems, ITEM_COUNT,
@@ -129,6 +129,8 @@ public:
 protected:
 	// The frame dump entry only when [Debug] FrameDump=1.
 	int Count() const override { return FrameDump_Available() ? ITEM_COUNT : ITEM_COUNT - 1; }
+
+	bool ListedInSimple(int item) const override { return item == ITEM_ALL_ON && !g_allOn; } // off: so it can be switched back on
 
 	void IniValue(int item, char* buf, size_t n) override
 	{
@@ -290,7 +292,8 @@ protected:
 			if (!AO_Configured())
 				return false;
 			int mode = AoMode() + dir;
-			mode = mode < 0 ? 0 : mode > 5 ? 5 : mode;
+			const int last = core::Menu_Advanced() ? 5 : 1; // the debug views: advanced mode only
+			mode = mode < 0 ? 0 : mode > last ? last : mode;
 			AO_SetOn(mode >= 1);
 			AO_SetView(mode >= 2 ? mode - 1 : 0);
 			return true;

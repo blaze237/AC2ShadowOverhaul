@@ -230,7 +230,10 @@ int main()
 
 	// Closed: the game sees every key. Open: not the menus' (Enter included), still the others.
 	const struct { int vk; BYTE dik; const char* name; } keys[] = { { VK_UP, DIK_UP, "Up" }, { VK_RETURN, DIK_RETURN, "Enter" },
-		{ VK_RETURN, DIK_NUMPADENTER, "numpad Enter" }, { '0', DIK_0, "0" }, { '7', DIK_7, "7" }, { VK_NUMPAD0, DIK_NUMPAD0, "numpad 0" } };
+		{ VK_RETURN, DIK_NUMPADENTER, "numpad Enter" }, { '0', DIK_0, "0" }, { '7', DIK_7, "7" }, { VK_NUMPAD0, DIK_NUMPAD0, "numpad 0" },
+		{ VK_OEM_PLUS, DIK_EQUALS, "+" }, { VK_ADD, DIK_ADD, "numpad +" },
+		{ VK_OEM_MINUS, DIK_MINUS, "-" }, { VK_SUBTRACT, DIK_SUBTRACT, "numpad -" }, { VK_DELETE, DIK_DELETE, "Del" },
+		{ VK_DELETE, DIK_DECIMAL, "numpad Del" } };
 	for (int open = 0; open < 2; open++)
 	{
 		for (const auto& k : keys)

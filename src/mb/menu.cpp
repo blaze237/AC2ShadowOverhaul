@@ -27,17 +27,18 @@ enum
 namespace
 {
 
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Motion blur", "MotionBlur", "StartEnabled", true },
 	{ "Strength", "MotionBlur", "Strength", true },
-	{ "Shutter (blur length)", "MotionBlur", "Shutter", true },
-	{ "Longest blur (px at 1080p)", "MotionBlur", "MaxBlur", true },
-	{ "Samples", "MotionBlur", "Samples", true },
-	{ "Near fade: no blur within", "MotionBlur", "NearFadeStart", true },
-	{ "Near fade: full blur beyond", "MotionBlur", "NearFadeEnd", true },
-	{ "Horseback fade: no blur within", "MotionBlur", "HorseNearFadeStart", true },
-	{ "Horseback fade: full blur beyond", "MotionBlur", "HorseNearFadeEnd", true },
-	{ "Debug view", "MotionBlur", "DebugView", true },
+	{ "Shutter (blur length)", "MotionBlur", "Shutter", true, true },
+	{ "Longest blur (px at 1080p)", "MotionBlur", "MaxBlur", true, true },
+	{ "Samples", "MotionBlur", "Samples", true, true },
+	{ "Near fade: no blur within", "MotionBlur", "NearFadeStart", true, true },
+	{ "Near fade: full blur beyond", "MotionBlur", "NearFadeEnd", true, true },
+	{ "Horseback fade: no blur within", "MotionBlur", "HorseNearFadeStart", true, true },
+	{ "Horseback fade: full blur beyond", "MotionBlur", "HorseNearFadeEnd", true, true },
+	{ "Debug view", "MotionBlur", "DebugView", true, true },
 };
 // Saves aren't logged (each change is).
 const core::MenuDef kDef = { core::MENU_MOTIONBLUR, "AC2 Shadow Overhaul - Motion blur", "Motion blur menu", "Motion blur settings", kItems,
@@ -66,6 +67,8 @@ public:
 	MbMenu() : Menu(kDef) {}
 
 protected:
+	bool ListedInSimple(int item) const override { return item == ITEM_DEBUG && Mb_GetSettings().debugView != 0; } // on: so it can be switched off
+
 	void Format(int item, char* buf, size_t n) override
 	{
 		MbSettings s = Mb_GetSettings();

@@ -15,13 +15,15 @@ namespace core
 static bool g_configured = false; // [DepthBuffer] Enabled: the vertex shaders are rewritten for it
 static bool g_on = false;         // the menu's switch
 static const char* g_blocked = "no device yet"; // why it can't run (null: it can)
-static D3DFORMAT g_format = D3DFMT_UNKNOWN;
+static D3DFORMAT g_format = D3DFMT_UNKNOWN; // the best the device has
 
 static IDirect3DSurface9* g_backBuffer = nullptr; // not referenced
 static IDirect3DSurface9* g_autoDepth = nullptr;  // not referenced
 
 static IDirect3DSurface9* g_ours = nullptr;   // our depth buffer
 static UINT g_oursW = 0, g_oursH = 0;
+static D3DFORMAT g_oursFormat = D3DFMT_UNKNOWN; // g_format, or D24S8 when that couldn't be made
+static CreateRetry g_retry("Reversed depth buffer"); // it couldn't be made: later
 static IDirect3DSurface9* g_target = nullptr; // the game's depth surface ours stands in for, this frame (not referenced)
 static IDirect3DSurface9* g_gameDs = nullptr; // what the game has bound (not referenced)
 static IDirect3DSurface9* g_seen = nullptr;   // bound at this frame's main pass
@@ -53,7 +55,9 @@ const char* ReverseZ_Status()
 		return "OFF (game's)";
 	if (g_blocked)
 		return "n/a (see the log)";
-	return !g_target ? "ON (waiting for a scene)" : g_format == D3DFMT_D24FS8 ? "ON (reversed, float)" : "ON (reversed, 24-bit)";
+	if (g_retry.Waiting())
+		return "ON (no memory, retrying)";
+	return !g_target ? "ON (waiting for a scene)" : g_oursFormat == D3DFMT_D24FS8 ? "ON (reversed, float)" : "ON (reversed, 24-bit)";
 }
 
 // It can't go on (for this session): the game's own depth buffer from the next frame.
@@ -73,6 +77,7 @@ void ReverseZ_OnDeviceCreated(IDirect3D9* d3d, UINT adapter, IDirect3DDevice9* d
 		return;
 	g_blocked = blocked;
 	g_logged = false;
+	g_retry.Reset();
 	if (blocked)
 	{
 		LogInfo("Reversed depth buffer: not available, %s.", blocked);
@@ -212,7 +217,11 @@ void ReverseZ_OnDeviceReady(IDirect3DSurface9* backBuffer, IDirect3DSurface9* au
 	g_gameValueRead = true;
 }
 
-void ReverseZ_OnLostDevice() { Forget(); }
+void ReverseZ_OnLostDevice()
+{
+	Forget();
+	g_retry.Reset(); // the Reset frees video memory: try again at once
+}
 
 void ReverseZ_OnDeviceDestroyed()
 {
@@ -290,20 +299,26 @@ void ReverseZ_BeforePresent(IDirect3DDevice9* dev)
 	{
 		if (g_ours && (g_oursW != d.Width || g_oursH != d.Height))
 			ReleaseObject(g_ours);
-		if (!g_ours)
+		if (!g_ours && g_retry.Due())
 		{
-			HRESULT hr = dev->CreateDepthStencilSurface(d.Width, d.Height, g_format, D3DMULTISAMPLE_NONE, 0, FALSE, &g_ours, nullptr);
-			if (FAILED(hr) && g_format == D3DFMT_D24FS8)
+			g_oursFormat = g_format;
+			HRESULT hr = dev->CreateDepthStencilSurface(d.Width, d.Height, g_oursFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &g_ours, nullptr);
+			if (FAILED(hr) && g_oursFormat == D3DFMT_D24FS8)
 			{
-				LogWarn("Reversed depth buffer: could not make a %ux%u D24FS8 surface (0x%08lX); trying D24S8.", d.Width, d.Height, hr);
-				g_format = D3DFMT_D24S8;
-				hr = dev->CreateDepthStencilSurface(d.Width, d.Height, g_format, D3DMULTISAMPLE_NONE, 0, FALSE, &g_ours, nullptr);
+				// For this surface only: the next one (after a Reset or a new size) tries D24FS8 again.
+				const HRESULT first = hr;
+				g_oursFormat = D3DFMT_D24S8;
+				hr = dev->CreateDepthStencilSurface(d.Width, d.Height, g_oursFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &g_ours, nullptr);
+				if (SUCCEEDED(hr))
+					LogWarn("Reversed depth buffer: could not make a %ux%u D24FS8 surface (0x%08lX); using D24S8.", d.Width, d.Height, first);
 			}
-			if (FAILED(hr))
+			if (FAILED(hr) || !g_ours)
 			{
-				g_ours = nullptr;
-				Block("the depth surface could not be made");
+				g_ours = nullptr; // the game's own depth buffer until a later attempt works
+				g_retry.Failed("could not create its depth surface", FAILED(hr) ? hr : E_FAIL);
 			}
+			else
+				g_retry.Succeeded();
 			g_oursW = d.Width;
 			g_oursH = d.Height;
 		}
@@ -323,7 +338,7 @@ void ReverseZ_BeforePresent(IDirect3DDevice9* dev)
 			{
 				g_logged = true;
 				LogInfo("Reversed depth buffer: the main scene is drawn into a %ux%u %s buffer (near %.3f m, far %.0f m).", d.Width, d.Height,
-					g_format == D3DFMT_D24FS8 ? "D24FS8" : "D24S8", cam.nearZ, cam.farZ);
+					g_oursFormat == D3DFMT_D24FS8 ? "D24FS8" : "D24S8", cam.nearZ, cam.farZ);
 			}
 		}
 	}
@@ -380,6 +395,8 @@ static void ForgetProbe()
 // Between frames.
 static void ProbeFrame(IDirect3DDevice9* dev, bool running)
 {
+	if (!LogEnabled())
+		return; // it only writes to the log, and waits for the GPU to do it
 	if (g_probing)
 	{
 		g_probing = false;
@@ -450,7 +467,7 @@ static void ProbeBegin(IDirect3DDevice9* dev, bool sky)
 		"%s draw %d: %s, test %lu write %lu func %lu (game's %lu), c254 (%.7g, %.7g, %.7g), viewport %.7g..%.7g (game's %.7g..%.7g), bias %g (game's %g), "
 		"c2 (%g %g %g %g) c3 (%g %g %g %g)",
 		kProbeNames[k], g_probeSeen[k] - 1, ds == g_ours ? "our buffer" : "ANOTHER BUFFER", test, write, func, g_restore.func ? g_restore.funcWas : func, c[0], c[1],
-		c[2], vp.MinZ, vp.MaxZ, S.viewport.MinZ, S.viewport.MaxZ, bias, g_restore.bias ? *(const float*)&g_restore.biasWas : bias, m[0][0], m[0][1], m[0][2],
+		c[2], vp.MinZ, vp.MaxZ, g_restore.viewport ? g_restore.viewportWas.MinZ : vp.MinZ, g_restore.viewport ? g_restore.viewportWas.MaxZ : vp.MaxZ, bias, g_restore.bias ? *(const float*)&g_restore.biasWas : bias, m[0][0], m[0][1], m[0][2],
 		m[0][3], m[1][0], m[1][1], m[1][2], m[1][3]);
 	if (ds)
 		ds->Release();
@@ -526,7 +543,11 @@ void ReverseZ_BeforeDraw(IDirect3DDevice9* dev)
 	// everything) must not become 0..0: Direct3D widens an empty range to 0.001, silently, which at 1..1
 	// makes no difference but at 0 is everything beyond 100 m. So a flat range's depth comes from the
 	// vertex shader, over an ordinary range.
-	const D3DVIEWPORT9& vp = Scene().viewport;
+	// The device's own viewport, not the tracked one: a state block the game applies can change it
+	// without a SetViewport.
+	D3DVIEWPORT9 vp;
+	if (FAILED(dev->GetViewport(&vp)))
+		vp = Scene().viewport;
 	const bool flat = vp.MaxZ - vp.MinZ < 0.002f || IsSkyViewport(vp);
 	if (flat || vp.MinZ > 0)
 	{

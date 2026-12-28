@@ -111,6 +111,7 @@ int Location_Current()
 	if (!world)
 	{
 		g_waterLevel = -1e5f;
+		g_lastWorld = 0; // read again at once, even if the world comes back at the same address
 		return g_loc; // loading: keep the last place's settings (no water is drawn meanwhile)
 	}
 	// Again when the world changes, and twice a second (its links may resolve after it loads).

@@ -10,15 +10,28 @@ namespace core
 {
 
 static const GUID kGUID_SysKeyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
-// Arrows, Enter (opens a menu) and the number keys, top row and numpad (select items, 0 = Back), with
-// the virtual keys the menus know them by. With Num Lock off the numpad's 2 4 6 8 are the arrows.
+// Arrows, Enter (opens a menu), the number keys, top row and numpad (select items, 0 = Back), Del (simple /
+// advanced), + and - (turn the page; =+ and -_ on a UK or US keyboard, and the numpad's), with the virtual keys the menus
+// know them by. Where + and - are depends on the keyboard's layout: DikOf looks them up. With Num Lock off the numpad's 2 4 6 8 are the arrows and its . is Del.
 struct MenuDik { BYTE dik, vk, vkNumLockOff; };
 static const MenuDik kMenuDik[] = {
 	{ DIK_UP, VK_UP }, { DIK_DOWN, VK_DOWN }, { DIK_LEFT, VK_LEFT }, { DIK_RIGHT, VK_RIGHT }, { DIK_RETURN, VK_RETURN }, { DIK_NUMPADENTER, VK_RETURN },
 	{ DIK_1, '1' }, { DIK_2, '2' }, { DIK_3, '3' }, { DIK_4, '4' }, { DIK_5, '5' }, { DIK_6, '6' }, { DIK_7, '7' }, { DIK_8, '8' }, { DIK_9, '9' },
 	{ DIK_0, '0' }, { DIK_NUMPAD1, VK_NUMPAD1 }, { DIK_NUMPAD2, VK_NUMPAD2, VK_DOWN }, { DIK_NUMPAD3, VK_NUMPAD3 },
 	{ DIK_NUMPAD4, VK_NUMPAD4, VK_LEFT }, { DIK_NUMPAD5, VK_NUMPAD5 }, { DIK_NUMPAD6, VK_NUMPAD6, VK_RIGHT }, { DIK_NUMPAD7, VK_NUMPAD7 },
-	{ DIK_NUMPAD8, VK_NUMPAD8, VK_UP }, { DIK_NUMPAD9, VK_NUMPAD9 }, { DIK_NUMPAD0, VK_NUMPAD0 } };
+	{ DIK_NUMPAD8, VK_NUMPAD8, VK_UP }, { DIK_NUMPAD9, VK_NUMPAD9 }, { DIK_NUMPAD0, VK_NUMPAD0 },
+	{ DIK_DELETE, VK_DELETE }, { DIK_DECIMAL, VK_DELETE }, { DIK_EQUALS, VK_OEM_PLUS }, { DIK_ADD, VK_ADD }, { DIK_MINUS, VK_OEM_MINUS },
+	{ DIK_SUBTRACT, VK_SUBTRACT } };
+
+// The key's DirectInput code. The menus read + and - by virtual key, which the layout puts on different
+// keys (German has + on DIK_RBRACKET); DirectInput's codes are the scan codes. 0: the layout has no such key.
+static BYTE DikOf(const MenuDik& k)
+{
+	if (k.vk != VK_OEM_PLUS && k.vk != VK_OEM_MINUS)
+		return k.dik;
+	const UINT scan = MapVirtualKeyA(k.vk, MAPVK_VK_TO_VSC);
+	return scan < 0x80 ? (BYTE)scan : 0;
+}
 
 // `hidden` is MenuHiddenKeys() from before the keys were read: read afterwards, a key let go in
 // between would be hidden no more, but still down in what was read.
@@ -27,7 +40,7 @@ static bool IsHidden(const MenuDik& k, unsigned hidden) { return (hidden & (Menu
 static bool IsHiddenDik(DWORD ofs, unsigned hidden)
 {
 	for (const MenuDik& k : kMenuDik)
-		if (ofs == k.dik)
+		if (ofs != 0 && ofs == DikOf(k))
 			return IsHidden(k, hidden);
 	return false;
 }
@@ -91,7 +104,7 @@ template <int N> static HRESULT __stdcall h_GetDeviceState(IDirectInputDevice8A*
 	if (SUCCEEDED(hr) && data && d == g_keyboard && size >= 256 && hidden)
 		for (const MenuDik& k : kMenuDik)
 			if (IsHidden(k, hidden))
-				((BYTE*)data)[k.dik] = 0;
+				((BYTE*)data)[DikOf(k)] = 0; // (0 is no key)
 	return hr;
 }
 
@@ -133,7 +146,7 @@ template <int N> static HRESULT __stdcall h_CreateDevice(IDirectInput8A* di, REF
 		const bool state = HookSlot("GetDeviceState", &vt[9], kGetDeviceStateHooks, g_getDeviceState); // IDirectInputDevice8's slots
 		const bool data = HookSlot("GetDeviceData", &vt[10], kGetDeviceDataHooks, g_getDeviceData);
 		if (state && data)
-			LogInfo("Menus: the game's DirectInput keyboard found; arrow, Enter and number keys go to the menus only while one is open.");
+			LogInfo("Menus: the game's DirectInput keyboard found; the menus' keys go to the menus only while one is open.");
 		else
 			LogWarn("Menus: the game's DirectInput keyboard is not fully hooked; it may see the menus' keys while one is open.");
 	}
@@ -169,7 +182,7 @@ void InputBlock_Init()
 	o_DirectInput8Create = (PFN_DirectInput8Create)PatchImport(NULL, "dinput8.dll", "DirectInput8Create", (void*)h_DirectInput8Create);
 	o_GetAsyncKeyState = (PFN_GetAsyncKeyState)PatchImport(NULL, "user32.dll", "GetAsyncKeyState", (void*)h_GetAsyncKeyState);
 	if (!o_DirectInput8Create)
-		LogWarn("Menus: the game's DirectInput8Create import wasn't found; the arrow and number keys reach the game while a menu is open.");
+		LogWarn("Menus: the game's DirectInput8Create import wasn't found; the menus' keys reach the game while a menu is open.");
 	if (!o_GetAsyncKeyState)
 		o_GetAsyncKeyState = GetAsyncKeyState;
 }
