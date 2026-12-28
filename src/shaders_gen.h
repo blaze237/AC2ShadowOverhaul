@@ -1,4 +1,5 @@
 // Generated from src/shaders/ao.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: 28BEC9F0417128D0 (checked by build.sh)
 #pragma once
 #include <windows.h>
 

@@ -181,11 +181,27 @@ if ! (cd .. && sh build.sh "$TCARG" >/dev/null); then
 	echo "build.sh failed"
 	exit 1
 fi
+# build.sh has checked the headers; here that the check fails when it should (tools/gen_shaders.c).
+shader_check() {
+	../tools/check_shaders.exe --check watr >/dev/null && echo "a mistyped effect name passes" && return 1
+	mkdir -p stale/src/mb/shaders || return 1
+	cp ../src/mb/shaders_gen.h stale/src/mb/ && tr -d '\r' <../src/mb/shaders/motionblur.hlsl >stale/src/mb/shaders/motionblur.hlsl || return 1
+	(cd stale && ../../tools/check_shaders.exe --check mb) || { echo "an up to date header fails"; return 1; }
+	echo "// changed" >>stale/src/mb/shaders/motionblur.hlsl
+	(cd stale && ../../tools/check_shaders.exe --check mb >/dev/null) && echo "an out of date header passes" && return 1
+	rm -f stale/src/mb/shaders_gen.h
+	(cd stale && ../../tools/check_shaders.exe --check mb >/dev/null) && echo "a missing header passes" && return 1
+	echo "ok"
+}
 build "mock d3d9.dll" $CXX -O2 -w -fuse-ld=lld -static -shared -Wl,--kill-at -o mockd3d/d3d9.dll mockd3d/mock_d3d9.cpp || exit 1
 
 # ---- Shared core -----------------------------------------------------------------------------------
 
 suite_core() {
+	rm -rf stale
+	run "tools: out of date shaders are noticed" . -- shader_check
+	rm -rf stale
+
 	cd core
 	build "camera test" $CXX $SUB -o camera_test.exe camera_test.cpp ../../src/core/camera.cpp &&
 		run "core: camera / reprojection maths" . -- ./camera_test.exe

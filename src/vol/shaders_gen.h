@@ -1,4 +1,5 @@
 // Generated from src/vol/shaders/volumetrics.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: E7E335974AEA76C6 (checked by build.sh)
 #pragma once
 #include <windows.h>
 

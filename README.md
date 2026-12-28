@@ -306,7 +306,8 @@ have exported shaders (`re/shaders/dump`, `re/shaders/vs`), tests that run the s
 and TAA rewriters over real game shaders. After editing an effect's HLSL (`src/shaders/ao.hlsl`,
 `src/ssgi/shaders/ssgi.hlsl`, `src/vol/shaders/volumetrics.hlsl`, `src/taa/shaders/taa.hlsl`,
 `src/mb/shaders/motionblur.hlsl`, `src/water/shaders/water.hlsl`),
-regenerate its `shaders_gen.h` with `tools/gen_shaders.c` (instructions at its top). See the comments
+regenerate its `shaders_gen.h` with `tools/gen_shaders.c` (instructions at its top); `build.sh` stops if
+one is out of date. See the comments
 at the top of each file in `tests/` for the others. `tests/perf/gpu_bench.cpp` (not part of the suite)
 times two versions of the shaders against each other on the real GPU and compares their pictures; run it
 two or three times and take the last, as drivers keep optimising a new shader in the background.

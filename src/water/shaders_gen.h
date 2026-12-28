@@ -1,4 +1,5 @@
 // Generated from src/water/shaders/water.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: 0E5D9CFF7992351C (checked by build.sh)
 #pragma once
 #include <windows.h>
 

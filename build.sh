@@ -2,7 +2,8 @@
 # Builds dist/scripts/AC2ShadowOverhaul.asi with llvm-mingw (32-bit target).
 # Usage: ./build.sh [path-to-llvm-mingw/bin]   (or set LLVM_MINGW; falls back to the copy in
 # re/tools, then to whatever is on PATH)
-# After editing an effect's HLSL, regenerate its shaders_gen.h with tools/gen_shaders.c (see its top).
+# After editing an effect's HLSL, regenerate its shaders_gen.h with tools/gen_shaders.c (see its top):
+# the build stops if one is out of date.
 set -e
 cd "$(dirname "$0")"
 TC="${1:-$LLVM_MINGW}"
@@ -12,6 +13,12 @@ CXX="${TC}i686-w64-mingw32-clang++"
 CC="${TC}i686-w64-mingw32-clang"
 
 "$CC" -fsyntax-only tools/vtbl_check.c
+
+"$CC" -O1 -o tools/check_shaders.exe tools/gen_shaders.c
+if ! tools/check_shaders.exe --check; then
+	echo "Not built: regenerate the headers above (see the top of tools/gen_shaders.c)." >&2
+	exit 1
+fi
 
 SRC="src/main.cpp src/common.cpp src/shadows.cpp src/framedump.cpp src/crashlog.cpp src/softshadows.cpp src/tuning.cpp
 	src/ao.cpp src/litshader.cpp src/features.cpp

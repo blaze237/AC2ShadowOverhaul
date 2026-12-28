@@ -1,4 +1,5 @@
 // Generated from src/taa/shaders/taa.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: E65E589C69F2FF7C (checked by build.sh)
 #pragma once
 #include <windows.h>
 

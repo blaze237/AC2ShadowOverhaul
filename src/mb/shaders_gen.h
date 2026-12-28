@@ -1,4 +1,5 @@
 // Generated from src/mb/shaders/motionblur.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: 37D37F4510F6BE08 (checked by build.sh)
 #pragma once
 #include <windows.h>
 

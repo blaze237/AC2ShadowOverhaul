@@ -1,4 +1,5 @@
 // Generated from src/ssgi/shaders/ssgi.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: 8BC7E138EBA96449 (checked by build.sh)
 #pragma once
 #include <windows.h>
 

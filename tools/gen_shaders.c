@@ -10,7 +10,11 @@
    Run from the repo root after editing an HLSL file; name effects (core, ao, ssgi, vol, taa, mb, water) to do only those:
        x86_64-w64-mingw32-clang -O1 -o tools/gen_shaders.exe tools/gen_shaders.c && tools/gen_shaders.exe [core ao ssgi vol taa mb water]
    A header whose HLSL doesn't compile is deleted (restore it with git). The same compiler gives the
-   same bytecode, so an unchanged HLSL file regenerates the same arrays. */
+   same bytecode, so an unchanged HLSL file regenerates the same arrays.
+       tools/gen_shaders.exe --check [core ao ssgi vol taa mb water]
+   writes nothing: it fails if a header wasn't made from its HLSL file as it is now (build.sh runs it).
+   Each header has a hash of what it was made from for this, rather than the bytecode being compared:
+   another version of d3dcompiler_47.dll can give other bytecode for the same source. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,34 +141,93 @@ static const Effect kEffects[] = {
 static PFN_Compile g_compile;
 static PFN_Disasm g_disasm;
 
-/* Returns 0 on success; on a compile error the header is deleted. */
-static int Generate(const Effect* e)
+#define COMPILE_FLAGS (1u << 15) /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */
+
+/* The effect's HLSL, zero terminated (to be freed), or NULL. */
+static char* ReadSource(const Effect* e, long* size)
 {
 	FILE* in = fopen(e->hlsl, "rb");
 	if (!in)
-		return printf("cannot read %s (run from the repo root)\n", e->hlsl), 1;
+		return printf("cannot read %s (run from the repo root)\n", e->hlsl), NULL;
 	fseek(in, 0, SEEK_END);
-	long size = ftell(in);
+	*size = ftell(in);
 	fseek(in, 0, SEEK_SET);
-	char* src = (char*)malloc(size + 1);
-	if (!src || fread(src, 1, size, in) != (size_t)size)
-		return fclose(in), printf("cannot read %s\n", e->hlsl), 1;
-	src[size] = 0;
+	char* src = (char*)malloc(*size + 1);
+	if (!src || fread(src, 1, *size, in) != (size_t)*size)
+		return fclose(in), free(src), printf("cannot read %s\n", e->hlsl), NULL;
+	src[*size] = 0;
 	fclose(in);
+	return src;
+}
+
+/* FNV-1a, 64 bits. Without the carriage returns: git may check the same file out with or without. */
+static unsigned long long Hash(unsigned long long h, const char* s)
+{
+	for (; *s; s++)
+		if (*s != '\r')
+			h = (h ^ (unsigned char)*s) * 0x100000001B3ull;
+	return (h ^ 0xFF) * 0x100000001B3ull; /* where one string ends and the next begins */
+}
+
+/* The header's line with the hash of all it is made from: the source, and the table and flags above. */
+static void HashLine(const Effect* e, const char* src, char* line, size_t n)
+{
+	char flags[16];
+	snprintf(flags, sizeof(flags), "%u", COMPILE_FLAGS);
+	unsigned long long h = Hash(Hash(0xCBF29CE484222325ull, src), flags);
+	for (size_t s = 0; s < e->count; s++)
+		h = Hash(Hash(Hash(h, e->shaders[s].entry), e->shaders[s].profile), e->shaders[s].name);
+	snprintf(line, n, "// Source hash: %08lX%08lX (checked by build.sh)", (unsigned long)(h >> 32), (unsigned long)(h & 0xFFFFFFFFu));
+}
+
+/* Returns 0 if the header was made from the HLSL file as it is now. */
+static int Check(const Effect* e)
+{
+	long size;
+	char* src = ReadSource(e, &size);
+	if (!src)
+		return 1;
+	char want[96], line[256];
+	HashLine(e, src, want, sizeof(want));
+	free(src);
+	FILE* f = fopen(e->header, "r");
+	if (!f)
+		return printf("%s is missing: run tools/gen_shaders.exe %s\n", e->header, e->id), 1;
+	int same = 0;
+	for (int i = 0; i < 5 && !same && fgets(line, sizeof(line), f); i++) /* it is near the top */
+	{
+		line[strcspn(line, "\r\n")] = 0;
+		same = strcmp(line, want) == 0;
+	}
+	fclose(f);
+	if (!same)
+		printf("%s is out of date: %s (or its list in tools/gen_shaders.c) has changed since; run tools/gen_shaders.exe %s\n", e->header, e->hlsl,
+			e->id);
+	return !same;
+}
+
+/* Returns 0 on success; on a compile error the header is deleted. */
+static int Generate(const Effect* e)
+{
+	long size;
+	char* src = ReadSource(e, &size);
+	if (!src)
+		return 1;
+	char hash[96];
+	HashLine(e, src, hash, sizeof(hash));
 
 	FILE* f = fopen(e->header, "w");
 	if (!f)
 		return free(src), printf("cannot write %s\n", e->header), 1;
 	printf("== %s -> %s\n", e->hlsl, e->header);
-	fprintf(f, "// Generated from %s by tools/gen_shaders.c - do not edit.\n#pragma once\n#include <windows.h>\n", e->hlsl);
+	fprintf(f, "// Generated from %s by tools/gen_shaders.c - do not edit.\n%s\n#pragma once\n#include <windows.h>\n", e->hlsl, hash);
 	if (e->ns)
 		fprintf(f, "\nnamespace %s\n{\n", e->ns);
 	for (size_t s = 0; s < e->count; s++)
 	{
 		const Shader* sh = &e->shaders[s];
 		Blob *code = NULL, *err = NULL, *dis = NULL;
-		const UINT flags = 1u << 15; /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */
-		HRESULT hr = g_compile(src, size, e->hlsl, NULL, NULL, sh->entry, sh->profile, flags, 0, &code, &err);
+		HRESULT hr = g_compile(src, size, e->hlsl, NULL, NULL, sh->entry, sh->profile, COMPILE_FLAGS, 0, &code, &err);
 		if (FAILED(hr))
 		{
 			printf("%s: compile failed:\n%s\n", sh->entry, err ? (const char*)err->v->GetBufferPointer(err) : "?");
@@ -194,8 +257,41 @@ static int Generate(const Effect* e)
 	return 0;
 }
 
+/* Whether effect e was asked for: named in the arguments from `first` on, or none was. */
+static int Wanted(const Effect* e, int argc, char** argv, int first)
+{
+	for (int a = first; a < argc; a++)
+		if (strcmp(argv[a], e->id) == 0)
+			return 1;
+	return first >= argc;
+}
+
 int main(int argc, char** argv)
 {
+	const int check = argc > 1 && strcmp(argv[1], "--check") == 0;
+	const int first = check ? 2 : 1;
+	/* A mistyped name must not pass for a header that was written. */
+	for (int a = first; a < argc; a++)
+	{
+		int known = 0;
+		for (size_t k = 0; k < N(kEffects); k++)
+			known |= strcmp(argv[a], kEffects[k].id) == 0;
+		if (known)
+			continue;
+		printf("no effect is called \"%s\"; there are:", argv[a]);
+		for (size_t k = 0; k < N(kEffects); k++)
+			printf(" %s", kEffects[k].id);
+		printf("\nnothing was done\n");
+		return 2;
+	}
+	int failed = 0;
+	if (check)
+	{
+		for (size_t k = 0; k < N(kEffects); k++)
+			if (Wanted(&kEffects[k], argc, argv, first))
+				failed += Check(&kEffects[k]);
+		return failed ? 1 : 0;
+	}
 	HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
 	if (!m)
 		return printf("d3dcompiler_47.dll not found\n"), 1;
@@ -203,15 +299,9 @@ int main(int argc, char** argv)
 	g_disasm = (PFN_Disasm)GetProcAddress(m, "D3DDisassemble");
 	if (!g_compile || !g_disasm)
 		return printf("d3dcompiler_47.dll has no D3DCompile / D3DDisassemble\n"), 1;
-	int failed = 0;
 	for (size_t k = 0; k < N(kEffects); k++)
-	{
-		int wanted = argc < 2;
-		for (int a = 1; a < argc; a++)
-			wanted |= strcmp(argv[a], kEffects[k].id) == 0;
-		if (wanted)
+		if (Wanted(&kEffects[k], argc, argv, first))
 			failed += Generate(&kEffects[k]);
-	}
 	if (failed)
 		printf("%d header(s) not written\n", failed);
 	return failed ? 1 : 0;

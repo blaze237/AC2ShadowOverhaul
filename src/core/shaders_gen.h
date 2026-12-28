@@ -1,4 +1,5 @@
 // Generated from src/core/shaders/geoprep.hlsl by tools/gen_shaders.c - do not edit.
+// Source hash: A5BE974A421074F2 (checked by build.sh)
 #pragma once
 #include <windows.h>
 
