@@ -489,7 +489,7 @@ int main(int argc, char** argv)
 		char expect[64];
 		snprintf(expect, sizeof(expect), "Menu: Intensity = %.2f", want);
 		menuKey(down ? VK_LEFT : VK_RIGHT, expect);
-		Sleep(1100);
+		E2E_SkipTime(1100);
 		frame(vp1);
 		GetPrivateProfileStringA("SSGI", "Intensity", "", v, sizeof(v), E2E_INI);
 		printf("menu: intensity %.2f -> saved as \"%s\"\n", start, v);

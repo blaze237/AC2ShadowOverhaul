@@ -22,11 +22,18 @@ SRC="src/main.cpp src/common.cpp src/shadows.cpp src/framedump.cpp src/crashlog.
 	src/mb/motionblur.cpp src/mb/menu.cpp
 	src/water/water.cpp src/water/waves.cpp src/water/menu.cpp"
 
+# One compile per core at a time, the objects in a temporary folder.
+OBJ="$(mktemp -d)"
+trap 'rm -rf "$OBJ"' EXIT
+export CXX OBJ
+printf '%s\n' $SRC | xargs -P "$(nproc 2>/dev/null || echo 4)" -I{} sh -c '
+	"$CXX" -c -O2 -std=c++17 -fms-extensions -fasm-blocks -Wall -Wno-unused-function \
+		-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -Isrc \
+		-o "$OBJ/$(echo "$1" | tr / _).o" "$1"' compile {}
+
 mkdir -p dist/scripts
-"$CXX" -shared -O2 -std=c++17 -fms-extensions -fasm-blocks -Wall -Wno-unused-function \
-	-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -Isrc \
-	-fuse-ld=lld -static -static-libgcc -static-libstdc++ -s \
-	-o dist/scripts/AC2ShadowOverhaul.asi $SRC -lversion
+"$CXX" -shared -fuse-ld=lld -static -static-libgcc -static-libstdc++ -s \
+	-o dist/scripts/AC2ShadowOverhaul.asi "$OBJ"/*.o -lversion
 cp AC2ShadowOverhaul.ini dist/scripts/
 cp README.md LICENSE dist/
 ls -l dist dist/scripts

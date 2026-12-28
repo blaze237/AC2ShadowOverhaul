@@ -733,7 +733,7 @@ int main(int argc, char** argv)
 		frameWith(VK_LEFT);
 		t = frameWith(0);
 		checkFrame(t, false, false, "switched off in the menu");
-		Sleep(1300); // saved a second after the last change
+		E2E_SkipTime(1300); // saved a second after the last change
 		frameWith(0);
 		char v[16] = {};
 		GetPrivateProfileStringA("Water", "StartEnabled", "?", v, sizeof(v), E2E_INI);
@@ -770,7 +770,7 @@ int main(int argc, char** argv)
 		frameWith(VK_RIGHT);
 		const float higher = g.log->draws[frameWith(0).water].c216[0][0];
 		CHECK(fabsf(heights - 1.1f) < 1e-3f && fabsf(higher - 1.21f) < 1e-3f, "the wave depth's step took the heights from x %.3f to x %.3f", heights, higher);
-		Sleep(1300);
+		E2E_SkipTime(1300);
 		frameWith(0);
 		GetPrivateProfileStringA("Water.Florence", "WaveDepth", "?", v, sizeof(v), E2E_INI);
 		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveDepth is %s (expected 1.10)", v);

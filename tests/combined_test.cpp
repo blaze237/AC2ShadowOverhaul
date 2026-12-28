@@ -612,7 +612,7 @@ static void OpenMenu(Game& g, char entry)
 // Longer than the menus' delay before they save.
 static void WaitSaved(Game& g)
 {
-	Sleep(1200);
+	E2E_SkipTime(1200);
 	g.Frame();
 }
 

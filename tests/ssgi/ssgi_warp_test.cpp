@@ -1277,13 +1277,17 @@ int main()
 				}
 			}
 		};
-		double a1, t1, a2, t2;
+		double a1, t1;
 		noise(0.1f, a1, t1);
-		noise(0.2f, a2, t2);
-		printf("noise of the temporal output against what the trace converges to (mean |error| / mean level): blend 0.1 %.4f, then "
-			   "TAA-like averaging %.4f; blend 0.2 %.4f, then TAA-like averaging %.4f\n",
-			a1, t1, a2, t2);
-		CHECK(t2 < a1, "with TAA averaging, the doubled blend should still be less noisy than the normal blend alone (%.4f vs %.4f)", t2, a1);
+		if (getenv("TEST_FULL")) // slow: run_tests.sh --full
+		{
+			double a2, t2;
+			noise(0.2f, a2, t2);
+			printf("noise of the temporal output against what the trace converges to (mean |error| / mean level): blend 0.1 %.4f, then "
+				   "TAA-like averaging %.4f; blend 0.2 %.4f, then TAA-like averaging %.4f\n",
+				a1, t1, a2, t2);
+			CHECK(t2 < a1, "with TAA averaging, the doubled blend should still be less noisy than the normal blend alone (%.4f vs %.4f)", t2, a1);
+		}
 
 		// ---- History clip ([SSGI] HistoryClamp, 1.5 standard deviations): the light switched off again
 		// (red wall x 3 -> x 1: like someone walking past a sunlit wall, whose bounce on the floor has to

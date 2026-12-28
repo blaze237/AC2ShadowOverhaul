@@ -29,7 +29,8 @@
 //    test entry point appended to the real source) goes through the jittered pixel with TAA's
 //    offset folded into P02 / P12, and misses it by the offset without;
 //  - noise: the fog averaged over 16 frames with the per-frame offset the mod sets while TAA runs
-//    (core::Scene_NoiseOffset) is closer to what the march converges to than one frame.
+//    (core::Scene_NoiseOffset) is closer to what the march converges to than one frame (slow: only with
+//    TEST_FULL set, run_tests.sh --full).
 //
 // Sky occlusion ([VolumetricFog] SkyOcclusion; the CPU reference traces the cover over each sample):
 //  - matches the reference in the street; takes sky light away, never adds it, and leaves the
@@ -1346,6 +1347,9 @@ int main(int argc, char** argv)
 		out.rtv->Release();
 		out.t->Release();
 	}
+	if (!getenv("TEST_FULL"))
+		printf("noise against what the march converges to: skipped (TEST_FULL=1 runs it)\n");
+	else
 	{
 		// Noise: the beams view (shafts through the alleys) over 16 frames with the per-frame offsets the
 		// mod sets while TAA runs, against what the march converges to (64 frames, offsets evenly spaced,

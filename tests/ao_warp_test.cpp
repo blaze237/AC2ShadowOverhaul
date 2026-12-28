@@ -25,7 +25,8 @@
 //    by the offset without it; the prep's normals on the floor and the left wall lose their tilt;
 //  - noise: AO and contact shadows averaged over 16 frames with the per-frame offsets the mod sets
 //    while TAA runs (core::Scene_NoiseOffsets) are closer to what GTAO converges to than one frame;
-//    and the narrow blur used then is as good as the wide one on a single frame and better averaged.
+//    and the narrow blur used then is as good as the wide one on a single frame and better averaged
+//    (slow: only with TEST_FULL set, run_tests.sh --full).
 //
 // ao_warp_test pitched            - a second scene: camera looking down onto open ground with a box, a
 //                                   10 cm post and a sunlit wall seen at a glancing angle (false
@@ -1407,6 +1408,9 @@ int main(int argc, char** argv)
 		tDepthJ.tex->Release();
 		tPos.tex->Release();
 	}
+	if (!getenv("TEST_FULL"))
+		printf("  noise against what GTAO converges to: skipped (TEST_FULL=1 runs it)\n");
+	else
 	{
 		// Noise: one frame against 16 frames averaged with the offsets the mod sets while TAA runs.
 		// The reference is what the same GTAO converges to over many frames: the mean of 64 frames

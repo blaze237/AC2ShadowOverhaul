@@ -25,6 +25,7 @@
 //             averages (11 frames). How many frames TAA's output lags behind its input: with 10 %
 //             the two histories together take half as long again as SSGI alone without TAA, with
 //             20 % about as long (gi.cpp doubles the blend while TAA averages).
+//             The settling part is slow: only with TEST_FULL set (run_tests.sh --full).
 // Writes taa_warp_<case>.png (left: one sample per pixel, middle: TAA, right: reference).
 //
 // The HLSL is compiled for shader model 4 in backwards-compatibility mode with TAA_D3D11 defined
@@ -1158,20 +1159,24 @@ nearTaa = Rmse(b, ref, &nearMask);
 					outFrames = k + 1;
 			}
 		};
-		int stepIn, stepOut, in10, out10, in20, out20;
+		int stepIn, stepOut;
 		lag(1.0f, stepIn, stepOut);
-		lag(0.1f, in10, out10);
-		lag(0.2f, in20, out20);
 		printf("  light x 1.5 at once: the input has 90%% of the change after %d frame(s), TAA's output after %d (its clip box hardly\n"
 			   "  narrows on a uniformly brighter textured image, so mostly its feedback decides)\n",
 			stepIn, stepOut);
-		printf("  settling like SSGI's bounce light at 10%% per frame (SSGI without TAA): input after %d frames, TAA's output after %d\n", in10,
-			out10);
-		printf("  settling at 20%% per frame (SSGI while TAA averages): input after %d frames, TAA's output after %d\n", in20, out20);
 		CHECK(stepOut > 0 && stepOut <= 30, "light: TAA takes %d frames to follow a light switched on", stepOut);
-		// Together, SSGI's doubled blend and TAA follow a change about as fast as SSGI did alone.
-		CHECK(out20 > 0 && out20 <= in10 + 4 && out20 < out10 - 6, "light: SSGI at 20%% + TAA take %d frames (SSGI alone at 10%%: %d; at 10%% + TAA: %d)",
-			out20, in10, out10);
+		if (getenv("TEST_FULL")) // slow: run_tests.sh --full
+		{
+			int in10, out10, in20, out20;
+			lag(0.1f, in10, out10);
+			lag(0.2f, in20, out20);
+			printf("  settling like SSGI's bounce light at 10%% per frame (SSGI without TAA): input after %d frames, TAA's output after %d\n", in10,
+				out10);
+			printf("  settling at 20%% per frame (SSGI while TAA averages): input after %d frames, TAA's output after %d\n", in20, out20);
+			// Together, SSGI's doubled blend and TAA follow a change about as fast as SSGI did alone.
+			CHECK(out20 > 0 && out20 <= in10 + 4 && out20 < out10 - 6, "light: SSGI at 20%% + TAA take %d frames (SSGI alone at 10%%: %d; at 10%% + TAA: %d)",
+				out20, in10, out10);
+		}
 	}
 
 	// --- follow ---

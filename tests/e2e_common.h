@@ -139,6 +139,12 @@ static bool E2E_PatchImport(HMODULE mod, const char* func, void* repl)
 	return true;
 }
 
+// The plugin's GetTickCount, moved on by E2E_SkipTime: past a delay such as the menus' second before they
+// save, without waiting for it. (The waves, wind and frame times run on QueryPerformanceCounter: not moved.)
+static volatile LONG g_skippedMs = 0;
+static DWORD WINAPI E2E_GetTickCount() { return GetTickCount() + (DWORD)g_skippedMs; }
+static void E2E_SkipTime(DWORD ms) { InterlockedExchangeAdd(&g_skippedMs, (LONG)ms); }
+
 // Loads the plugin and fakes its input. Creates the test's "game window" (the fake foreground window).
 static HMODULE E2E_LoadPlugin()
 {
@@ -151,6 +157,7 @@ static HMODULE E2E_LoadPlugin()
 	E2E_PatchImport(m, "GetAsyncKeyState", (void*)E2E_GetAsyncKeyState);
 	E2E_PatchImport(m, "GetForegroundWindow", (void*)E2E_GetForegroundWindow);
 	E2E_PatchImport(m, "GetProcAddress", (void*)E2E_GetProcAddress);
+	E2E_PatchImport(m, "GetTickCount", (void*)E2E_GetTickCount);
 	if (!g_wnd)
 		g_wnd = CreateWindowA("STATIC", "e2e", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
 	return m;

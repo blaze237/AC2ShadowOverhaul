@@ -289,7 +289,9 @@ This writes `dist/scripts/AC2ShadowOverhaul.asi` (+ ini).
 
 ## Tests
 
-`tests/run_tests.sh [path-to-llvm-mingw/bin]` builds the mod once and runs all the offline tests,
+`tests/run_tests.sh [--full] [path-to-llvm-mingw/bin] [suite...]` builds the mod once and runs the offline
+tests (all of them, or only the suites named: `core shadows hooks ssgi vol taa mb water combined`; `--full`
+adds the slow comparisons behind the effects' noise settings),
 which need neither the game nor a GPU, and exits non-zero if any check fails: end-to-end tests that
 load the built .asi into a fake `AssassinsCreedIIGame.exe` over a mock `d3d9.dll` (`tests/mockd3d`)
 for the shadows and AO, SSGI (`tests/ssgi`), the volumetrics (`tests/vol`), TAA (`tests/taa`),
