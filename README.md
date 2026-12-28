@@ -63,7 +63,8 @@ lighting effects the 2009 renderer never had.
 - **Volumetric fog.** Height fog lit by the sun through the game's own shadow map, so wherever
   sunlight gets between buildings, through arches or past towers you see shafts of light in the air.
   It follows the stretched shadow cascades, and is drawn before smoke, glass and other transparent
-  effects. The sky is never dimmed, so the sun and the game's bloom around it are unchanged.
+  effects. The fog veils the sky towards the horizon (`SkyFog`; 0 = the sky is never dimmed), but not around
+  the sun, so the sun and the game's bloom around it are unchanged.
   Cover overhead (roofs, vaults, arcades, tombs, narrow alleys) holds back the sky light the fog
   scatters, so enclosed spaces don't glow with haze, and slowly drifting 3D noise breaks the fog
   into wisps.
@@ -86,8 +87,8 @@ lighting effects the 2009 renderer never had.
     the canal walls. Their size, strength, speed and direction are settings.
   - **Waves in 3D.** The game's water is a flat sheet. Here the view is traced through the heights of
     the waves, so near waves stand in front of the ones behind them and slide over each other as you
-    move, and the waterline climbs and falls on walls, posts and steps (`WaveDepth`; 0 turns it off).
-    The small ripples can have relief of their own too (`RippleDepth`, off by default).
+    move, and the waterline climbs and falls on walls, posts and steps (`WaveDepth`; 0 turns it off). The small ripples can have relief of their own too
+    (`RippleDepth`, off by default).
   - **Reflections and glints.** The game's own mirror reflection of the buildings is bent by the
     waves and blended in by viewing angle (Fresnel). Sun glints sparkle up close and spread into a
     soft glare on distant water instead of flickering. Both use the game's sun, shadows and cloud
@@ -145,8 +146,8 @@ lighting effects the 2009 renderer never had.
 
 ### Everything
 
-- **Live tuning.** Six in-game menus (see below) change every setting on the fly; changes are
-  saved to the ini.
+- **Live tuning.** Six in-game menus (see below) change the settings on the fly, in a simple mode with the
+  main ones or an advanced mode with all of them; changes are saved to the ini.
 - **MSAA warning.** The screen-space effects can't work while the game's own anti-aliasing (MSAA) is
   on. If it is, a red warning on screen names the effects that are switched off because of it.
 - **Safe by design.** Every patch is found by byte signature and is skipped if the exe doesn't
@@ -168,7 +169,7 @@ lighting effects the 2009 renderer never had.
    `AC2Shadows.asi`. While any of them is installed AC2 Shadow Overhaul does nothing at all (to avoid
    patching the game twice) and shows a message box listing them at startup.
 4. In the game's graphics options, **switch anti-aliasing off**: ambient occlusion, contact shadows,
-   SSGI, the volumetrics, TAA and motion blur all need it off (TAA replaces it).
+   SSGI, the volumetrics, TAA, motion blur and the water all need it off (TAA replaces it).
 5. **Apply a 4GB patch** (large address aware) to `AssassinsCreedIIGame.exe` if you haven't already.
    Without it the game only gets 2 GB of memory to address, and the game, ReShade and the effects
    together can run out of it. The game doesn't catch that, so it shows as a white or garbled sky,
@@ -199,7 +200,7 @@ softer and blurrier.
 
 The shipped shadow settings are `ShadowDistanceScale=1.0`, `ShadowCascadeSplitScale=6.0`,
 `ShadowCasterDistanceScale=10.0`, `DetailDrawDistanceScale=20.0` and `[SoftShadows] FilterWidth=4`.
-Each setting in `AC2ShadowOverhaul.ini` has a one-line comment, and the ones with a big effect on
+Each setting in `AC2ShadowOverhaul.ini` has a comment with its range, and the ones with a big effect on
 the picture or on performance say so. If the log shows "Render lists full", some distant shadows
 are being skipped; lower `ShadowCasterDistanceScale` / `DetailDrawDistanceScale` a little.
 
@@ -218,8 +219,28 @@ and on the list itself closes it. `[Menu] StartVisible=1` shows the list at star
 | Motion blur settings | motion blur (with a status line) |
 | Water settings | water (with a status line) |
 
-The old per-menu keys (`MenuKey`, `SSGIMenuKey`, ...) are no longer used; every setting the menus
-change stays in the same ini section and key as before, so existing setups carry over.
+**Del** switches every menu between two modes while
+one is open. The title says which is on, the last line of every list what Del switches to, and it is saved (`[Menu] AdvancedMode`, 0 = simple by default):
+
+- **Simple** lists only the settings most worth changing, below.
+- **Advanced** lists every setting the menus have. A few are in the ini only, and marked so there.
+
+| Menu | Settings in simple mode |
+|---|---|
+| Shadows & AO | Shadow distance, Detail draw distance, Soft shadow width, Ambient occlusion, AO strength, Contact shadows |
+| SSGI | on/off, Intensity, Radius, Trace resolution |
+| Volumetrics | Volumetric fog, Fog density, Sun scattering (god rays), Fog noise (wisps), Ray march steps, Sun shafts, Shaft intensity |
+| TAA | on/off, Sharpness, Sharpness in motion |
+| Motion blur | on/off, Strength |
+| Water | on/off, Settings for (the location), Wave strength, Wave size, Clarity, Caustics, Caustics resolution, Night brightness, Screen-space reflections, Reflection resolution |
+
+The mode only changes what is listed: a setting simple mode leaves out keeps its value and its effect. Debug
+views are advanced, but one left on stays listed in simple mode until it is switched off, and so does
+an "All ... effects" switch left off.
+
+A menu with more than 20 settings listed (Water in advanced mode) is split into pages, with the page
+number below the list. **+** goes to the next page and **-** to the previous one (the main keyboard's or
+the numpad's); Up and Down also carry on from one page to the next.
 
 **F5** (`[Menu] AllEffectsKey`) switches every effect off and back on at once, for a quick comparison
 with the vanilla game: shadows, AO, contact shadows, SSGI, the volumetrics, TAA, motion blur and the water. Turning them back on
@@ -238,16 +259,18 @@ F1, F5 and # are the only keys the mod uses while every menu is hidden.
 | Key | Action (while a menu is shown) |
 |---|---|
 | Up / Down | select a feature or setting |
-| 1-9 | jump to the first nine |
+| 1-9 | jump to the first nine listed (on the page shown) |
 | Enter (or Right) | main menu: open the selected feature's menu |
 | Left / Right | feature menu: change the selected setting (hold to repeat) |
+| Del | switch between simple and advanced mode |
+| + / - | feature menu with more than one page: next / previous page |
 | 0 | back to the main menu / close the main menu |
 | F1 | close |
 
-While a menu is open the arrow keys and Enter go to the menu only; the game doesn't see them.
+While a menu is open all these keys but F1 go to the menu only; the game doesn't see them.
 
 Every change applies at once and is saved to the ini a second later. The exceptions are the two
-comparison switches, which aren't saved: "All shadow effects" in the Shadows & AO menu switches the shadow
+comparison switches (advanced mode), which aren't saved: "All shadow effects" in the Shadows & AO menu switches the shadow
 tweaks, soft shadows, ambient occlusion and contact shadows off and back on for a quick comparison
 with vanilla, and "All volumetric effects" in the Volumetrics menu does the same for the fog and shafts.
 Soft shadow width 0 is the game's own filter; contact hardening only applies while soft shadows are
@@ -345,7 +368,8 @@ generate yourself from your own copy of the game; none of the game's code or dat
   layout, the sun and the fog colour from the opaque draws' shader constants. After the sky they ray
   march the height fog at half resolution, looking each step up in the shadow atlas exactly as the
   game's shaders do, blur it, add quarter-resolution radial sun shafts, and composite as
-  `scene x transmittance + scattered light + shafts`, never dimming the sky.
+  `scene x transmittance + scattered light + shafts`; the sky is dimmed only by `SkyFog`'s share, and not
+  around the sun.
 - TAA (`src/taa`) appends a sub-pixel jitter (`c255`) to every geometry vertex shader, resolves the
   scene against its reprojected history at the game's first read of the scene colour (after every
   other effect), and reports the jitter and history state to `src/core/scene`, which the other

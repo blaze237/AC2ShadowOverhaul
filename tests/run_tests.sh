@@ -10,14 +10,16 @@
 #  Shared core (tests/core/)
 #   - the camera maths (bit for bit what the effects computed before they shared it) and the
 #     reprojection helpers; the constant table reader on our shaders and the game's (*); the menu
-#     engine's keys, exclusive opening and saving
+#     engine's keys, exclusive opening, saving, simple and advanced mode, pages
 #   - the menus' keys kept from the game (core/inputblock_test.cpp): while a menu is open and until
 #     released, on fake DirectInput devices; other tools hooking the same vtables
 #   - the reversed depth buffer end to end (core/reversez_test.cpp): the depths, tests and clears the
 #     device gets, worked out into what is in front of what; off, F5, a Reset
+#   - the on-screen text (core/text_test.cpp) on the real d3d9.dll and D3DX (NULLREF device): the same
+#     quads as D3DX's own DrawText in a few draws, the game's vertex input put back, and what a frame of it costs
 #  Shadows, soft shadows, ambient occlusion, contact shadows, frame dump (tests/)
 #   - end to end (fdtest/): the .asi in a fake AssassinsCreedIIGame.exe over the mock d3d9.dll; the
-#     shader rewrite, the F9 menu (frame dump, on/off switches, soft shadow width), ini saving
+#     shader rewrite, the shadow menu (frame dump, on/off switches, soft shadow width), ini saving
 #   - attaching to Direct3D (hookwatch/): through the game's import, with the import bypassed by
 #     another hook (the fallback vtable hook), and loaded too late (the warning); an overlay taking
 #     the device hooks away afterwards (restoring the vtable, swapping it, calling back through it,
@@ -57,7 +59,7 @@
 #   - the pre-pass (caustics and screen-space reflections into two targets) against one pass, and
 #     each effect alone, both and neither
 #   - end to end with the game's water shader (**): recognised, swapped at its draws and the game's
-#     state put back; off; through the F7 menu; with every effect on; the pre-pass with one of its
+#     state put back; off; through its menu; with every effect on; the pre-pass with one of its
 #     effects off, all off, the wave depth (relief) alone and with either, one render target, a target failing, a Reset and a new device
 #  Everything at once (combined_test.cpp, combined/)
 #   - the frame order of all effects, one menu open at a time, MSAA, refusal next to an old plugin
@@ -207,10 +209,12 @@ suite_core() {
 		run "core: camera / reprojection maths" . -- ./camera_test.exe
 	build "constant table test" $CXX $SUB -o shaderinfo_test.exe shaderinfo_test.cpp ../../src/core/shaderinfo.cpp &&
 		run "core: constant tables (our shaders and the game's)" . -- ./shaderinfo_test.exe "$SHADERS" "$VS_SHADERS"
-	build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp &&
+	build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp -lgdi32 &&
 		run "core: menu engine (keys, exclusive opening, saving)" . -- ./menu_test.exe
-	build "input blocking test" $CXX $SUB -o inputblock_test.exe inputblock_test.cpp $CORE ../../src/crashlog.cpp &&
+	build "input blocking test" $CXX $SUB -o inputblock_test.exe inputblock_test.cpp $CORE ../../src/crashlog.cpp -lgdi32 &&
 		run "core: the menus' keys kept from the game (fake DirectInput)" . -- ./inputblock_test.exe
+	build "on-screen text test" $CXX $SUB -o text_test.exe text_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp -ld3d9 -lgdi32 &&
+		run "core: on-screen text: the quads D3DX's DrawText makes, in a few draws (real Direct3D 9 runtime)" . -- ./text_test.exe
 	cd ..
 	if build "reversed depth end to end" $CXX $FLAGS -o reversez_test.exe core/reversez_test.cpp -ld3d9; then
 		e2e_dir reversez

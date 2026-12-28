@@ -40,7 +40,7 @@ printf '%s\n' $SRC | xargs -P "$(nproc 2>/dev/null || echo 4)" -I{} sh -c '
 
 mkdir -p dist/scripts
 "$CXX" -shared -fuse-ld=lld -static -static-libgcc -static-libstdc++ -s \
-	-o dist/scripts/AC2ShadowOverhaul.asi "$OBJ"/*.o -lversion
+	-o dist/scripts/AC2ShadowOverhaul.asi "$OBJ"/*.o -lversion -lgdi32
 cp AC2ShadowOverhaul.ini dist/scripts/
 cp README.md LICENSE dist/
 ls -l dist dist/scripts

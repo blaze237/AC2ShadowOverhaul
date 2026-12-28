@@ -6,7 +6,7 @@
 // Checks: the game's real pixel shaders (re/shaders/dump, if present) come out rewritten; the GI
 // passes run once per frame right after the opaque pass and restore the game's state; s13 holds
 // black in the first frame and our GI texture after it, but not outside the scene colour; c216-c218
-// hold the reprojection rows for the camera's move between frames; the SSGI menu (F3) switches,
+// hold the reprojection rows for the camera's move between frames; the SSGI menu switches,
 // changes and saves settings; a device Reset works; the GI texture's last level starts black, and a
 // frame whose copy into it fails gives no GI; frames whose passes can't run
 // (the shared geometry prep's targets or the copy of the scene colour failing, no scene at all) leave
@@ -394,7 +394,7 @@ int main(int argc, char** argv)
 	CHECK(f1.postS13 != (W + 1) / 2, "frame 2: the GI texture stays bound outside the scene colour");
 	CHECK(f1.skyRt0 == colour && f1.skyRt1 == nullptr && f1.skyFreq1 == (D3DSTREAMSOURCE_INSTANCEDATA | 1), "frame 2: state not restored");
 
-	// The menu (F3): polled at Present, so frames are drawn while a key is held. Hidden at start, it
+	// The menu: polled at Present, so frames are drawn while a key is held. Hidden at start, it
 	// ignores the arrows; shown, 1-0 / Up / Down select and Left / Right change settings, which take
 	// effect at once and are saved to the ini a second later.
 	auto menuKey = [&](int vk, const char* expect) {

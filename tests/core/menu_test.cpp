@@ -9,6 +9,9 @@
 //    writes), items without an ini key are not saved, Flush saves at once;
 //  - an item that flushes, then changes the other values (an "All effects" switch) leaves the values
 //    from before it in the ini;
+//  - simple and advanced mode: Del switches and saves it while a menu is open; simple lists and numbers only
+//    its items, and an advanced one it has to list for now until that is switched back;
+//  - a list longer than a page: + / - turn the page, round the ends, 1-9 are the page's lines, Up / Down cross pages;
 //  - the keys hidden from the game: all the menus' while one is open, then those still held when it
 //    closed, each until it is released (inputblock_test.cpp has the game's side).
 // And the pass-through scope the text is drawn in (features.h): one thread's doesn't end or keep another's.
@@ -91,7 +94,44 @@ protected:
 	void OnVisibleChanged(bool visible) override { (visible ? shown : hidden)++; }
 };
 
+// Two items simple mode leaves out: the second and the last, which is listed while it isn't 0 (a debug view).
+static const core::MenuItem kModeItems[] = {
+	{ "One", "Mode", "One", true },
+	{ "Two", "Mode", "Two", true, true },
+	{ "Three", "Mode", "Three", true },
+	{ "View", "Mode", "View", true, true },
+};
+static const core::MenuDef kDefC = { core::MENU_WATER, "Test C", "Menu C", "C settings", kModeItems, 4, false, true };
+class ModeMenu : public TestMenu
+{
+public:
+	ModeMenu() : TestMenu(kDefC) { listed = 4; }
+
+protected:
+	bool ListedInSimple(int item) const override { return item == 3 && value[3] != 0; }
+};
+
+// 32 items (the most a menu can have): pages of 20 and 12, or in simple mode the first 18 on one page.
+static core::MenuItem g_longItems[32];
+static const core::MenuDef kDefD = { core::MENU_VOLUMETRICS, "Test D", "Menu D", "D settings", g_longItems, 32, false, true };
+class LongMenu : public core::Menu
+{
+public:
+	LongMenu() : Menu(kDefD)
+	{
+		for (int i = 0; i < 32; i++)
+			g_longItems[i] = { "Item", nullptr, nullptr, true, i >= 18 };
+	}
+
+protected:
+	void Format(int, char* buf, size_t n) override { snprintf(buf, n, "0"); }
+	void IniValue(int, char* buf, size_t n) override { snprintf(buf, n, "0"); }
+	bool Change(int, int) override { return false; }
+};
+
 static TestMenu A(kDefA), B(kDefB);
+static ModeMenu C;
+static LongMenu D;
 static std::string g_ini;
 
 static void Poll() // one Present
@@ -99,6 +139,8 @@ static void Poll() // one Present
 	core::Menu_MainOnPresent(nullptr);
 	A.OnPresent(nullptr);
 	B.OnPresent(nullptr);
+	C.OnPresent(nullptr);
+	D.OnPresent(nullptr);
 }
 
 static void Press(int vk)
@@ -329,6 +371,73 @@ int main()
 	Poll();
 	CHECK(IniGet("Beta") == beta && IniGet("Unsaved") == -999 && A.afterSaves == saves + 1, "after the delay: Beta saved as %d (expected %d)",
 		IniGet("Beta"), beta);
+
+	// Simple mode (the default) and advanced: Del does nothing while the menus are closed.
+	auto saved = [] { return GetPrivateProfileIntA("Menu", "AdvancedMode", -999, g_ini.c_str()); };
+	Press(VK_F1); // closes A
+	CHECK(core::MenuOwner() == core::MENU_NONE, "A not closed");
+	Press(VK_DELETE);
+	CHECK(!core::Menu_Advanced() && saved() == -999, "not simple by default, or Del acted with the menus closed");
+	C.Init();
+	Press(VK_F1);
+	Press('3');
+	Press(VK_RETURN);
+	CHECK(C.Visible() && core::MenuKeyBit(VK_DELETE), "C not open");
+	Press('2');
+	CHECK(C.Selected() == 2, "simple: 2 selected item %d, not Three", C.Selected());
+	Press('3'); // not listed
+	CHECK(C.Selected() == 2, "simple: 3 selected item %d", C.Selected());
+	Press(VK_DOWN);
+	CHECK(C.Selected() == 0, "simple: Down from the last listed item selected %d", C.Selected());
+	Press(VK_DELETE);
+	CHECK(core::Menu_Advanced() && saved() == 1, "Del didn't switch to advanced, or it isn't saved (%d)", saved());
+	Press(VK_DOWN);
+	CHECK(C.Selected() == 1, "advanced: Down selected %d", C.Selected());
+	Press(VK_DELETE); // Two isn't listed now: the one before it
+	CHECK(!core::Menu_Advanced() && saved() == 0 && C.Selected() == 0, "back to simple: mode saved %d, item %d", saved(), C.Selected());
+	Press(VK_DELETE);
+	Press('4');
+	Press(VK_RIGHT);
+	Press(VK_DELETE);
+	CHECK(C.Selected() == 3 && C.value[3] == 1, "simple: a view that's on isn't listed (item %d)", C.Selected());
+	g_keys[VK_LEFT] = true; // off: it goes, and holding on doesn't change the item selected instead
+	for (start = GetTickCount(); GetTickCount() - start < 700; Sleep(10))
+		Poll();
+	g_keys[VK_LEFT] = false;
+	Poll();
+	CHECK(C.value[3] == 0 && C.Selected() == 2 && C.value[2] == 0, "view switched off: item %d, Three %d, view %d", C.Selected(), C.value[2], C.value[3]);
+	Press('0');
+	Press(VK_DELETE); // in the main menu too
+	CHECK(core::MenuOwner() == core::MENU_MAIN && core::Menu_Advanced(), "Del in the main menu didn't switch the mode");
+
+	// Pages.
+	D.Init();
+	Press('4');
+	Press(VK_RETURN);
+	CHECK(D.Visible() && D.Selected() == 0, "D not open");
+	const unsigned pageKeys[] = { VK_OEM_PLUS, VK_ADD, VK_OEM_MINUS, VK_SUBTRACT };
+	for (unsigned vk : pageKeys)
+	{
+		CHECK(core::MenuKeyBit((int)vk), "page key 0x%02X isn't hidden from the game", vk);
+		Press((int)vk); // two pages: either way goes to the other
+		CHECK(D.Selected() == 20, "page key 0x%02X on page 1 selected %d", vk, D.Selected());
+		Press('3');
+		CHECK(D.Selected() == 22, "3 on page 2 selected %d", D.Selected());
+		Press((int)vk);
+		CHECK(D.Selected() == 0, "page key 0x%02X on page 2 selected %d", vk, D.Selected());
+	}
+	Press(VK_UP);
+	CHECK(D.Selected() == 31, "Up from the first item selected %d", D.Selected());
+	Press(VK_DOWN);
+	Press(VK_OEM_PLUS);
+	Press(VK_UP);
+	CHECK(D.Selected() == 19, "Up from page 2 selected %d", D.Selected());
+	Press(VK_DOWN);
+	Press(VK_DELETE); // simple: one page, and the selection goes to its last item
+	CHECK(!core::Menu_Advanced() && D.Selected() == 17, "simple from page 2 selected %d", D.Selected());
+	Press(VK_OEM_PLUS);
+	Press(VK_OEM_MINUS);
+	CHECK(D.Selected() == 17, "+ or - moved the selection (%d) with one page", D.Selected());
 
 	printf(g_fail ? "%d FAILURES\n" : "all menu engine checks passed\n", g_fail);
 	DeleteFileA(g_ini.c_str());

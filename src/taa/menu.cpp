@@ -34,22 +34,23 @@ enum
 namespace
 {
 
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "TAA", "TAA", "StartEnabled", true },
 	{ "Sharpness", "TAA", "Sharpness", true },
-	{ "Sharpen overshoot (halos)", "TAA", "SharpenOvershoot", true },
-	{ "Feedback (smoothness)", "TAA", "Feedback", true },
-	{ "Feedback in motion", "TAA", "MotionFeedback", true },
+	{ "Sharpen overshoot (halos)", "TAA", "SharpenOvershoot", true, true },
+	{ "Feedback (smoothness)", "TAA", "Feedback", true, true },
+	{ "Feedback in motion", "TAA", "MotionFeedback", true, true },
 	{ "Sharpness in motion", "TAA", "MotionSharpness", true },
-	{ "Fast motion (px/frame)", "TAA", "MotionPixels", true },
-	{ "Sharp history at edges", "TAA", "SharpEdgeHistory", true },
-	{ "Texture mip bias", "TAA", "MipBias", true },
-	{ "Jitter size", "TAA", "JitterScale", true },
-	{ "Clip box", "TAA", "ClipBox", true },
-	{ "Depth tolerance", "TAA", "DepthTolerance", true },
-	{ "Average the fog's noise", "TAA", "AssistEffects", true },
-	{ "Water response", "TAA", "WaterResponse", true },
-	{ "Debug view", "TAA", "DebugView", true },
+	{ "Fast motion (px/frame)", "TAA", "MotionPixels", true, true },
+	{ "Sharp history at edges", "TAA", "SharpEdgeHistory", true, true },
+	{ "Texture mip bias", "TAA", "MipBias", true, true },
+	{ "Jitter size", "TAA", "JitterScale", true, true },
+	{ "Clip box", "TAA", "ClipBox", true, true },
+	{ "Depth tolerance", "TAA", "DepthTolerance", true, true },
+	{ "Average the fog's noise", "TAA", "AssistEffects", true, true },
+	{ "Water response", "TAA", "WaterResponse", true, true },
+	{ "Debug view", "TAA", "DebugView", true, true },
 };
 // Saves aren't logged (each change is).
 const core::MenuDef kDef = { core::MENU_TAA, "AC2 Shadow Overhaul - TAA", "TAA menu", "TAA settings", kItems, ITEM_COUNT, false, false };
@@ -85,6 +86,8 @@ public:
 	TaaMenu() : Menu(kDef) {}
 
 protected:
+	bool ListedInSimple(int item) const override { return item == ITEM_DEBUG && Taa_GetSettings().debugView != 0; } // on: so it can be switched off
+
 	void Format(int item, char* buf, size_t n) override
 	{
 		TaaSettings t = Taa_GetSettings();
