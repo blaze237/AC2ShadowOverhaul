@@ -23,7 +23,7 @@ namespace water
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
+static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 1, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
 // The settings in use now (the current location's, with the shared on/off and debug view), and each
 // location's.
 static WaterSettings g_set = kDefaults;
@@ -79,7 +79,8 @@ static void Store(WaterSettings& out, const WaterSettings& s)
 	out.on = s.on;
 	out.waveSize = Clamp(s.waveSize, 0.25f, 4.0f);
 	out.waveStrength = Clamp(s.waveStrength, 0.0f, 3.0f);
-	out.waveDepth = Clamp(s.waveDepth, 0.0f, 3.0f);
+	out.waveDepth = Clamp(s.waveDepth, 0.0f, 10.0f);
+	out.rippleDepth = Clamp(s.rippleDepth, 0.0f, 10.0f);
 	out.waveSpeed = Clamp(s.waveSpeed, 0.0f, 3.0f);
 	float dir = fmodf(s.windDirection, 360.0f);
 	out.windDirection = dir < 0.0f ? dir + 360.0f : dir;
@@ -98,6 +99,9 @@ static void Store(WaterSettings& out, const WaterSettings& s)
 	out.saturation = Clamp(s.saturation, 0.0f, 4.0f);
 	out.brightness = Clamp(s.brightness, 0.01f, 4.0f);
 	out.ssr = Clamp(s.ssr, 0.0f, 1.0f);
+	const auto divisor = [](int d) { return d <= 1 ? 1 : d == 2 ? 2 : 4; };
+	out.ssrDivisor = divisor(s.ssrDivisor);
+	out.causticsDivisor = divisor(s.causticsDivisor);
 	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 2.0f);
 	out.waveFresnel = Clamp(s.waveFresnel, 0.0f, 1.0f);
 	out.waveFresnelFar = Clamp(s.waveFresnelFar, 0.0f, 1.0f);
@@ -130,6 +134,7 @@ static void ReadSettings(const char* S, WaterSettings& s)
 	s.waveSize = IniFloat(S, "WaveSize", s.waveSize);
 	s.waveStrength = IniFloat(S, "WaveStrength", s.waveStrength);
 	s.waveDepth = IniFloat(S, "WaveDepth", s.waveDepth);
+	s.rippleDepth = IniFloat(S, "RippleDepth", s.rippleDepth);
 	s.waveSpeed = IniFloat(S, "WaveSpeed", s.waveSpeed);
 	s.windDirection = IniFloat(S, "WindDirection", s.windDirection);
 	s.clarity = IniFloat(S, "Clarity", s.clarity);
@@ -138,6 +143,7 @@ static void ReadSettings(const char* S, WaterSettings& s)
 	s.sunGlints = IniFloat(S, "SunGlints", s.sunGlints);
 	s.shoreFoam = IniFloat(S, "ShoreFoam", s.shoreFoam);
 	s.caustics = IniFloat(S, "Caustics", s.caustics);
+	s.causticsDivisor = IniInt(S, "CausticsResolution", s.causticsDivisor);
 	s.causticsShade = IniFloat(S, "CausticsInShade", s.causticsShade);
 	s.causticsSize = IniFloat(S, "CausticsSize", s.causticsSize);
 	s.nightBrightness = IniFloat(S, "NightBrightness", s.nightBrightness);
@@ -148,6 +154,7 @@ static void ReadSettings(const char* S, WaterSettings& s)
 	s.saturation = IniFloat(S, "Saturation", s.saturation);
 	s.brightness = IniFloat(S, "Brightness", s.brightness);
 	s.ssr = IniFloat(S, "ScreenSpaceReflections", s.ssr);
+	s.ssrDivisor = IniInt(S, "ReflectionResolution", s.ssrDivisor);
 	s.reflectionStrength = IniFloat(S, "ReflectionStrength", s.reflectionStrength);
 	s.waveFresnel = IniFloat(S, "WaveFresnel", s.waveFresnel);
 	s.waveFresnelFar = IniFloat(S, "WaveFresnelFar", s.waveFresnelFar);
@@ -174,11 +181,11 @@ bool Water_Init()
 		if (!g_enabled)
 			continue;
 		const WaterSettings& v = g_loc[l];
-		LogInfo("Water, %s: waves size %.2f, strength %.2f, depth %.2f, speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
-				"distortion %.2f, glints %.2f, shore foam %.2f, caustics %.2f (in shade %.2f, size %.2f), night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f, reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
-			core::LocationName(l), (double)v.waveSize, (double)v.waveStrength, (double)v.waveDepth, (double)v.waveSpeed, (double)v.windDirection, (double)v.clarity,
-			(double)v.refraction, (double)v.reflectionDistortion, (double)v.sunGlints, (double)v.shoreFoam, (double)v.caustics, (double)v.causticsShade, (double)v.causticsSize, (double)v.nightBrightness, (double)v.nightReflections,
-			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr,
+		LogInfo("Water, %s: waves size %.2f, strength %.2f, depth %.2f (ripples %.2f), speed %.2f towards %.0f deg; clarity %.1f m, refraction %.2f, reflection "
+				"distortion %.2f, glints %.2f, shore foam %.2f, caustics %.2f (at 1/%d of the resolution, in shade %.2f, size %.2f), night brightness %.2f, night reflections %.2f, tint %.2f %.2f %.2f, saturation %.2f, brightness %.2f, SSR %.2f (at 1/%d of the resolution), reflection strength %.2f, wave Fresnel %.2f (to %.2f at %.0f m, curve %.2f; 0 = off).",
+			core::LocationName(l), (double)v.waveSize, (double)v.waveStrength, (double)v.waveDepth, (double)v.rippleDepth, (double)v.waveSpeed, (double)v.windDirection, (double)v.clarity,
+			(double)v.refraction, (double)v.reflectionDistortion, (double)v.sunGlints, (double)v.shoreFoam, (double)v.caustics, v.causticsDivisor, (double)v.causticsShade, (double)v.causticsSize, (double)v.nightBrightness, (double)v.nightReflections,
+			(double)v.tint[0], (double)v.tint[1], (double)v.tint[2], (double)v.saturation, (double)v.brightness, (double)v.ssr, v.ssrDivisor,
 			(double)v.reflectionStrength, (double)v.waveFresnel, (double)v.waveFresnelFar, (double)v.waveFresnelDistance,
 			(double)v.waveFresnelCurve);
 	}
@@ -282,16 +289,16 @@ static const SamplerSpec kSamplers[] = {
 };
 static const int kShadowSamplers = 2; // the last two
 
-// Our constants (c200-c218, the pre-pass's and PS_Water's alike) and samplers. The game's s7, s8, s12, s14
+// Our constants (c200-c221, the pre-pass's and PS_Water's alike) and samplers. The game's s7, s8, s12, s14
 // and s15 stay as they are.
 enum
 {
 	kOurConstReg = 200,
-	kOurConstCount = 19,
+	kOurConstCount = 22,
 	kSamplerScene = 1,
 	kSamplerWaveA = 2,
 	kSamplerWaveB = 3,
-	kSamplerPattern = 4,  // the caustics' pattern (the pre-pass reads it)
+	kSamplerPattern = 4,  // the caustics' pattern (the pre-pass reads it), then their own target at a lower resolution (PS_Water does)
 	kSamplerBedLight = 5, // the pre-pass's targets (PS_Water reads them)
 	kSamplerSsr = 6,
 	kOurSamplerFirst = kSamplerScene,
@@ -570,13 +577,31 @@ static unsigned g_causticsFrame = ~0u;     // the frame the pattern was made for
 enum
 {
 	PRE_NONE,
-	PRE_CAUSTICS, // the relief, the caustics
+	PRE_CAUSTICS,   // the relief, the caustics
 	PRE_SSR,
-	PRE_BOTH, // all, into two targets at once
+	PRE_BOTH,       // all, into two targets at once
+	PRE_RELIEF,     // the relief without the caustics
+	PRE_RELIEF_SSR, // ... and the reflections
+	// Into a smaller target, in passes of their own after the relief's, which they read.
+	PRE_CAUSTICS_LOW,
+	PRE_SSR_LOW,
 	kPreKinds,
 };
-static int g_prePass = PRE_NONE;
+// What a kind makes.
+enum
+{
+	MADE_BED = 1,   // g_bedLight
+	MADE_SSR = 2,   // g_ssr
+	MADE_LIGHT = 4, // g_causticLight
+};
+static const int kPreMakes[kPreKinds] = { 0, MADE_BED, MADE_SSR, MADE_BED | MADE_SSR, MADE_BED, MADE_BED | MADE_SSR, MADE_LIGHT, MADE_SSR };
+static int g_prePlan[3];                 // this draw's passes
+static int g_prePlanned = 0, g_preDone = 0;
+static int g_preMade = 0;                // what they have made so far
+static UINT g_ssrDivisor = 1;            // the reflections' target is the scene's size over this
+static UINT g_causticsDivisor = 1;       // ... and the caustics' (at 1 they share g_bedLight); their pattern's: CausticPatternDivisor
 static IDirect3DPixelShader9* g_psPre[kPreKinds][kLayouts];
+static core::RenderTarget g_causticLight; // the caustics' own target at a lower resolution (made with the pattern)
 static core::RenderTarget g_bedLight, g_ssr; // what the caustics multiply the scene by, and the relief; the reflections
 static bool g_bedOk = false;                 // its shaders could be created
 static bool g_ssrOk = false;                 // its shaders could be created
@@ -616,6 +641,7 @@ static void ReleaseCaustics()
 	g_causticWaves.Release();
 	g_caustics.Release();
 	g_causticsScratch.Release();
+	g_causticLight.Release();
 	core::ReleaseObject(g_gridVb);
 	core::ReleaseObject(g_gridIb);
 	g_causticsFrame = ~0u;
@@ -649,6 +675,7 @@ static void Fail(const char* what, HRESULT hr)
 
 void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
 {
+	g_failed = false; // what stopped it on the last device needn't here
 	g_canRead = !(flags & D3DCREATE_PUREDEVICE);
 	if (!g_enabled)
 		return;
@@ -672,7 +699,7 @@ void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
 	g_bedOk = g_ssrOk = true;
 	g_bothOk = caps.NumSimultaneousRTs >= 2;
 	if (!g_bothOk)
-		LogInfo("Water: the GPU draws into one render target at a time: no screen-space reflections while the caustics or the wave depth are on.");
+		LogInfo("Water: the GPU draws into one render target at a time: no screen-space reflections at full resolution while the caustics or the wave depth are on.");
 	// The wave tiles are filtered FP16 render targets with mipmaps.
 	IDirect3D9* d3d = nullptr;
 	D3DDEVICE_CREATION_PARAMETERS cp = {};
@@ -731,6 +758,10 @@ static HRESULT CreatePrePassShaders(IDirect3DDevice9* dev, int kind)
 		{ kPreCausticsPs, kPreCausticsNsPs, kPreCausticsT1Ps, kPreCausticsT1NsPs },
 		{ kPreSsrPs, kPreSsrPs, kPreSsrT1Ps, kPreSsrT1Ps }, // no shadow in it: the same for the layouts without one
 		{ kPrePassPs, kPrePassNsPs, kPrePassT1Ps, kPrePassT1NsPs },
+		{ kPreReliefPs, kPreReliefPs, kPreReliefT1Ps, kPreReliefT1Ps },
+		{ kPreReliefSsrPs, kPreReliefSsrPs, kPreReliefSsrT1Ps, kPreReliefSsrT1Ps },
+		{ kPreCausticsLowPs, kPreCausticsLowNsPs, kPreCausticsLowT1Ps, kPreCausticsLowT1NsPs },
+		{ kPreSsrLowPs, kPreSsrLowPs, kPreSsrLowT1Ps, kPreSsrLowT1Ps },
 	};
 	HRESULT hr = S_OK;
 	for (int l = 0; SUCCEEDED(hr) && l < kLayouts; l++)
@@ -738,6 +769,8 @@ static HRESULT CreatePrePassShaders(IDirect3DDevice9* dev, int kind)
 			hr = D.CreatePixelShader(dev, kCode[kind][l], &g_psPre[kind][l]);
 	return hr;
 }
+
+static UINT LowSize(UINT full, UINT divisor) { return (full + divisor - 1) / divisor; }
 
 // What the caustics' pattern needs (its shaders once a device). It's optional: a failure is tried again
 // later, and the water draws without them.
@@ -755,7 +788,7 @@ static bool EnsureCaustics(IDirect3DDevice9* dev)
 		const D3DVERTEXELEMENT9 decl[] = { { 0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 }, D3DDECL_END() };
 		bool ok = SUCCEEDED(hr = dev->CreateVertexDeclaration(decl, &g_gridDecl)) && SUCCEEDED(hr = D.CreatePixelShader(dev, kCausticsSplatPs, &g_psSplat)) &&
 			SUCCEEDED(hr = D.CreatePixelShader(dev, kCausticsFilterPs, &g_psCausticsFilter));
-		ok = ok && SUCCEEDED(hr = D.CreateVertexShader(dev, kCausticsSplatVs, &g_vsSplat));
+		ok = ok && SUCCEEDED(hr = CreatePrePassShaders(dev, PRE_CAUSTICS_LOW)) && SUCCEEDED(hr = D.CreateVertexShader(dev, kCausticsSplatVs, &g_vsSplat));
 		if (!ok)
 		{
 			LogWarn("Water: could not create the caustics' shaders (0x%08lX): the water goes without them.", hr);
@@ -792,9 +825,12 @@ static bool EnsureCaustics(IDirect3DDevice9* dev)
 			}
 		g_gridIb->Unlock();
 	}
-	ok = ok && SUCCEEDED(hr) && SUCCEEDED(hr = g_causticWaves.Create(dev, kCausticGrid, kCausticGrid, D3DFMT_A16B16G16R16F)) &&
-		SUCCEEDED(hr = g_causticsScratch.Create(dev, kCausticSize, kCausticSize, D3DFMT_A16B16G16R16F, kCausticLevels)) &&
-		SUCCEEDED(hr = g_caustics.Create(dev, kCausticSize, kCausticSize, D3DFMT_A16B16G16R16F, kCausticLevels));
+	const int divisor = CausticPatternDivisor((int)g_causticsDivisor);
+	const UINT grid = kCausticGrid / divisor, size = kCausticSize / divisor, levels = (UINT)CausticLevels(divisor);
+	ok = ok && SUCCEEDED(hr) && SUCCEEDED(hr = g_causticWaves.Create(dev, grid, grid, D3DFMT_A16B16G16R16F)) &&
+		SUCCEEDED(hr = g_causticsScratch.Create(dev, size, size, D3DFMT_A16B16G16R16F, levels)) &&
+		SUCCEEDED(hr = g_caustics.Create(dev, size, size, D3DFMT_A16B16G16R16F, levels)) &&
+		(g_causticsDivisor == 1 || SUCCEEDED(hr = g_causticLight.Create(dev, LowSize(g_w, g_causticsDivisor), LowSize(g_h, g_causticsDivisor), D3DFMT_A16B16G16R16F)));
 	if (!ok)
 	{
 		ReleaseCaustics();
@@ -802,7 +838,7 @@ static bool EnsureCaustics(IDirect3DDevice9* dev)
 		return false;
 	}
 	g_causticsRetry.Succeeded();
-	LogInfo("Water: caustics ready (%d px pattern, %d x %d cells of light).", (int)kCausticSize, (int)kCausticGrid, (int)kCausticGrid);
+	LogInfo("Water: caustics ready (%d px pattern, %d x %d cells of light).", (int)size, (int)grid, (int)grid);
 	return true;
 }
 
@@ -816,6 +852,8 @@ static bool EnsureBedLight(IDirect3DDevice9* dev)
 	if (!g_bedRetry.Due())
 		return false;
 	HRESULT hr = CreatePrePassShaders(dev, PRE_CAUSTICS);
+	if (SUCCEEDED(hr))
+		hr = CreatePrePassShaders(dev, PRE_RELIEF);
 	if (FAILED(hr))
 	{
 		LogWarn("Water: could not create the shaders for the wave depth and the caustics (0x%08lX): the water goes without them.", hr);
@@ -837,18 +875,24 @@ static bool EnsureSsr(IDirect3DDevice9* dev)
 {
 	if (!g_ssrOk)
 		return false;
+	if (g_ssrDivisor != (UINT)g_set.ssrDivisor)
+	{
+		g_ssr.Release(); // another size
+		g_ssrDivisor = (UINT)g_set.ssrDivisor;
+		g_ssrRetry.Reset();
+	}
 	if (g_ssr.tex)
 		return true;
 	if (!g_ssrRetry.Due())
 		return false;
-	HRESULT hr = CreatePrePassShaders(dev, PRE_SSR);
+	HRESULT hr = CreatePrePassShaders(dev, g_ssrDivisor > 1 ? PRE_SSR_LOW : PRE_SSR);
 	if (FAILED(hr))
 	{
 		LogWarn("Water: could not create the screen-space reflections' shaders (0x%08lX): the water goes without them.", hr);
 		g_ssrOk = false;
 		return false;
 	}
-	if (FAILED(hr = g_ssr.Create(dev, g_w, g_h, D3DFMT_A16B16G16R16F)))
+	if (FAILED(hr = g_ssr.Create(dev, LowSize(g_w, g_ssrDivisor), LowSize(g_h, g_ssrDivisor), D3DFMT_A16B16G16R16F)))
 	{
 		g_ssr.Release();
 		g_ssrRetry.Failed("could not create the screen-space reflections' target", hr);
@@ -948,13 +992,16 @@ static void MakeCaustics(IDirect3DDevice9* dev, double time)
 	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
 	dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 
+	// The setting's resolution.
+	const int divisor = CausticPatternDivisor((int)g_causticsDivisor), grid = kCausticGrid / divisor, margin = kCausticMargin / divisor, pixels = kCausticSize / divisor;
+
 	// The slopes: both tiles' waves, one over the other.
-	core::SetTarget(dev, g_causticWaves.surf, kCausticGrid, kCausticGrid);
+	core::SetTarget(dev, g_causticWaves.surf, grid, grid);
 	dev->SetPixelShader(g_psWaves);
 	for (int k = 0; k < 2; k++)
 	{
 		float c0[4], c[kWaves][4];
-		CausticWaveConstants(k ? g_tileCaustic : g_tileA, time, c0, c);
+		CausticWaveConstants(k ? g_tileCaustic : g_tileA, time, c0, c, divisor);
 		dev->SetPixelShaderConstantF(0, c0, 1);
 		dev->SetPixelShaderConstantF(8, c[0], kWaves);
 		dev->SetRenderState(D3DRS_ALPHABLENDENABLE, k ? TRUE : FALSE);
@@ -967,7 +1014,7 @@ static void MakeCaustics(IDirect3DDevice9* dev, double time)
 	DWORD sampWas[kStateCount] = {};
 	for (int i = 0; i < kStateCount; i++)
 		dev->GetSamplerState(D3DVERTEXTEXTURESAMPLER0, kStates[i], &sampWas[i]);
-	core::SetTarget(dev, g_causticsScratch.surf, kCausticSize, kCausticSize);
+	core::SetTarget(dev, g_causticsScratch.surf, pixels, pixels);
 	D.ColorFill(dev, g_causticsScratch.surf, nullptr, 0);
 	D.SetTexture(dev, D3DVERTEXTEXTURESAMPLER0, g_causticWaves.tex);
 	wrap(D3DVERTEXTEXTURESAMPLER0, D3DTEXF_POINT, D3DTEXF_NONE);
@@ -976,17 +1023,17 @@ static void MakeCaustics(IDirect3DDevice9* dev, double time)
 	dev->SetVertexDeclaration(g_gridDecl);
 	dev->SetStreamSource(0, g_gridVb, 0, 2 * sizeof(float));
 	dev->SetIndices(g_gridIb);
-	const float size[4] = { (float)kCausticSize, 0, 0, 0 };
+	const float size[4] = { (float)pixels, 0, 0, 0 };
 	D.SetVertexShaderConstantF(dev, 1, size, 1);
 	dev->SetPixelShaderConstantF(1, size, 1);
 	float depth = kCausticDepth0; // over the wave size, as is the tile's size
 	for (int k = 0; k < kCausticDepths; k++, depth *= kCausticRatio)
 	{
 		dev->SetRenderState(D3DRS_COLORWRITEENABLE, 1u << k);
-		for (int y = -kCausticMargin; y < kCausticGrid + kCausticMargin; y += kCausticChunk)
-			for (int x = -kCausticMargin; x < kCausticGrid + kCausticMargin; x += kCausticChunk)
+		for (int y = -margin; y < grid + margin; y += kCausticChunk)
+			for (int x = -margin; x < grid + margin; x += kCausticChunk)
 			{
-				const float c0[4] = { (float)x, (float)y, 1.0f / kCausticGrid, kCausticBend * depth * g_set.waveStrength / kTileA };
+				const float c0[4] = { (float)x, (float)y, 1.0f / (float)grid, kCausticBend * depth * g_set.waveStrength / kTileA };
 				D.SetVertexShaderConstantF(dev, 0, c0, 1);
 				dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, (kCausticChunk + 1) * (kCausticChunk + 1), 0, 2 * kCausticChunk * kCausticChunk);
 			}
@@ -1004,16 +1051,16 @@ static void MakeCaustics(IDirect3DDevice9* dev, double time)
 	D.SetVertexShader(dev, g_vsFull);
 	D.SetPixelShader(dev, g_psCausticsFilter);
 	wrap(0, D3DTEXF_LINEAR, D3DTEXF_POINT);
-	for (UINT l = 0; l < kCausticLevels; l++)
+	for (UINT l = 0; l < (UINT)CausticLevels(divisor); l++)
 	{
 		IDirect3DSurface9 *to = nullptr, *copy = nullptr;
 		if (FAILED((l ? g_causticsScratch : g_caustics).tex->GetSurfaceLevel(l, &to)))
 			break;
-		const float src = (float)(kCausticSize >> (l ? l - 1 : 0));
-		const float c0[4] = { 1.0f / (float)(kCausticSize >> l), (l ? 0.75f : 0.5f) / src, l ? (float)(l - 1) : 0.0f, l ? 0.0f : kCausticSunBlur / src };
+		const float src = (float)(pixels >> (l ? l - 1 : 0));
+		const float c0[4] = { 1.0f / (float)(pixels >> l), (l ? 0.75f : 0.5f) / src, l ? (float)(l - 1) : 0.0f, l ? 0.0f : kCausticSunBlur / (float)kCausticSize };
 		dev->SetPixelShaderConstantF(0, c0, 1);
 		D.SetTexture(dev, 0, (l ? g_caustics : g_causticsScratch).tex);
-		core::SetTarget(dev, to, kCausticSize >> l, kCausticSize >> l);
+		core::SetTarget(dev, to, pixels >> l, pixels >> l);
 		core::DrawFullscreen(dev);
 		if (l && SUCCEEDED(g_caustics.tex->GetSurfaceLevel(l, &copy)))
 		{
@@ -1029,7 +1076,13 @@ static void MakeTiles(IDirect3DDevice9* dev)
 {
 	BuildTiles();
 	const double time = g_waveClock.Advance(Seconds(), g_set.waveSpeed);
-	const bool caustics = g_set.caustics > 0.0f && EnsureBedLight(dev) && EnsureCaustics(dev);
+	if (g_causticsDivisor != (UINT)g_set.causticsDivisor)
+	{
+		ReleaseCaustics(); // other sizes
+		g_causticsDivisor = (UINT)g_set.causticsDivisor;
+		g_causticsRetry.Reset();
+	}
+	const bool caustics = g_set.caustics > 0.0f && (g_causticsDivisor > 1 || EnsureBedLight(dev)) && EnsureCaustics(dev);
 	g_passState.Save(dev);
 	g_passState.BeginPasses(dev, g_decl, g_vsFull);
 	dev->SetPixelShader(g_psWaves);
@@ -1051,7 +1104,9 @@ static bool HasRelief() { return g_set.waveDepth > 0.0f && g_set.waveStrength > 
 static void ClearPrePassTargets(IDirect3DDevice9* dev)
 {
 	const unsigned frame = core::Scene().frame;
-	const bool bed = (g_causticsFrame == frame || HasRelief()) && EnsureBedLight(dev), ssr = g_set.ssr > 0.0f && EnsureSsr(dev);
+	if (g_causticsFrame == frame && g_causticsDivisor > 1)
+		D.ColorFill(dev, g_causticLight.surf, nullptr, D3DCOLOR_ARGB(255, 255, 255, 255)); // no change
+	const bool bed = ((g_causticsFrame == frame && g_causticsDivisor == 1) || HasRelief()) && EnsureBedLight(dev), ssr = g_set.ssr > 0.0f && EnsureSsr(dev);
 	if (bed)
 	{
 		D.ColorFill(dev, g_bedLight.surf, nullptr, D3DCOLOR_ARGB(0, 255, 255, 255)); // 1: the light as it is; alpha 0: no relief
@@ -1063,10 +1118,10 @@ static void ClearPrePassTargets(IDirect3DDevice9* dev)
 		g_ssrFrame = frame;
 	}
 	HRESULT hr = S_OK;
-	if (bed && ssr && g_bothOk && FAILED(hr = CreatePrePassShaders(dev, PRE_BOTH)))
+	if (bed && ssr && g_ssrDivisor == 1 && g_bothOk && (FAILED(hr = CreatePrePassShaders(dev, PRE_BOTH)) || FAILED(hr = CreatePrePassShaders(dev, PRE_RELIEF_SSR))))
 	{
 		LogWarn("Water: could not create the shaders for the wave depth, caustics and screen-space reflections at once "
-				"(0x%08lX): no screen-space reflections while either of the others is on.", hr);
+				"(0x%08lX): no screen-space reflections at full resolution while either of the others is on.", hr);
 		g_bothOk = false;
 	}
 }
@@ -1103,8 +1158,13 @@ static void SetSceneSampler(IDirect3DDevice9* dev)
 // None where nothing was made for this draw: PS_Water's strengths are 0 then (Swap), and it isn't used.
 static void SetPrePassTextures(IDirect3DDevice9* dev, int made)
 {
-	D.SetTexture(dev, kSamplerBedLight, made == PRE_CAUSTICS || made == PRE_BOTH ? g_bedLight.tex : nullptr);
-	D.SetTexture(dev, kSamplerSsr, made == PRE_SSR || made == PRE_BOTH ? g_ssr.tex : nullptr);
+	D.SetTexture(dev, kSamplerBedLight, made & MADE_BED ? g_bedLight.tex : nullptr);
+	D.SetTexture(dev, kSamplerSsr, made & MADE_SSR ? g_ssr.tex : nullptr);
+	if (made & MADE_LIGHT) // in the pattern's place, which nothing after them reads
+	{
+		D.SetTexture(dev, kSamplerPattern, g_causticLight.tex);
+		core::SetSamplerClamp(dev, kSamplerPattern, D3DTEXF_LINEAR);
+	}
 }
 
 // How much it's night, 0-1: from the game's clock (full from 21:00 to 5:00, none from 7:00 to 19:00,
@@ -1219,10 +1279,32 @@ static void Swap(IDirect3DDevice9* dev)
 	// the relief and the caustics go before the reflections: the planar ones are still there.)
 	const unsigned now = core::Scene().frame;
 	const bool pre = g_set.debugView != kDebugViewDraws, bed = pre && g_bedFrame == now;
-	const bool relief = bed && HasRelief(), caustics = bed && g_set.caustics > 0.0f && g_causticsFrame == now;
-	const bool ssr = pre && g_set.ssr > 0.0f && g_ssrFrame == now && (!(relief || caustics) || g_bothOk);
-	g_prePass = relief || caustics ? (ssr ? PRE_BOTH : PRE_CAUSTICS) : ssr ? PRE_SSR : PRE_NONE;
-	const Relief rel = MakeRelief(g_tileA, relief ? g_set.waveDepth * g_set.waveStrength : 0.0f);
+	const bool causticsLow = pre && g_causticsDivisor > 1 && g_set.caustics > 0.0f && g_causticsFrame == now;
+	const bool relief = bed && HasRelief(), causticsFull = bed && g_causticsDivisor == 1 && g_set.caustics > 0.0f && g_causticsFrame == now;
+	const bool caustics = causticsFull || causticsLow, full = relief || causticsFull;
+	const bool ssr = pre && g_set.ssr > 0.0f && g_ssrFrame == now && (!full || g_ssrDivisor > 1 || g_bothOk);
+	const bool ssrLow = ssr && g_ssrDivisor > 1, ssrFull = ssr && !ssrLow;
+	g_prePlanned = g_preDone = g_preMade = 0;
+	if (full || ssrFull)
+		g_prePlan[g_prePlanned++] = causticsFull ? (ssrFull ? PRE_BOTH : PRE_CAUSTICS) : relief ? (ssrFull ? PRE_RELIEF_SSR : PRE_RELIEF) : PRE_SSR;
+	if (causticsLow)
+		g_prePlan[g_prePlanned++] = PRE_CAUSTICS_LOW;
+	if (ssrLow)
+		g_prePlan[g_prePlanned++] = PRE_SSR_LOW;
+	// A smaller target's size and offset (c_SsrRes, c_CausticsRes).
+	float ssrRes[4] = {}, causticsRes[4] = {};
+	const auto lowRes = [](float res[4], UINT divisor) {
+		const float w = (float)LowSize(g_w, divisor), h = (float)LowSize(g_h, divisor);
+		res[0] = 1.0f / w;
+		res[1] = 1.0f / h;
+		res[2] = 0.5f / w - 0.5f / (float)g_w;
+		res[3] = 0.5f / h - 0.5f / (float)g_h;
+	};
+	if (ssrLow)
+		lowRes(ssrRes, g_ssrDivisor);
+	if (causticsLow)
+		lowRes(causticsRes, g_causticsDivisor);
+	const Relief rel = MakeRelief(g_tileA, g_tileB, relief ? g_set.waveDepth * g_set.waveStrength : 0.0f, g_set.rippleDepth);
 	float onX[4], onY[4];
 	OnTiles(g_tileA, onX, onY);
 	// The shade on what's under the water: the sun shadow matrix the game gave the water's vertex shader.
@@ -1270,6 +1352,9 @@ static void Swap(IDirect3DDevice9* dev)
 		{ rel.tileA, rel.swell, rel.sd, rel.top },
 		{ onX[0], onX[1], onX[2], onX[3] },
 		{ onY[0], onY[1], onY[2], onY[3] },
+		{ rel.ripples, rel.slope, rel.step, rel.reach },
+		{ ssrRes[0], ssrRes[1], ssrRes[2], ssrRes[3] },
+		{ causticsRes[0], causticsRes[1], causticsRes[2], causticsRes[3] },
 	};
 	dev->SetPixelShaderConstantF(kOurConstReg, c[0], kOurConstCount);
 
@@ -1284,8 +1369,8 @@ static void Swap(IDirect3DDevice9* dev)
 		SetWaveSampler(dev, kSamplerPattern);
 	}
 	core::SetSamplerClamp(dev, kSamplerBedLight, D3DTEXF_LINEAR); // like the scene copy: the refraction reads both
-	core::SetSamplerClamp(dev, kSamplerSsr, D3DTEXF_POINT);       // this very pixel's
-	SetPrePassTextures(dev, PRE_NONE); // the pre-pass draws into them first
+	core::SetSamplerClamp(dev, kSamplerSsr, ssrLow ? D3DTEXF_LINEAR : D3DTEXF_POINT); // full size: this very pixel's
+	SetPrePassTextures(dev, 0); // the pre-pass draws into them first
 
 	// Blended over the straight view of what's under it only at the soft edge (alpha); everywhere
 	// else PS_Water's colour already holds what shows through.
@@ -1411,7 +1496,9 @@ void Water_BeforeDraw(IDirect3DDevice9* dev)
 // The pre-pass: the water mesh into the relief's and caustics' target and the reflections' first (shaders/water.hlsl).
 // Same vertex shader, constants, textures and depth test as the draw itself (so only where it will show);
 // the targets, the shader and these states change, and AfterPrePass puts them back. (The alpha test is off
-// already: Swap.)
+// already: Swap.) Caustics and reflections at a lower resolution come in passes of their own after it, which read
+// the relief it made: scaled down, and without the depth test (the depth buffer is the scene's size: their
+// shaders look at the scene's depth themselves).
 static const DWORD kPrePassStates[][2] = {
 	{ D3DRS_ALPHABLENDENABLE, FALSE }, // each target has its own meaning, and render targets share the blending
 	{ D3DRS_ZWRITEENABLE, FALSE },
@@ -1419,21 +1506,30 @@ static const DWORD kPrePassStates[][2] = {
 	{ D3DRS_COLORWRITEENABLE, 0xF },
 	{ D3DRS_COLORWRITEENABLE1, 0xF },
 	{ D3DRS_SRGBWRITEENABLE, FALSE },
+	// From here for the smaller target only.
+	{ D3DRS_ZENABLE, D3DZB_FALSE },
+	{ D3DRS_STENCILENABLE, FALSE },
 };
+static const int kPrePassLowStates = 2;
 static const int kPrePassStateCount = sizeof(kPrePassStates) / sizeof(kPrePassStates[0]);
 static DWORD g_prePassWas[kPrePassStateCount];
+static int g_prePassStates; // how many of them this pass changed
 static IDirect3DSurface9* g_prePassRt[2]; // the draw's own targets (referenced)
 static D3DVIEWPORT9 g_prePassVp;
 static RECT g_prePassScissor;
 
 bool Water_BeforePrePass(IDirect3DDevice9* dev)
 {
-	if (!g_swapped || g_prePass == PRE_NONE)
+	if (!g_swapped || g_preDone == g_prePlanned)
 		return false;
+	const int kind = g_prePlan[g_preDone], makes = kPreMakes[kind];
+	const bool low = kind == PRE_CAUSTICS_LOW || kind == PRE_SSR_LOW;
 	if (FAILED(dev->GetRenderTarget(0, &g_prePassRt[0])) || !g_prePassRt[0])
 	{
 		g_prePassRt[0] = nullptr;
-		SetPrePassTextures(dev, g_prePass); // as cleared: nothing made
+		for (; g_preDone < g_prePlanned; g_preDone++)
+			g_preMade |= kPreMakes[g_prePlan[g_preDone]];
+		SetPrePassTextures(dev, g_preMade); // as cleared: nothing made
 		return false;
 	}
 	core::GpuTimer_Begin(dev, core::GT_WATER);
@@ -1442,23 +1538,40 @@ bool Water_BeforePrePass(IDirect3DDevice9* dev)
 	// Render target 1: TAA's water mask while it's bound (Swap), else the game's (none).
 	g_prePassRt[1] = nullptr;
 	dev->GetRenderTarget(1, &g_prePassRt[1]);
-	D.SetRenderTarget(dev, 0, g_prePass == PRE_SSR ? g_ssr.surf : g_bedLight.surf); // resets the viewport and the scissor rectangle
-	D.SetRenderTarget(dev, 1, g_prePass == PRE_BOTH ? g_ssr.surf : nullptr);
-	D.SetViewport(dev, &g_prePassVp);
-	dev->SetScissorRect(&g_prePassScissor);
-	for (int i = 0; i < kPrePassStateCount; i++)
+	D.SetRenderTarget(dev, 0, makes & MADE_BED ? g_bedLight.surf : makes & MADE_LIGHT ? g_causticLight.surf : g_ssr.surf); // resets the viewport and the scissor rectangle
+	D.SetRenderTarget(dev, 1, makes == (MADE_BED | MADE_SSR) ? g_ssr.surf : nullptr);
+	D3DVIEWPORT9 vp = g_prePassVp;
+	RECT scissor = g_prePassScissor;
+	if (low)
+	{
+		const UINT divisor = kind == PRE_SSR_LOW ? g_ssrDivisor : g_causticsDivisor, w = LowSize(g_w, divisor), h = LowSize(g_h, divisor);
+		vp.X = vp.X * w / g_w;
+		vp.Y = vp.Y * h / g_h;
+		vp.Width = vp.Width * w / g_w ? vp.Width * w / g_w : 1;
+		vp.Height = vp.Height * h / g_h ? vp.Height * h / g_h : 1;
+		scissor.left = scissor.left * (LONG)w / (LONG)g_w;
+		scissor.top = scissor.top * (LONG)h / (LONG)g_h;
+		scissor.right = (scissor.right * (LONG)w + (LONG)g_w - 1) / (LONG)g_w;
+		scissor.bottom = (scissor.bottom * (LONG)h + (LONG)g_h - 1) / (LONG)g_h;
+	}
+	D.SetViewport(dev, &vp);
+	dev->SetScissorRect(&scissor);
+	g_prePassStates = low ? kPrePassStateCount : kPrePassStateCount - kPrePassLowStates;
+	for (int i = 0; i < g_prePassStates; i++)
 	{
 		dev->GetRenderState((D3DRENDERSTATETYPE)kPrePassStates[i][0], &g_prePassWas[i]);
 		dev->SetRenderState((D3DRENDERSTATETYPE)kPrePassStates[i][0], kPrePassStates[i][1]);
 	}
-	D.SetPixelShader(dev, g_psPre[g_prePass][g_cur.layout]);
+	D.SetPixelShader(dev, g_psPre[kind][g_cur.layout]);
+	g_preDone++;
+	g_preMade |= makes;
 	return true;
 }
 
 void Water_AfterPrePass(IDirect3DDevice9* dev)
 {
 	D.SetPixelShader(dev, g_mainPs);
-	for (int i = 0; i < kPrePassStateCount; i++)
+	for (int i = 0; i < g_prePassStates; i++)
 		dev->SetRenderState((D3DRENDERSTATETYPE)kPrePassStates[i][0], g_prePassWas[i]);
 	for (DWORD i = 0; i < 2; i++)
 	{
@@ -1467,7 +1580,7 @@ void Water_AfterPrePass(IDirect3DDevice9* dev)
 	}
 	D.SetViewport(dev, &g_prePassVp);
 	dev->SetScissorRect(&g_prePassScissor);
-	SetPrePassTextures(dev, g_prePass); // targets no more
+	SetPrePassTextures(dev, g_preMade); // targets no more
 	core::GpuTimer_End(core::GT_WATER);
 }
 
@@ -1476,7 +1589,7 @@ void Water_AfterDraw(IDirect3DDevice9* dev)
 	if (!g_swapped)
 		return;
 	g_swapped = false;
-	g_prePass = PRE_NONE;
+	g_prePlanned = g_preDone = g_preMade = 0;
 	g_drawState->Apply();
 	if (g_maskBound)
 	{
@@ -1512,7 +1625,7 @@ void Water_OnLostDevice()
 	g_causticsRetry.Reset();
 	g_bedRetry.Reset();
 	g_ssrRetry.Reset();
-	g_prePass = PRE_NONE;
+	g_prePlanned = g_preDone = g_preMade = 0;
 	g_copyValid = false;
 	g_swapped = false;
 	g_wavesFrame = ~0u;

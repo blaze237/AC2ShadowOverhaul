@@ -1,4 +1,4 @@
-// In-game water menu (F7): see menu.cpp.
+// In-game water menu (opened from the main menu): see menu.cpp.
 #pragma once
 
 #include <d3d9.h>

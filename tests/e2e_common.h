@@ -244,6 +244,10 @@ static const E2EShader kE2EShaders[] = {
 	// The water's pre-pass: a water draw, made into targets of its own first.
 	{ water::kPreCausticsPs, sizeof(water::kPreCausticsPs), FX_WATER, "pre-caustics" },
 	{ water::kPreSsrPs, sizeof(water::kPreSsrPs), FX_WATER, "pre-ssr" },
+	{ water::kPreSsrLowPs, sizeof(water::kPreSsrLowPs), FX_WATER, "pre-low-ssr" },
+	{ water::kPreReliefPs, sizeof(water::kPreReliefPs), FX_WATER, "pre-relief" },
+	{ water::kPreReliefSsrPs, sizeof(water::kPreReliefSsrPs), FX_WATER, "pre-relief-ssr" },
+	{ water::kPreCausticsLowPs, sizeof(water::kPreCausticsLowPs), FX_WATER, "pre-low-caustics" },
 	{ water::kPrePassPs, sizeof(water::kPrePassPs), FX_WATER, "pre-pass" }, // both
 };
 

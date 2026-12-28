@@ -87,6 +87,7 @@ lighting effects the 2009 renderer never had.
   - **Waves in 3D.** The game's water is a flat sheet. Here the view is traced through the heights of
     the waves, so near waves stand in front of the ones behind them and slide over each other as you
     move, and the waterline climbs and falls on walls, posts and steps (`WaveDepth`; 0 turns it off).
+    The small ripples can have relief of their own too (`RippleDepth`, off by default).
   - **Reflections and glints.** The game's own mirror reflection of the buildings is bent by the
     waves and blended in by viewing angle (Fresnel). Sun glints sparkle up close and spread into a
     soft glare on distant water instead of flickering. Both use the game's sun, shadows and cloud

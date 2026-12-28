@@ -358,6 +358,12 @@ suite_water() {
 			run "water: end to end, without the wave depth" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" flat
 			run "water: end to end, the wave depth alone" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" onlydepth
 			run "water: end to end, the wave depth and the reflections" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" depthssr
+			run "water: end to end, reflections at half resolution" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" half
+			run "water: end to end, caustics at half resolution" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" halfcaustics
+			run "water: end to end, caustics at a quarter, reflections at half" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" lowboth
+			run "water: end to end, caustics alone at half resolution" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" onlyhalfcaustics
+			run "water: end to end, reflections alone at a quarter" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" quarter
+			run "water: end to end, reflections at half resolution with one render target" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" halfonetarget
 			run "water: end to end, the \"which water draw\" view" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" draws
 			run "water: end to end, a GPU with one render target" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" onetarget
 			run "water: end to end, the wave depth's and caustics' target failing" e2e -- ./AssassinsCreedIIGame.exe "$WATER_SHADERS" nolight

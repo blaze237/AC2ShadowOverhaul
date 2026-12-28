@@ -43,7 +43,8 @@ int main()
 #define S(x) check(#x, x)
 	S(kWaterFullscreenVs), S(kWaterWavesPs), S(kWaterPs), S(kWaterNsPs), S(kWaterT1Ps), S(kWaterT1NsPs), S(kWaterDrawPs);
 	S(kCausticsSplatVs), S(kCausticsSplatPs), S(kCausticsFilterPs), S(kPreCausticsPs), S(kPreCausticsNsPs), S(kPreCausticsT1Ps), S(kPreCausticsT1NsPs);
-	S(kPreSsrPs), S(kPreSsrT1Ps), S(kPrePassPs), S(kPrePassNsPs), S(kPrePassT1Ps), S(kPrePassT1NsPs);
+	S(kPreSsrPs), S(kPreSsrT1Ps), S(kPreSsrLowPs), S(kPreSsrLowT1Ps), S(kPreReliefPs), S(kPreReliefT1Ps), S(kPreReliefSsrPs), S(kPreReliefSsrT1Ps),
+	S(kPreCausticsLowPs), S(kPreCausticsLowNsPs), S(kPreCausticsLowT1Ps), S(kPreCausticsLowT1NsPs), S(kPrePassPs), S(kPrePassNsPs), S(kPrePassT1Ps), S(kPrePassT1NsPs);
 	// The check itself: a broken shader must be refused.
 	DWORD bad[sizeof(kWaterDrawPs) / 4];
 	memcpy(bad, kWaterDrawPs, sizeof(bad));

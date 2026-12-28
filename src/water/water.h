@@ -50,7 +50,8 @@ struct WaterSettings
 	bool on;
 	float waveSize;     // scale of the wave tiles (1 = waves up to 6 m long on 10 m tiles)
 	float waveStrength; // slope scale
-	float waveDepth;    // the relief: the waves' heights times this (0 = off: a flat surface; 1 = their real height; 0-3)
+	float waveDepth;    // the relief: the waves' heights times this (0 = off: a flat surface; 1 = their real height; 0-10)
+	float rippleDepth;  // the ripples' (tile B's) share in the relief: their heights times this on top (0 = none, they ride on the waves as a flat picture; 0-10)
 	float waveSpeed;    // time scale
 	float windDirection; // degrees, the direction the waves run towards (0 = world +x, 90 = +y)
 	float clarity;      // metres: how far one sees into the water (the green-blue channels)
@@ -60,6 +61,7 @@ struct WaterSettings
 	float shoreFoam;    // 0 = none
 	float caustics;     // sunlight gathered by the waves on what's under the water: 0 = off, 1 = physical (0-3)
 	float causticsShade; // how strong they are out of the sun: in shade, on sides facing away (0-1, 0 = none)
+	int causticsDivisor; // their resolution on the screen: 1 = full, 2 = half, 4 = a quarter (and the pattern at half)
 	float causticsSize; // scale of their pattern (0.25-4, 1 = as the waves above make it)
 	float nightBrightness;  // at night, the water's own light times 1 + this (0 = as the game lights it)
 	float nightReflections; // at night, the reflection times 1 + this
@@ -67,6 +69,7 @@ struct WaterSettings
 	float saturation;   // of the water's colour (0 = grey, 1 = the game's, up to 4)
 	float brightness;   // of the water's colour (0.01-4, 1 = the game's)
 	float ssr;          // screen-space reflections over the game's planar one: 0 = off, else strength (0..1)
+	int ssrDivisor;     // their resolution: 1 = the screen's, 2 = half (a quarter of the pixels), 4 = a quarter
 	float reflectionStrength; // the reflection's share (Fresnel) times this (0-2)
 	float waveFresnel;    // 0: the Fresnel of the calm surface everywhere; 1: of each wave's slope (patches at grazing angles)
 	// waveFresnel is the value at 0 m; with waveFresnelCurve > 0 it changes to waveFresnelFar by
@@ -105,7 +108,8 @@ void Water_AfterSetVertexShader(IDirect3DVertexShader9* vs);
 void Water_AfterSetPixelShader(IDirect3DPixelShader9* ps); // the game's shader (before soft shadows swap in theirs)
 void Water_BeforeDraw(IDirect3DDevice9* dev); // a water draw: the wave tiles, the scene copy, the swap
 // The pre-pass (relief, caustics, screen-space reflections): if BeforePrePass returns true, the hook makes the
-// game's draw once more first (into the pre-pass's targets), calls AfterPrePass, then makes the draw itself.
+// game's draw once more first (into the pre-pass's targets), calls AfterPrePass and asks again (reflections and
+// caustics at a lower resolution are passes of their own); then it makes the draw itself.
 bool Water_BeforePrePass(IDirect3DDevice9* dev);
 void Water_AfterPrePass(IDirect3DDevice9* dev);
 void Water_AfterDraw(IDirect3DDevice9* dev);  // puts back what the swap changed

@@ -22,6 +22,7 @@ enum
 	ITEM_LOCATION,
 	ITEM_STRENGTH,
 	ITEM_DEPTH,
+	ITEM_RIPPLE_DEPTH,
 	ITEM_SIZE,
 	ITEM_SPEED,
 	ITEM_DIRECTION,
@@ -31,6 +32,7 @@ enum
 	ITEM_GLINTS,
 	ITEM_FOAM,
 	ITEM_CAUSTICS,
+	ITEM_CAUSTICS_RES,
 	ITEM_CAUSTICS_SHADE,
 	ITEM_CAUSTICS_SIZE,
 	ITEM_NIGHT,
@@ -41,6 +43,7 @@ enum
 	ITEM_SATURATION,
 	ITEM_BRIGHTNESS,
 	ITEM_SSR,
+	ITEM_SSR_RES,
 	ITEM_REFL_STRENGTH,
 	ITEM_WAVE_FRESNEL,
 	ITEM_FRESNEL_FAR,
@@ -58,6 +61,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Settings for", nullptr, nullptr, false },
 	{ "Wave strength", "Water", "WaveStrength", true },
 	{ "Wave depth (3D)", "Water", "WaveDepth", true },
+	{ "Ripple depth (3D)", "Water", "RippleDepth", true },
 	{ "Wave size", "Water", "WaveSize", true },
 	{ "Wave speed", "Water", "WaveSpeed", true },
 	{ "Wind direction", "Water", "WindDirection", true },
@@ -67,6 +71,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Sun glints", "Water", "SunGlints", true },
 	{ "Shore foam", "Water", "ShoreFoam", true },
 	{ "Caustics", "Water", "Caustics", true },
+	{ "Caustics resolution", "Water", "CausticsResolution", false },
 	{ "Caustics in shade", "Water", "CausticsInShade", true },
 	{ "Caustics size", "Water", "CausticsSize", true },
 	{ "Night brightness", "Water", "NightBrightness", true },
@@ -77,6 +82,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Saturation", "Water", "Saturation", true },
 	{ "Brightness", "Water", "Brightness", true },
 	{ "Screen-space reflections", "Water", "ScreenSpaceReflections", true },
+	{ "Reflection resolution", "Water", "ReflectionResolution", false },
 	{ "Reflection strength", "Water", "ReflectionStrength", true },
 	{ "Wave Fresnel (near)", "Water", "WaveFresnel", true },
 	{ "Wave Fresnel far", "Water", "WaveFresnelFar", true },
@@ -93,6 +99,7 @@ float* FloatOf(WaterSettings& s, int item)
 	{
 	case ITEM_STRENGTH: return &s.waveStrength;
 	case ITEM_DEPTH: return &s.waveDepth;
+	case ITEM_RIPPLE_DEPTH: return &s.rippleDepth;
 	case ITEM_SIZE: return &s.waveSize;
 	case ITEM_SPEED: return &s.waveSpeed;
 	case ITEM_DIRECTION: return &s.windDirection;
@@ -120,6 +127,8 @@ float* FloatOf(WaterSettings& s, int item)
 	}
 	return nullptr;
 }
+
+int* DivisorOf(WaterSettings& s, int item) { return item == ITEM_CAUSTICS_RES ? &s.causticsDivisor : &s.ssrDivisor; }
 
 float StepOf(int item)
 {
@@ -177,6 +186,11 @@ protected:
 		}
 		else if (item == ITEM_ON)
 			snprintf(buf, n, "%s", s.on ? "ON" : "OFF");
+		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
+		{
+			const int divisor = *DivisorOf(s, item);
+			snprintf(buf, n, "%s", divisor == 1 ? "full" : divisor == 2 ? "half" : "quarter");
+		}
 		else if (item == ITEM_FRESNEL_CURVE)
 		{
 			if (s.waveFresnelCurve <= 0.0f)
@@ -184,7 +198,7 @@ protected:
 			else
 				snprintf(buf, n, "%.2f%s", (double)s.waveFresnelCurve, s.waveFresnelCurve == 1.0f ? " (linear)" : s.waveFresnelCurve > 1.0f ? " (rises late)" : " (rises early)");
 		}
-		else if ((item == ITEM_SSR && s.ssr <= 0.0f) || (item == ITEM_DEPTH && s.waveDepth <= 0.0f) || (item == ITEM_CAUSTICS && s.caustics <= 0.0f) || (item == ITEM_CAUSTICS_SHADE && s.causticsShade <= 0.0f))
+		else if ((item == ITEM_SSR && s.ssr <= 0.0f) || (item == ITEM_DEPTH && s.waveDepth <= 0.0f) || (item == ITEM_RIPPLE_DEPTH && s.rippleDepth <= 0.0f) || (item == ITEM_CAUSTICS && s.caustics <= 0.0f) || (item == ITEM_CAUSTICS_SHADE && s.causticsShade <= 0.0f))
 			snprintf(buf, n, "off");
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%s", Water_DebugViewName(s.debugView));
@@ -205,6 +219,8 @@ protected:
 			snprintf(buf, n, "%d", s.on ? 1 : 0);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%d", s.debugView);
+		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
+			snprintf(buf, n, "%d", *DivisorOf(s, item));
 		else if (item == ITEM_DIRECTION)
 			snprintf(buf, n, "%.0f", (double)s.windDirection);
 		else
@@ -232,6 +248,11 @@ protected:
 			s.on = dir > 0;
 		else if (item == ITEM_DEBUG)
 			s.debugView = (s.debugView + dir + kDebugViews) % kDebugViews;
+		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
+		{
+			int* divisor = DivisorOf(s, item);
+			*divisor = dir > 0 ? *divisor / 2 : *divisor * 2; // Right: finer
+		}
 		else
 		{
 			float* v = FloatOf(s, item);
@@ -239,6 +260,9 @@ protected:
 			// Brightness goes down to 0.01: in hundredths below 0.1.
 			if (item == ITEM_BRIGHTNESS && (*v < 0.0999f || (*v < 0.1001f && dir < 0)))
 				step = 0.01f;
+			// The depths go up to 10: in halves above 3.
+			if ((item == ITEM_DEPTH || item == ITEM_RIPPLE_DEPTH) && (*v > 3.001f || (*v > 2.999f && dir > 0)))
+				step = 0.5f;
 			*v = roundf((*v + dir * step) / step) * step; // stay on the step grid
 		}
 		Water_SetSettings(s); // clamps (the direction wraps round)

@@ -56,7 +56,7 @@
 // (WATER_FRAMES frames 0.1 s apart, default 4; WATER_B / WATER_SWELL override tile B's and the swell's
 // weights; WATER_POINTMIPS / WATER_BOXMIPS make the tiles' mip levels as point samples / 2x2 boxes of
 // the level above, as StretchRect without / with filtering would); WATER_SSR=<strength> draws
-// screen-space reflections; WATER_DEPTH=<wave depth> gives the waves their relief; WATER_BED=<depth>,<y where it ends> shapes the bed; WATER_FAR=<m> how far the water goes,
+// screen-space reflections; WATER_DEPTH=<wave depth> gives the waves their relief, WATER_RIPPLES=<ripple depth> the ripples theirs (bench too); WATER_BED=<depth>,<y where it ends> shapes the bed; WATER_FAR=<m> how far the water goes,
 // default 1900; WATER_UNDER=<r>,<g>,<b>[,<sine>] what the screen shows below the horizon (or that elevation) where there's nothing;
 // WATER_EYE=<m> the eye's height, default 3; WATER_RISE=<y>,<m>: the water beyond y a second plane
 // climbing to m above the sea at the far edge, as Venice's far plane does).
@@ -363,6 +363,7 @@ static ID3D11Buffer* Upload(const void* data, size_t size)
 static ID3D11SamplerState *g_point, *g_linearClamp, *g_wrapAniso, *g_wrapPoint, *g_wrapLinear;
 static void WritePng(const char* path, const std::vector<uint8_t>& rgb, UINT w, UINT h);
 
+static bool g_ssrLinear = false; // the reflections' target is a smaller one: filtered
 static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D11ShaderResourceView*>>& srvs)
 {
 	ID3D11ShaderResourceView* none[16] = {};
@@ -381,7 +382,9 @@ static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D
 			st = g_wrapAniso;
 		else if (s.first == "s_CausticSource")
 			st = g_wrapLinear; // one level at a time: the next isn't made yet (0 x whatever is there can be NaN)
-		else if (s.first == "s_Scene" || s.first == "s_BedLight" || s.first == "s_Reflection" || s.first == "s_Cloud" || s.first == "s_Lightmap")
+		else if (s.first == "s_Scene" || s.first == "s_BedLight" || s.first == "s_CausticLight" || s.first == "s_Reflection" || s.first == "s_Cloud" || s.first == "s_Lightmap")
+			st = g_linearClamp;
+		if (s.first == "s_Ssr" && g_ssrLinear)
 			st = g_linearClamp;
 		g_ctx->PSSetSamplers(s.second, 1, &st);
 	}
@@ -392,7 +395,8 @@ static void BindResources(Pass& p, const std::vector<std::pair<const char*, ID3D
 static ID3D11VertexShader* g_vsFull;
 static ID3D11InputLayout* g_layoutFull;
 static ID3D11Buffer* g_vbFull;
-static Pass g_waves, g_water, g_waterOnePass, g_splat, g_filter, g_preCaustics, g_preSsr, g_preSsrEven, g_prePass;
+static Pass g_preRelief, g_preReliefSsr, g_preCausticsLow;
+static Pass g_waves, g_water, g_waterOnePass, g_splat, g_filter, g_preCaustics, g_preSsr, g_preSsrEven, g_preSsrLow, g_prePass;
 
 // As water.cpp's DrawTile: every mip level drawn by PS_Waves from the waves filtered for it.
 static void DrawWaves(const Target& out, const Tile& t, double time)
@@ -450,8 +454,9 @@ static void DrawWaves(const Target& out, const Tile& t, double time)
 }
 
 // As water.cpp's MakeCaustics: the slopes, the grid of light onto four depths, the mip levels.
-static Target MakeCaustics(float waveSize, float wind, double time, float strength)
+static Target MakeCaustics(float waveSize, float wind, double time, float strength, int divisor = 1)
 {
+	const int grid = kCausticGrid / divisor, margin = kCausticMargin / divisor, pixels = kCausticSize / divisor, levels = CausticLevels(divisor);
 	Tile a, b, fitted;
 	BuildTiles(waveSize, wind, a, b);
 	BuildCausticTile(a, b, fitted);
@@ -519,8 +524,8 @@ static Target MakeCaustics(float waveSize, float wind, double time, float streng
 		cb->Release();
 	};
 	const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-	Target slopes = MakeTarget(kCausticGrid, kCausticGrid, fmt), scratch = MakeTarget(kCausticSize, kCausticSize, fmt, nullptr, 0, kCausticLevels),
-		   out = MakeTarget(kCausticSize, kCausticSize, fmt, nullptr, 0, kCausticLevels);
+	Target slopes = MakeTarget(grid, grid, fmt), scratch = MakeTarget(pixels, pixels, fmt, nullptr, 0, levels),
+		   out = MakeTarget(pixels, pixels, fmt, nullptr, 0, levels);
 	const float black[4] = {};
 	g_ctx->ClearRenderTargetView(slopes.rtv, black);
 	g_ctx->ClearRenderTargetView(scratch.rtv, black);
@@ -530,7 +535,7 @@ static Target MakeCaustics(float waveSize, float wind, double time, float streng
 	for (const Tile* t : { &a, &fitted })
 	{
 		float c0[4], c[kWaves][4];
-		CausticWaveConstants(*t, time, c0, c);
+		CausticWaveConstants(*t, time, c0, c, divisor);
 		Set(g_waves, "c_WaveParams", c0);
 		Set(g_waves, "c_Waves", c[0], kWaves);
 		full(g_waves);
@@ -548,12 +553,12 @@ static Target MakeCaustics(float waveSize, float wind, double time, float streng
 	{
 		ID3D11BlendState* one = addBlend((UINT8)(1 << k));
 		g_ctx->OMSetBlendState(one, nullptr, 0xFFFFFFFF);
-		for (int y = -kCausticMargin; y < kCausticGrid + kCausticMargin; y += kCausticChunk)
-			for (int x = -kCausticMargin; x < kCausticGrid + kCausticMargin; x += kCausticChunk)
+		for (int y = -margin; y < grid + margin; y += kCausticChunk)
+			for (int x = -margin; x < grid + margin; x += kCausticChunk)
 			{
 				// The vertex shader's $Globals: c_Splat and c_SplatSize where the pixel shader's reflection has them.
-				Set4(g_splat, "c_Splat", (float)x, (float)y, 1.0f / kCausticGrid, kCausticBend * depth * strength / kTileA);
-				Set4(g_splat, "c_SplatSize", (float)kCausticSize, 0, 0, 0);
+				Set4(g_splat, "c_Splat", (float)x, (float)y, 1.0f / (float)grid, kCausticBend * depth * strength / kTileA);
+				Set4(g_splat, "c_SplatSize", (float)pixels, 0, 0, 0);
 				ID3D11Buffer* cb = Upload(g_splat.cb.data(), g_splat.cb.size());
 				g_ctx->VSSetShader(vs, nullptr, 0);
 				g_ctx->VSSetConstantBuffers(0, 1, &cb);
@@ -575,10 +580,10 @@ static Target MakeCaustics(float waveSize, float wind, double time, float streng
 	g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 	g_ctx->RSSetState(nullptr);
 	rs->Release();
-	for (UINT l = 0; l < (UINT)kCausticLevels; l++)
+	for (UINT l = 0; l < (UINT)levels; l++)
 	{
-		const float src = (float)(kCausticSize >> (l ? l - 1 : 0));
-		Set4(g_filter, "c_CausticsFilter", 1.0f / (float)(kCausticSize >> l), (l ? 0.75f : 0.5f) / src, l ? (float)(l - 1) : 0.0f, l ? 0.0f : kCausticSunBlur / src);
+		const float src = (float)(pixels >> (l ? l - 1 : 0));
+		Set4(g_filter, "c_CausticsFilter", 1.0f / (float)(pixels >> l), (l ? 0.75f : 0.5f) / src, l ? (float)(l - 1) : 0.0f, l ? 0.0f : kCausticSunBlur / (float)kCausticSize);
 		target(l ? scratch : out, l);
 		BindResources(g_filter, { { "s_CausticSource", (l ? out : scratch).srv } });
 		full(g_filter);
@@ -593,19 +598,19 @@ static Target MakeCaustics(float waveSize, float wind, double time, float streng
 
 // The pattern against light traced on the CPU: 1024 x 1024 rays through the waves (summed at each
 // ray, not read from a texture), counted where they land, on 64 x 64 squares.
-static void TestCaustics()
+static void TestCaustics(int divisor)
 {
-	printf("== caustics: the pattern against light traced through the waves\n");
+	printf("== caustics: the pattern at 1/%d of the resolution against light traced through the waves\n", divisor);
 	const double time = 1.0;
-	Target t = MakeCaustics(1.0f, 45.0f, time, 1.0f);
-	std::vector<float> full = Read(t), top = Read(t, kCausticLevels - 1);
-	const int M = kCausticSize >> 4, R = 1024;
+	Target t = MakeCaustics(1.0f, 45.0f, time, 1.0f, divisor);
+	std::vector<float> full = Read(t), top = Read(t, CausticLevels(divisor) - 1);
+	const int size = kCausticSize / divisor, block = 16 / divisor, M = size / block, R = 1024;
 	// The pattern on the same squares (not a mip level: those are filtered wider).
 	std::vector<float> img((size_t)M * M * 4, 0);
-	for (int y = 0; y < kCausticSize; y++)
-		for (int x = 0; x < kCausticSize; x++)
+	for (int y = 0; y < size; y++)
+		for (int x = 0; x < size; x++)
 			for (int k = 0; k < 4; k++)
-				img[((size_t)(y >> 4) * M + (x >> 4)) * 4 + k] += full[((size_t)y * kCausticSize + x) * 4 + k] / 256.0f;
+				img[((size_t)(y / block) * M + x / block) * 4 + k] += full[((size_t)y * size + x) * 4 + k] / (float)(block * block);
 	Tile a, b, fitted;
 	BuildTiles(1.0f, 45.0f, a, b);
 	BuildCausticTile(a, b, fitted);
@@ -669,8 +674,13 @@ static void TestCaustics()
 		printf("  %.2f m: mean %.4f, contrast (RMS) %.2f, brightest %.1f; against the traced light: correlation %.3f; 1x1 level %.4f\n", depth, mean,
 			sqrt(var), peak, corr, top[k]);
 		CHECK(fabs(mean - 1) < 0.02 && fabs(top[k] - 1) < 0.02, "the pattern gains or loses light at %.2f m (mean %.4f)", depth, mean);
-		CHECK(corr > 0.98, "the pattern at %.2f m isn't the traced light's (correlation %.3f)", depth, corr);
-		CHECK(var > 0.01, "no pattern at %.2f m", depth);
+		CHECK(corr > (divisor == 2 ? 0.95 : 0.98), "the pattern at %.2f m isn't the traced light's (correlation %.3f)", depth, corr);
+		CHECK(var > (divisor == 2 ? 0.005 : 0.01), "no pattern at %.2f m", depth);
+	}
+	if (divisor > 1)
+	{
+		Free(t);
+		return;
 	}
 	std::vector<uint8_t> rgb((size_t)kCausticSize * kCausticSize * 3);
 	for (int y = 0; y < kCausticSize; y++)
@@ -935,7 +945,10 @@ struct Settings
 	float nightRefl = 0;  // night reflections
 	float tint[3] = { 1, 1, 1 };
 	float waveDepth = 0;  // the relief (water.cpp: 1 as shipped; most checks here are of the flat surface's)
+	float rippleDepth = 0; // tile B's share in it
 	float ssr = 0;        // > 0: screen-space reflections at that strength
+	int causticsDivisor = 1; // their resolution: the pattern's and the screen's over this
+	int ssrDivisor = 1;   // ... at the screen's resolution over this
 	bool ssrEven = false; // ... with its steps the same for every pixel (WATER_SSR_EVEN)
 	float frameOffset = 0; // c_Frame.x: the SSR noise's per-frame offset (water.cpp: core::Scene_NoiseOffset)
 	float waveFresnel = 1; // the reference below is physical
@@ -969,13 +982,9 @@ static const float kAbsorb[3] = { 2.4f, 1.0f, 1.15f }; // water.cpp's c205
 static bool g_bench = false;
 static double g_benchMs[2]; // the pre-pass, PS_Water
 
-static void DrawMesh(int pass)
+// The GPU's time for what `draw` does (ms; the median of 30 rounds of `times`).
+template <class F> static double GpuMs(int times, F draw)
 {
-	if (!g_bench)
-	{
-		g_ctx->Draw(12, 0);
-		return;
-	}
 	ID3D11Query *disjoint, *from, *to;
 	D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
 	g_dev->CreateQuery(&qd, &disjoint);
@@ -983,15 +992,14 @@ static void DrawMesh(int pass)
 	g_dev->CreateQuery(&qd, &from);
 	g_dev->CreateQuery(&qd, &to);
 	std::vector<double> ms;
-	const int kDraws = 4;
 	for (int k = 0; k < 45; k++)
 	{
 		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d = {};
 		UINT64 a = 0, b = 0;
 		g_ctx->Begin(disjoint);
 		g_ctx->End(from);
-		for (int n = 0; n < kDraws; n++)
-			g_ctx->Draw(12, 0);
+		for (int n = 0; n < times; n++)
+			draw();
 		g_ctx->End(to);
 		g_ctx->End(disjoint);
 		const auto wait = [](ID3D11Query* q, void* to, UINT size) {
@@ -1002,18 +1010,27 @@ static void DrawMesh(int pass)
 		wait(to, &b, sizeof(b));
 		wait(disjoint, &d, sizeof(d));
 		if (k >= 15 && d.Frequency) // (the driver may still be optimising the shader)
-			ms.push_back((double)(b - a) * 1000 / (double)d.Frequency / kDraws);
+			ms.push_back((double)(b - a) * 1000 / (double)d.Frequency / times);
 	}
 	std::sort(ms.begin(), ms.end());
-	g_benchMs[pass] = ms.empty() ? 0 : ms[ms.size() / 2];
 	disjoint->Release();
 	from->Release();
 	to->Release();
+	return ms.empty() ? 0 : ms[ms.size() / 2];
+}
+
+static void DrawMesh(int pass)
+{
+	if (g_bench)
+		g_benchMs[pass] += GpuMs(4, [] { g_ctx->Draw(12, 0); }); // (two pre-passes with smaller reflections)
+	else
+		g_ctx->Draw(12, 0);
 }
 
 static Frame Render(const Settings& s, double time = 1.0)
 {
 	Frame f;
+	g_benchMs[0] = g_benchMs[1] = 0;
 	g_farWall = s.farWall;
 	f.scene.resize((size_t)W * H * 4);
 	f.waterT.assign((size_t)W * H, 1e30f);
@@ -1085,18 +1102,23 @@ static Frame Render(const Settings& s, double time = 1.0)
 
 	// (Without caustics NaN for the pattern: the game's own texture is there, the pre-pass mustn't use it.)
 	const uint16_t bad4[4] = { 0x7E00, 0x7E00, 0x7E00, 0x7E00 };
-	Target causticsT = s.caustics > 0 ? MakeCaustics(g_waveSize, g_windDir, time, s.strength) : MakeTarget(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, bad4, 8);
+	Target causticsT = s.caustics > 0 ? MakeCaustics(g_waveSize, g_windDir, time, s.strength, CausticPatternDivisor(s.causticsDivisor)) : MakeTarget(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, bad4, 8);
 
 	// The game's constants (the dump's values where they matter), then ours (water.cpp's Swap); the
 	// same for the pre-pass.
 	const float view[3][4] = { { g_right.x, g_right.y, g_right.z, -Dot(g_right, g_eye) }, { g_up.x, g_up.y, g_up.z, -Dot(g_up, g_eye) },
 		{ -g_fwd.x, -g_fwd.y, -g_fwd.z, Dot(g_fwd, g_eye) } };
 	Pass& main = s.onePass ? g_waterOnePass : g_water;
-	const bool caustics = s.caustics > 0 || s.waveDepth * s.strength > 0, ssr = s.ssr > 0 && !s.onePass; // (caustics: or the relief)
-	const Relief rel = MakeRelief(ta, s.waveDepth * s.strength);
+	const bool caustics = (s.caustics > 0 && s.causticsDivisor == 1) || s.waveDepth * s.strength > 0, ssr = s.ssr > 0 && !s.onePass; // (caustics: or the relief)
+	const Relief rel = MakeRelief(ta, tb, s.waveDepth * s.strength, s.rippleDepth);
 	float onX[4], onY[4];
 	OnTiles(ta, onX, onY);
-	Pass* pre = caustics ? (ssr ? &g_prePass : &g_preCaustics) : ssr ? (s.ssrEven ? &g_preSsrEven : &g_preSsr) : nullptr;
+	const bool low = ssr && s.ssrDivisor > 1;
+	const UINT lowW = (W + s.ssrDivisor - 1) / s.ssrDivisor, lowH = (H + s.ssrDivisor - 1) / s.ssrDivisor;
+	g_ssrLinear = low;
+	const bool causticsLow = s.caustics > 0 && s.causticsDivisor > 1, causticsFull = s.caustics > 0 && !causticsLow, relief = s.waveDepth * s.strength > 0;
+	const UINT clW = (W + s.causticsDivisor - 1) / s.causticsDivisor, clH = (H + s.causticsDivisor - 1) / s.causticsDivisor;
+	Pass* pre = causticsFull ? (ssr && !low ? &g_prePass : &g_preCaustics) : relief ? (ssr && !low ? &g_preReliefSsr : &g_preRelief) : ssr && !low ? (s.ssrEven ? &g_preSsrEven : &g_preSsr) : nullptr;
 	const auto setConstants = [&](Pass& p) {
 	std::fill(p.cb.begin(), p.cb.end(), 0);
 	Set4(p, "g_ReverseProjectionParams", -1.0f / g_p00, -1.0f / g_p11, -kA, -kB);
@@ -1136,6 +1158,9 @@ static Frame Render(const Settings& s, double time = 1.0)
 	const char* ws = getenv("WATER_SWELL");
 	Set4(p, "c_Relief", rel.tileA, rel.swell, rel.sd, rel.top);
 	Set(p, "c_OnTilesX", onX);
+	Set4(p, "c_CausticsRes", causticsLow ? 1.0f / clW : 0.0f, causticsLow ? 1.0f / clH : 0.0f, 0, 0);
+	Set4(p, "c_SsrRes", low ? 1.0f / lowW : 0.0f, low ? 1.0f / lowH : 0.0f, 0, 0); // (D3D11 has its pixels' centres where they are)
+	Set4(p, "c_Relief2", rel.ripples, rel.slope, rel.step, rel.reach);
 	Set(p, "c_OnTilesY", onY);
 	Set4(p, "c_Tiles", rel.grazing, rel.eye, 1.0f / tb.size, wb ? (float)atof(wb) : 1.0f);
 	Set4(p, "c_Rot", cosf(a), sinf(a), ws ? (float)atof(ws) : kSwellWeight, s.strength);
@@ -1162,6 +1187,10 @@ static Frame Render(const Settings& s, double time = 1.0)
 	setConstants(main);
 	if (pre)
 		setConstants(*pre);
+	if (low)
+		setConstants(g_preSsrLow);
+	if (causticsLow)
+		setConstants(g_preCausticsLow);
 	ID3D11Buffer* cbPs = Upload(main.cb.data(), main.cb.size());
 	ID3D11Buffer* cbPre = pre ? Upload(pre->cb.data(), pre->cb.size()) : nullptr;
 	struct
@@ -1236,7 +1265,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	}
 	// The pre-pass (water.cpp's ClearPrePassTargets and Water_BeforePrePass): the same mesh into its
 	// targets, without blending.
-	Target light = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT), ssrT = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	Target light = MakeTarget(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT), ssrT = MakeTarget(low ? lowW : W, low ? lowH : H, DXGI_FORMAT_R16G16B16A16_FLOAT);
 	{
 		const float none = nanf(""), clearLight[4] = { 1, 1, 1, 0 }, clearSsr[4] = {}, bad[4] = { none, none, none, none };
 		g_ctx->ClearRenderTargetView(light.rtv, s.nanTargets && !caustics ? bad : clearLight);
@@ -1247,13 +1276,13 @@ static Frame Render(const Settings& s, double time = 1.0)
 		BindResources(*pre, { { "s_Depth", zwT.srv }, { "s_Cloud", cloudT.srv }, { "s_Shadow", shadowT.srv }, { "s_Caustics", causticsT.srv },
 							   { "s_Scene", copy.srv }, { "s_WaveA", waveA.srv }, { "s_WaveB", waveB.srv } });
 		ID3D11RenderTargetView* rtvs[2] = { caustics ? light.rtv : ssrT.rtv, ssrT.rtv };
-		g_ctx->OMSetRenderTargets(caustics && ssr ? 2 : 1, rtvs, dsv);
+		g_ctx->OMSetRenderTargets(caustics && ssr && !low ? 2 : 1, rtvs, dsv);
 		g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 		g_ctx->OMSetDepthStencilState(dss, 0);
 		g_ctx->RSSetState(rs);
 		D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
 		g_ctx->RSSetViewports(1, &vp);
-		g_ctx->VSSetShader(caustics ? vs : vsNs, nullptr, 0); // PS_PreSsr takes the layout without the shadow
+		g_ctx->VSSetShader(causticsFull ? vs : vsNs, nullptr, 0); // the shaders without caustics take the layout without the shadow
 		g_ctx->VSSetConstantBuffers(1, 1, &cbVs);
 		g_ctx->PSSetShader(pre->ps, nullptr, 0);
 		g_ctx->PSSetConstantBuffers(0, 1, &cbPre);
@@ -1264,11 +1293,41 @@ static Frame Render(const Settings& s, double time = 1.0)
 		DrawMesh(0);
 		g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	}
+	Target causticLight = MakeTarget(causticsLow ? clW : 1, causticsLow ? clH : 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	// The caustics, then the reflections alone into their smaller targets, without the depth test.
+	for (int k = 0; k < 2; k++)
+	{
+		if (!(k ? low : causticsLow))
+			continue;
+		Pass& small = k ? g_preSsrLow : g_preCausticsLow;
+		const float none[4] = { 1, 1, 1, 1 };
+		if (!k)
+			g_ctx->ClearRenderTargetView(causticLight.rtv, none);
+		BindResources(small, { { "s_Cloud", cloudT.srv }, { "s_Shadow", shadowT.srv }, { "s_Caustics", causticsT.srv }, { "s_Depth", zwT.srv }, { "s_Scene", copy.srv }, { "s_WaveA", waveA.srv }, { "s_WaveB", waveB.srv },
+									   { "s_BedLight", caustics ? light.srv : nullptr } });
+		ID3D11Buffer* cbLow = Upload(small.cb.data(), small.cb.size());
+		g_ctx->OMSetRenderTargets(1, k ? &ssrT.rtv : &causticLight.rtv, nullptr);
+		g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+		g_ctx->RSSetState(rs);
+		D3D11_VIEWPORT vp = { 0, 0, (float)(k ? lowW : clW), (float)(k ? lowH : clH), 0, 1 };
+		g_ctx->RSSetViewports(1, &vp);
+		g_ctx->VSSetShader(k ? vsNs : vs, nullptr, 0);
+		g_ctx->VSSetConstantBuffers(1, 1, &cbVs);
+		g_ctx->PSSetShader(small.ps, nullptr, 0);
+		g_ctx->PSSetConstantBuffers(0, 1, &cbLow);
+		UINT stride = 12, offset = 0;
+		g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+		g_ctx->IASetInputLayout(layout);
+		g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		DrawMesh(0);
+		g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		cbLow->Release();
+	}
 	f.light = Read(light);
 	f.ssr = Read(ssrT);
 	BindResources(main, { { "s_Reflection", reflT.srv }, { "s_Depth", zwT.srv }, { "s_Lightmap", lightmapT.srv }, { "s_Cloud", cloudT.srv },
 						 { "s_Shadow", shadowT.srv }, { "s_Scene", copy.srv }, { "s_WaveA", waveA.srv }, { "s_WaveB", waveB.srv },
-						 { "s_BedLight", caustics || s.nanTargets ? light.srv : nullptr }, { "s_Ssr", ssr || s.nanTargets ? ssrT.srv : nullptr } });
+						 { "s_CausticLight", causticsLow ? causticLight.srv : nullptr }, { "s_BedLight", caustics || s.nanTargets ? light.srv : nullptr }, { "s_Ssr", ssr || s.nanTargets ? ssrT.srv : nullptr } });
 	g_ctx->OMSetRenderTargets(1, &out.rtv, dsv);
 	g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
 	g_ctx->OMSetDepthStencilState(dss, 0);
@@ -1302,7 +1361,7 @@ static Frame Render(const Settings& s, double time = 1.0)
 	cbVs->Release();
 	dsv->Release();
 	ds->Release();
-	for (Target* t : { &out, &copy, &zwT, &reflT, &shadowT, &cloudT, &lightmapT, &waveA, &waveB, &causticsT, &light, &ssrT })
+	for (Target* t : { &out, &copy, &zwT, &reflT, &shadowT, &cloudT, &lightmapT, &waveA, &waveB, &causticsT, &light, &ssrT, &causticLight })
 		Free(*t);
 	return f;
 }
@@ -1514,24 +1573,28 @@ static double Apart(const std::vector<float>& a, const std::vector<float>& b)
 	return worst;
 }
 
-// The waves' heights on the CPU: tile A's texels (level 0) between their centres, as the march reads them.
+// The waves' heights on the CPU: the tiles' texels (level 0) between their centres, as the march reads them.
 struct Heights
 {
-	std::vector<float> tile;
+	std::vector<float> tile, tileB;
+	double sizeB;
 	Relief r;
 	float onX[4], onY[4];
-	Heights(double time, float scale)
+	Heights(double time, float scale, float ripples = 0)
 	{
 		Tile a, b;
 		BuildTiles(g_waveSize, g_windDir, a, b);
 		Target t = MakeTarget(kTileSize, kTileSize, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr, 0, kTileLevels);
 		DrawWaves(t, a, time);
 		tile = Read(t);
+		DrawWaves(t, b, time);
+		tileB = Read(t);
 		Free(t);
-		r = MakeRelief(a, scale);
+		sizeB = b.size;
+		r = MakeRelief(a, b, scale, ripples);
 		OnTiles(a, onX, onY);
 	}
-	double Tex(double u, double v) const
+	static double Tex(const std::vector<float>& tile, double u, double v)
 	{
 		const double x = (u - floor(u)) * kTileSize - 0.5, y = (v - floor(v)) * kTileSize - 0.5, fx = x - floor(x), fy = y - floor(y);
 		const int x0 = (int)floor(x), y0 = (int)floor(y), m = kTileSize - 1;
@@ -1540,7 +1603,8 @@ struct Heights
 	}
 	double At(double x, double y) const
 	{
-		return Tex(x * onX[0], y * onY[1]) * r.tileA + Tex(x * onX[2] + y * onY[2], x * onX[3] + y * onY[3]) * r.swell;
+		return Tex(tile, x * onX[0], y * onY[1]) * r.tileA + Tex(tile, x * onX[2] + y * onY[2], x * onX[3] + y * onY[3]) * r.swell +
+			(r.ripples > 0 ? Tex(tileB, x / sizeB, y / sizeB) * r.ripples : 0.0);
 	}
 	// Relief for a mesh point p seen from g_eye, in steps of 1/4000 of the way.
 	double March(V3 p, double* scaleOut = nullptr) const
@@ -1570,6 +1634,102 @@ struct Heights
 	}
 };
 
+// The screen-space reflections at half and a quarter of the resolution against the full one.
+static void TestLowSsr()
+{
+	printf("== reflections at half and a quarter of the resolution\n");
+	W = 960;
+	H = 540;
+	SetCamera({ 0, -6, 2.5f }, -18);
+	for (float strength : { 0.0f, 1.0f })
+	{
+		Settings s;
+		s.strength = strength;
+		s.waveDepth = 1;
+		s.caustics = 1;
+		s.waveFresnel = 0.3f;
+		const Frame none = Render(s);
+		s.ssr = 1;
+		const Frame full = Render(s);
+		double last = 0;
+		for (int divisor : { 2, 4 })
+		{
+			s.ssrDivisor = divisor;
+			const Frame low = Render(s);
+			CHECK(AllFinite(low), "1/%d: non-finite output", divisor);
+			CHECK(low.ssr.size() == full.ssr.size() / (divisor * divisor), "1/%d: the reflections weren't made smaller", divisor);
+			// How far off, over how much the reflections change; the mean brightness; and what isn't water.
+			double off = 0, change = 0, sumLow = 0, sumFull = 0;
+			int touched = 0;
+			for (size_t i = 0; i < full.out.size(); i++)
+			{
+				if (i % 4 == 3)
+					continue;
+				if (full.waterT[i / 4] >= 1e29f)
+				{
+					touched += low.out[i] != full.out[i];
+					continue;
+				}
+				off += fabs(low.out[i] - full.out[i]), change += fabs(full.out[i] - none.out[i]);
+				sumLow += low.out[i] - none.out[i], sumFull += full.out[i] - none.out[i];
+			}
+			printf("  %s, 1/%d: off by %.1f%% of what the reflections change; all together %.3f of the full ones' change\n", strength ? "waves" : "calm", divisor, 100 * off / change, sumLow / sumFull);
+			CHECK(off / change < (strength ? 0.5 : 0.1) * (divisor == 4 ? 1.6 : 1), "1/%d: the reflections are another picture (%.2f)", divisor, off / change);
+			CHECK(fabs(sumLow / sumFull - 1) < 0.1, "1/%d: the reflections are brighter or darker (x %.3f)", divisor, sumLow / sumFull);
+			CHECK(off >= last, "a quarter of the resolution is closer than half");
+			CHECK(touched == 0, "1/%d: the scene beside the water changes", divisor);
+			last = off;
+			SavePng(divisor == 2 ? "ssr_half" : "ssr_quarter", low);
+		}
+		SavePng("ssr_full", full);
+	}
+}
+
+// The caustics at half and a quarter of the resolution against the full ones.
+static void TestLowCaustics()
+{
+	printf("== caustics at half and a quarter of the resolution\n");
+	W = 960;
+	H = 540;
+	SetCamera({ 0, -2, 2.2f }, -50);
+	for (float depth : { 0.0f, 1.0f })
+	{
+		Settings s;
+		s.waveDepth = depth;
+		s.waveFresnel = 0.3f;
+		const Frame none = Render(s);
+		s.caustics = 1;
+		const Frame full = Render(s);
+		SavePng("lowcaustics_full", full);
+		for (int divisor : { 2, 4 })
+		{
+			s.causticsDivisor = divisor;
+			const Frame low = Render(s);
+			CHECK(AllFinite(low), "1/%d: non-finite output", divisor);
+			double off = 0, change = 0, sumLow = 0, sumFull = 0, n = 0;
+			int touched = 0;
+			for (size_t i = 0; i < full.out.size(); i++)
+			{
+				if (i % 4 == 3)
+					continue;
+				if (full.waterT[i / 4] >= 1e29f)
+				{
+					touched += low.out[i] != full.out[i];
+					continue;
+				}
+				off += fabs(low.out[i] - full.out[i]), change += fabs(full.out[i] - none.out[i]);
+				sumLow += low.out[i], sumFull += full.out[i], n++;
+			}
+			printf("  wave depth %.0f, 1/%d: off by %.1f%% of what the caustics change; the water's brightness x %.4f\n", depth, divisor, 100 * off / change, sumLow / sumFull);
+			CHECK(change > 0 && off / change < (divisor == 4 ? 0.6 : 0.25), "1/%d: the caustics are another picture (%.2f)", divisor, off / change);
+			CHECK(fabs(sumLow / sumFull - 1) < 0.01, "1/%d: the water is brighter or darker (x %.4f)", divisor, sumLow / sumFull);
+			CHECK(touched == 0, "1/%d: the scene beside the water changes", divisor);
+			if (depth > 0)
+				SavePng(divisor == 2 ? "lowcaustics_half" : "lowcaustics_quarter", low);
+		}
+	}
+}
+
 // The relief: the march, the waterline, the fades.
 static void TestRelief()
 {
@@ -1578,7 +1738,7 @@ static void TestRelief()
 	{
 		Tile a, b;
 		BuildTiles(1.0f, 45.0f, a, b);
-		const Relief r = MakeRelief(a, 1);
+		const Relief r = MakeRelief(a, b, 1, 0);
 		printf("== the relief: heights of %.1f cm (standard deviation), up to %.1f cm over the mesh and %.1f under it\n", r.sd * 100, r.top * 100, 100 / r.low);
 		// The same from the tile itself.
 		Heights h(1.0, 1);
@@ -1593,26 +1753,41 @@ static void TestRelief()
 		printf("  in the tile: %.1f cm, %.1f at most\n", sd * 100, most * 100);
 		CHECK(fabs(sd / r.sd - 1) < 0.1 && most < 4.5 * r.sd, "the waves' heights aren't what MakeRelief says (%.1f cm)", sd * 100);
 		BuildTiles(2.0f, 45.0f, a, b);
-		const float bigger = MakeRelief(a, 0.5f).sd;
+		const float bigger = MakeRelief(a, b, 0.5f, 0).sd;
 		CHECK(fabsf(bigger / r.sd - 1) < 0.02f, "waves twice as big and half as strong aren't as high (x %.3f)", bigger / r.sd);
+		// The ripples on top: their variance adds to it.
+		Heights with(1.0, 1, 4), only(1.0, 1, 4);
+		only.r.tileA = only.r.swell = 0;
+		double o2 = 0, w2 = 0;
+		for (int k = 0; k < n; k++)
+		{
+			const double x = fmod(k * 7.313, 97), y = fmod(k * 3.717, 89), v = with.At(x, y), o = only.At(x, y);
+			w2 += v * v / n, o2 += o * o / n;
+		}
+		printf("  the ripples: %.2f cm at their real height; at 4 times it %.1f cm all together (%.1f expected)\n", sqrt(o2) / 4 * 100, sqrt(w2) * 100, with.r.sd * 100);
+		CHECK(o2 > 0 && fabs(sqrt(w2) / with.r.sd - 1) < 0.1, "the heights with the ripples aren't what MakeRelief says");
 	}
 	printf("== the relief: the march against a fine one on the CPU\n");
 	struct View
 	{
 		const char* name;
 		V3 eye;
-		float pitch, depth;
+		float pitch, depth, ripples;
 		double median, p99; // at most, in pixels' widths on the water
 	};
-	const View views[] = { { "near, steep", { 0, -2, 2.2f }, -50, 1, 0.1, 0.6 }, { "from a quay", { 0, -6, 2.5f }, -18, 1, 0.1, 0.8 }, { "grazing", { 0, -6, 0.9f }, -4, 1, 0.1, 1.5 },
-		{ "depth 3", { 0, -6, 2.5f }, -18, 3, 0.1, 1.5 } };
+	const View views[] = { { "near, steep", { 0, -2, 2.2f }, -50, 1, 0, 0.1, 0.6 }, { "from a quay", { 0, -6, 2.5f }, -18, 1, 0, 0.1, 0.8 }, { "grazing", { 0, -6, 0.9f }, -4, 1, 0, 0.1, 1.5 },
+		{ "depth 3", { 0, -6, 2.5f }, -18, 3, 0, 0.1, 1.5 },
+		// With the ripples (the march reads them at the mesh's mip level, the CPU as they are: further apart far out).
+		{ "ripples, steep", { 0, -2, 2.2f }, -50, 1, 1, 0.1, 0.6 }, { "ripples, quay", { 0, -6, 2.5f }, -18, 1, 1, 0.1, 0.8 }, { "ripples 4", { 0, -2, 2.2f }, -50, 1, 4, 0.1, 0.8 },
+		{ "ripples 10", { 0, -2, 2.2f }, -50, 1, 10, 0.1, 1.5 }, { "depth 10", { 0, -2, 4.5f }, -50, 10, 0, 0.1, 1.5 } };
 	for (const View& v : views)
 	{
 		SetCamera(v.eye, v.pitch);
 		Settings s;
 		s.waveDepth = v.depth;
+		s.rippleDepth = v.ripples;
 		Frame f = Render(s);
-		Heights h(1.0, v.depth);
+		Heights h(1.0, v.depth, v.ripples);
 		std::vector<double> height, pixels;
 		double shift = 0;
 		int through = 0; // a crest missed
@@ -1682,6 +1857,11 @@ static void TestRelief()
 		CHECK(Apart(all[0].out, all[1].out) > 0.02 && Apart(all[0].out, all[2].out) > 0.02, "caustics or reflections don't show over the relief");
 		Settings none;
 		CHECK(Apart(Render(none).out, all[0].out) > 0.05, "the relief doesn't show");
+		none.rippleDepth = 1;
+		CHECK(Apart(Render(none).light, Render(Settings()).light) == 0, "the ripples have a relief with the wave depth at 0");
+		Settings ripples;
+		ripples.waveDepth = ripples.rippleDepth = 1;
+		CHECK(Apart(Render(ripples).light, all[0].light) > 0.002, "the ripples' relief doesn't show");
 		none.nanTargets = true;
 		CHECK(AllFinite(Render(none)), "the pre-pass's target is used without a relief");
 	}
@@ -1811,7 +1991,8 @@ static void TestRelief()
 			{
 				SetCamera({ 0, 1, eye }, pitch);
 				Settings hard;
-				hard.waveDepth = hard.strength = 3;
+				hard.waveDepth = hard.rippleDepth = 10;
+				hard.strength = 3;
 				hard.caustics = hard.ssr = 1;
 				g_waveSize = 4;
 				Frame f = Render(hard);
@@ -1902,7 +2083,8 @@ int main(int argc, char** argv)
 	}
 	if (!MakePass(g_waves, "PS_Waves") || !MakePass(g_water, "PS_Water") || !MakePass(g_waterOnePass, "PS_Water", "WATER_ONE_PASS") ||
 		!MakePass(g_splat, "PS_CausticsSplat") || !MakePass(g_filter, "PS_CausticsFilter") || !MakePass(g_preCaustics, "PS_PreCaustics") ||
-		!MakePass(g_preSsr, "PS_PreSsr") || !MakePass(g_preSsrEven, "PS_PreSsr", "WATER_SSR_EVEN") || !MakePass(g_prePass, "PS_PrePass"))
+		!MakePass(g_preSsr, "PS_PreSsr") || !MakePass(g_preSsrEven, "PS_PreSsr", "WATER_SSR_EVEN") || !MakePass(g_preSsrLow, "PS_PreSsrLow") ||
+		!MakePass(g_preRelief, "PS_PreRelief") || !MakePass(g_preReliefSsr, "PS_PreReliefSsr") || !MakePass(g_preCausticsLow, "PS_PreCausticsLow") || !MakePass(g_prePass, "PS_PrePass"))
 		return 1;
 	SetCamera();
 
@@ -1932,6 +2114,12 @@ int main(int argc, char** argv)
 			float pitch;
 		} const views[] = { { "canal, steep", false, { 0, -2, 2.2f }, -50 }, { "canal, from a quay", false, { 0, -6, 2.5f }, -18 },
 			{ "open lagoon", true, { 0, -6, 2.5f }, -12 }, { "lagoon, high up", true, { 0, -6, 12 }, -25 } };
+		for (int round = 0; round < 2; round++)
+		{
+			const double ms = GpuMs(1, [] { Target t = MakeCaustics(1, 45, 1, 1, CausticPatternDivisor(getenv("WATER_CAUSTICS_DIV") ? atoi(getenv("WATER_CAUSTICS_DIV")) : 1)); Free(t); });
+			if (round)
+				printf("the caustics' pattern: %.2f ms\n", ms);
+		}
 		for (int round = 0; round < 2; round++) // the first warms the driver up
 			for (const auto& v : views)
 				for (float depth : { 0.0f, 1.0f })
@@ -1940,7 +2128,11 @@ int main(int argc, char** argv)
 					SetCamera(v.eye, v.pitch);
 					Settings s;
 					s.waveDepth = depth;
-					s.caustics = s.ssr = 1;
+					s.rippleDepth = getenv("WATER_RIPPLES") ? (float)atof(getenv("WATER_RIPPLES")) : 0.0f;
+					s.caustics = getenv("WATER_CAUSTICS") ? (float)atof(getenv("WATER_CAUSTICS")) : 1.0f;
+					s.ssr = getenv("WATER_SSR") ? (float)atof(getenv("WATER_SSR")) : 1.0f;
+					s.causticsDivisor = getenv("WATER_CAUSTICS_DIV") ? atoi(getenv("WATER_CAUSTICS_DIV")) : 1;
+					s.ssrDivisor = getenv("WATER_SSR_DIV") ? atoi(getenv("WATER_SSR_DIV")) : 1;
 					s.waveFresnel = 0.3f;
 					Render(s);
 					if (round)
@@ -1966,6 +2158,7 @@ int main(int argc, char** argv)
 			g_waveSize = argc > 5 ? (float)atof(argv[5]) : 1.0f;
 			g_windDir = argc > 6 ? (float)atof(argv[6]) : 45.0f;
 			s.waveDepth = getenv("WATER_DEPTH") ? (float)atof(getenv("WATER_DEPTH")) : 0.0f;
+			s.rippleDepth = getenv("WATER_RIPPLES") ? (float)atof(getenv("WATER_RIPPLES")) : 0.0f;
 			s.ssr = getenv("WATER_SSR") ? (float)atof(getenv("WATER_SSR")) : 0.0f;
 			if (getenv("WATER_BED"))
 				sscanf(getenv("WATER_BED"), "%f,%f", &g_bedDepth, &g_bedEnd);
@@ -1983,6 +2176,13 @@ int main(int argc, char** argv)
 		return 0;
 	}
 
+	if (argc > 1 && !strcmp(argv[1], "lowssr"))
+	{
+		TestLowSsr();
+		TestLowCaustics();
+		printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");
+		return g_failures ? 1 : 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "relief")) // these checks alone
 	{
 		TestRelief();
@@ -1990,8 +2190,11 @@ int main(int argc, char** argv)
 	}
 
 	TestWaves();
-	TestCaustics();
+	for (int divisor : { 1, 2 })
+		TestCaustics(divisor);
 	TestRelief();
+	TestLowSsr();
+	TestLowCaustics();
 
 	// ---- tiles: no wave on the tile's axes, no two waves in one direction ----
 	{

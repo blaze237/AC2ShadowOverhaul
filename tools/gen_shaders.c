@@ -107,6 +107,16 @@ static const Shader kWater[] = {
 	{ "PS_PreCausticsT1NS", "ps_3_0", "kPreCausticsT1NsPs" },
 	{ "PS_PreSsr", "ps_3_0", "kPreSsrPs" }, /* screen-space reflections (the same with and without the sun shadow) */
 	{ "PS_PreSsrT1", "ps_3_0", "kPreSsrT1Ps" },
+	{ "PS_PreSsrLow", "ps_3_0", "kPreSsrLowPs" }, /* the same into a smaller target */
+	{ "PS_PreSsrLowT1", "ps_3_0", "kPreSsrLowT1Ps" },
+	{ "PS_PreRelief", "ps_3_0", "kPreReliefPs" }, /* the relief without caustics, alone and with the reflections */
+	{ "PS_PreReliefT1", "ps_3_0", "kPreReliefT1Ps" },
+	{ "PS_PreReliefSsr", "ps_3_0", "kPreReliefSsrPs" },
+	{ "PS_PreReliefSsrT1", "ps_3_0", "kPreReliefSsrT1Ps" },
+	{ "PS_PreCausticsLow", "ps_3_0", "kPreCausticsLowPs" }, /* the caustics into a smaller target */
+	{ "PS_PreCausticsLowNS", "ps_3_0", "kPreCausticsLowNsPs" },
+	{ "PS_PreCausticsLowT1", "ps_3_0", "kPreCausticsLowT1Ps" },
+	{ "PS_PreCausticsLowT1NS", "ps_3_0", "kPreCausticsLowT1NsPs" },
 	{ "PS_PrePass", "ps_3_0", "kPrePassPs" }, /* both */
 	{ "PS_PrePassNS", "ps_3_0", "kPrePassNsPs" },
 	{ "PS_PrePassT1", "ps_3_0", "kPrePassT1Ps" },

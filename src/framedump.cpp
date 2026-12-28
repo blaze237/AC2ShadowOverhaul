@@ -2166,7 +2166,7 @@ static HRESULT __stdcall h_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE
 	BeforeDraw(dev);
 	OnDraw(dev, count);
 	core::ReverseZ_BeforeDraw(dev);
-	if (Fx_BeforePrePass(dev))
+	while (Fx_BeforePrePass(dev))
 	{
 		o_DrawPrimitive(dev, t, start, count);
 		Fx_AfterPrePass(dev);
@@ -2184,7 +2184,7 @@ static HRESULT __stdcall h_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMIT
 	BeforeDraw(dev);
 	OnDraw(dev, count);
 	core::ReverseZ_BeforeDraw(dev);
-	if (Fx_BeforePrePass(dev))
+	while (Fx_BeforePrePass(dev))
 	{
 		o_DrawIndexedPrimitive(dev, t, base, minIdx, numV, start, count);
 		Fx_AfterPrePass(dev);
@@ -2202,7 +2202,7 @@ static HRESULT __stdcall h_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETY
 	BeforeDraw(dev);
 	OnDraw(dev, count);
 	core::ReverseZ_BeforeDraw(dev);
-	if (Fx_BeforePrePass(dev))
+	while (Fx_BeforePrePass(dev))
 	{
 		o_DrawPrimitiveUP(dev, t, count, data, stride);
 		Fx_AfterPrePass(dev);
@@ -2221,7 +2221,7 @@ static HRESULT __stdcall h_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIM
 	BeforeDraw(dev);
 	OnDraw(dev, count);
 	core::ReverseZ_BeforeDraw(dev);
-	if (Fx_BeforePrePass(dev))
+	while (Fx_BeforePrePass(dev))
 	{
 		o_DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, idxFmt, data, stride);
 		Fx_AfterPrePass(dev);

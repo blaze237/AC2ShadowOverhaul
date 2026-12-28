@@ -74,7 +74,8 @@ void OnTiles(const Tile& a, float x[4], float y[4]);
 
 // The relief (shaders/water.hlsl Relief): the heights of tile A and the swell. A wave scaled up keeps its
 // slope, so the swell's are kSwellScale times the tile's (and kSwellWeight). They grow with the wave size by
-// themselves (the tile's do), and with `scale` (wave strength times wave depth).
+// themselves (the tile's do), and with `scale` (wave strength times wave depth). `ripples`: tile B's heights,
+// times this on top (0: left out: they ride on the waves as a flat picture; they're half a centimetre high).
 struct Relief
 {
 	float tileA, swell; // what their heights in the tile are multiplied by
@@ -83,11 +84,16 @@ struct Relief
 	                    // them kReliefReach standard deviations over that (one place in 5000 is higher, and is cut off)
 	float grazing;      // the squared cosine the ray's length is held under, so that it shifts by at most kReliefShift m
 	float eye;          // half of 1 / top, for an eye close to the water (1/m; 0: no relief)
+	float ripples;      // what tile B's heights are multiplied by (0: not looked at)
+	float reach;        // how far from the level without them they go (m): kReliefReach standard deviations
+	float slope;        // the steepness the march's steps allow for: a little over the waves' (RMS)
+	float step;         // the march's shortest step (m)
 	float low;          // 1 / how far under the mesh they can go (1/m): kReliefLow, more only for waves made higher.
 	                    // (As shipped the deepest trough is 9 cm under it: a step 10 cm down never falls dry.)
 };
 constexpr float kReliefReach = 3.5f, kReliefShift = 3.0f, kReliefMinCos = 0.08f, kReliefLow = 0.15f;
-Relief MakeRelief(const Tile& a, float scale);
+constexpr float kReliefSlope = 0.1f; // the steepness of tile A and the swell together is 0.085
+Relief MakeRelief(const Tile& a, const Tile& b, float scale, float ripples);
 
 // The waves' time: real time times the wave speed, added up from frame to frame, so a new speed (the
 // menu, another location's) only changes how fast the waves run from here on. Real time since the
@@ -149,6 +155,14 @@ constexpr float kCausticSunBlur = 0.0035f * kCausticDepth0 * kCausticRatio * kCa
 void BuildCausticTile(const Tile& a, const Tile& b, Tile& fitted); // tile B's waves on tile A's size
 // As LevelConstants, for the slope tile (kCausticGrid texels, both tiles' waves added into it):
 // waves too short for the grid filtered out.
-void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4]);
+// `divisor`: the pattern at a lower resolution (CausticPatternDivisor): the grid, its margin and the pattern's
+// pixels are all divided by it, and the chunks still fit.
+void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4], int divisor = 1);
+constexpr int CausticLevels(int divisor) { return kCausticLevels - (divisor == 2 ? 1 : 0); }
+// The pattern's divisor for CausticsResolution (1, 2 or 4), a step behind the screen's: a coarser grid loses
+// the small waves, and with them the thin bright lines, far more than fewer pixels on the screen do
+// (warp_test lowssr, of what the caustics change: half the screen 17% off, with half the pattern too 44%).
+constexpr int CausticPatternDivisor(int resolution) { return resolution == 4 ? 2 : 1; }
+static_assert((kCausticGrid + 2 * kCausticMargin) / 2 % kCausticChunk == 0, "the chunks must cover the grid at half too");
 
 } // namespace water

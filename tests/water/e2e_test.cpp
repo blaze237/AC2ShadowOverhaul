@@ -29,7 +29,7 @@
 // Usage: AssassinsCreedIIGame.exe <dir with ps_93A7C4A2.cso> [mode]
 //   (default) the water alone (caustics and screen-space reflections on); then a Reset and a new device
 //   off       [Water] StartEnabled=0: the game's water shader draws as it was
-//   menu      starts on, F7 opens the water menu, Left switches it off (saved to the ini), Right on
+//   menu      starts on, the main menu opens the water menu, Left switches it off (saved to the ini), Right on
 //             again; then Florence's settings chosen in the menu, a change saved in [Water.Florence]
 //             only, and back to auto (Other: the mock has no game world); the waves go on from where
 //             they were over the switch to Florence's faster ones and over a pause
@@ -41,6 +41,12 @@
 //             target and shader at strength 0, without the pattern
 //   depthssr  Caustics=0: the relief and the reflections
 //   draws     the "which water draw" view: no pre-pass
+//   half      ReflectionResolution=2: the reflections in a second pre-pass of half the size, after the others'
+//   halfcaustics CausticsResolution=2: the caustics in a pass of their own after the relief and the reflections
+//   lowboth   CausticsResolution=4, ReflectionResolution=2: three passes
+//   onlyhalfcaustics CausticsResolution=2, WaveDepth=0, ScreenSpaceReflections=0: that pass alone
+//   quarter   ReflectionResolution=4, the reflections alone: one pre-pass, a quarter of the size
+//   halfonetarget half on a GPU with one render target: nothing is left out
 //   onetarget a GPU with one render target: the relief and the caustics without the reflections
 //   nolight   the relief's and caustics' target can't be created at first: the reflections alone, all once it can
 //   nopattern the same with the caustics' pattern: the relief and the reflections
@@ -345,7 +351,11 @@ int main(int argc, char** argv)
 	const bool off = mode == "off", menu = mode == "menu", all = mode == "all", drawsView = mode == "draws";
 	// What the settings have on, then what can be made of it (changes in the modes where a target fails).
 	bool caustics = mode != "nocaustics" && mode != "neither" && mode != "onlydepth" && mode != "depthssr";
-	bool ssr = mode != "nossr" && mode != "neither" && mode != "onlydepth", relief = mode != "nocaustics" && mode != "neither" && mode != "flat";
+	const UINT divisor = mode == "half" || mode == "halfonetarget" || mode == "lowboth" ? 2 : mode == "quarter" ? 4 : 1;
+	const UINT causticsDivisor = mode == "halfcaustics" || mode == "onlyhalfcaustics" ? 2 : mode == "lowboth" ? 4 : 1;
+	if (mode == "quarter")
+		caustics = false;
+	bool ssr = mode != "nossr" && mode != "onlyhalfcaustics" && mode != "neither" && mode != "onlydepth", relief = mode != "nocaustics" && mode != "quarter" && mode != "onlyhalfcaustics" && mode != "neither" && mode != "flat";
 	printf("Water end to end, %s\n", mode.empty() ? "alone" : mode.c_str());
 	std::vector<DWORD> waterCode = ReadFileDwords(std::string(argv[1]) + "\\ps_93A7C4A2.cso");
 	if (waterCode.empty())
@@ -359,6 +369,11 @@ int main(int argc, char** argv)
 	E2E_SetIni("Water", "DebugView", drawsView ? "6" : "0");
 	E2E_SetIni("Water", "Caustics", caustics ? "1.00" : "0.00");
 	E2E_SetIni("Water", "ScreenSpaceReflections", ssr ? "1.00" : "0.00");
+	char res[8];
+	snprintf(res, sizeof(res), "%u", divisor);
+	E2E_SetIni("Water", "ReflectionResolution", res);
+	snprintf(res, sizeof(res), "%u", causticsDivisor);
+	E2E_SetIni("Water", "CausticsResolution", res);
 	E2E_SetIni("Water", "WaveDepth", relief ? "1.00" : "0.00");
 	if (menu)
 		E2E_SetIni("Water.Florence", "WaveSpeed", "2.00");
@@ -376,10 +391,10 @@ int main(int argc, char** argv)
 	pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
 	pp.EnableAutoDepthStencil = TRUE;
 	pp.AutoDepthStencilFormat = D3DFMT_D24S8;
-	if (mode == "onetarget")
+	if (mode == "onetarget" || mode == "halfonetarget")
 	{
 		MockExport<PFN_MockSetRenderTargetCount>("MockSetRenderTargetCount")(1);
-		ssr = false;
+		ssr = mode == "halfonetarget";
 	}
 	Game g;
 	if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g.dev)))
@@ -437,7 +452,8 @@ int main(int argc, char** argv)
 	// What the game's water pixel shader is when the plugin leaves it alone: the soft shadow variant
 	// (it samples the shadow atlas), whatever the device gets for it.
 	auto checkFrame = [&](const Game::Tags& t, bool expectOurs, bool expectTiles, const char* what) {
-		const bool bed = caustics || relief; // they share a target
+		const bool lowCaustics = caustics && causticsDivisor > 1, lowSsr = ssr && divisor > 1;
+		const bool bed = (caustics && !lowCaustics) || relief; // they share a target
 		MockLog& L = *g.log;
 		int tiles = 0;
 		int splats = 0, filters = 0, beds = 0;
@@ -461,20 +477,62 @@ int main(int argc, char** argv)
 		}
 		// Two tiles, each mip level drawn (the mock's textures have at most 4 levels).
 		const int tilePasses = expectTiles ? 2 * (water::kTileLevels < 4 ? (int)water::kTileLevels : 4) + (caustics ? 2 : 0) : 0; // and the caustics' slopes
-		const int chunks = (water::kCausticGrid + 2 * water::kCausticMargin) / water::kCausticChunk;
+		const int chunks = (water::kCausticGrid + 2 * water::kCausticMargin) / water::CausticPatternDivisor((int)causticsDivisor) / water::kCausticChunk;
 		CHECK(splats == (expectTiles && caustics ? water::kCausticDepths * chunks * chunks : 0), "%s: %d draws of the caustics' grid", what, splats);
 		CHECK(filters == (expectTiles && caustics ? 4 : 0), "%s: %d caustics filter passes (4 mock mip levels)", what, filters);
-		const bool pre = (bed || ssr) && !drawsView;
-		CHECK(beds == pre, "%s: %d pre-passes before the water draw", what, beds);
+		const bool pre = (bed || ssr || lowCaustics) && !drawsView;
+		const int passes = !pre ? 0 : (bed || (ssr && !lowSsr)) + lowCaustics + lowSsr;
+		CHECK(beds == passes, "%s: %d pre-passes before the water draw", what, beds);
 		CHECK(!t.lost, "%s: the water draws left %s changed", what, t.lost ? t.lost : "");
 		// The pre-pass right before each water draw, into the targets that draw reads; returns the draw's.
 		auto checkPre = [&](size_t draw) {
-			const MockDraw &b = L.draws[draw - 1], &m = L.draws[draw];
+			const MockDraw& m = L.draws[draw];
+			// Reflections and caustics at a lower resolution are passes of their own, the reflections last: scaled down,
+			// without the depth test, reading the relief.
+			for (const bool reflections : { true, false })
+			{
+				const int row = reflections ? 4 : 5;
+				if (!(reflections ? lowSsr : lowCaustics))
+				{
+					CHECK(m.c216[row][0] == 0 && m.c216[row][2] == 0, "%s: a target isn't taken as the screen's size", what);
+					continue;
+				}
+				const UINT by = reflections ? divisor : causticsDivisor;
+				const MockDraw& r = L.draws[draw - 1];
+				const char* n = E2E_PassName(r);
+				CHECK(n && !strcmp(n, reflections ? "pre-low-ssr" : "pre-low-caustics"), "%s: before the water draw comes %s", what, n ? n : "no pre-pass");
+				IDirect3DTexture9* target = TextureOf(r.rt[0]);
+				CHECK(target && target == m.tex[reflections ? 6 : 4] && !r.rt[1] && r.tex[6] != target && r.tex[4] != target, "%s: the smaller target isn't the one the water draw reads", what);
+				if (!target)
+					return;
+				D3DSURFACE_DESC d = {};
+				target->GetLevelDesc(0, &d);
+				const UINT w = (g.W + by - 1) / by, h = (g.H + by - 1) / by;
+				CHECK(d.Width == w && d.Height == h && d.Format == D3DFMT_A16B16G16R16F, "%s: the smaller target is %ux%u", what, d.Width, d.Height);
+				CHECK(r.vp.X == m.vp.X * w / g.W && r.vp.Width == m.vp.Width * w / g.W && r.vp.Height == m.vp.Height * h / g.H && r.scissor.left == 12 / (LONG)by,
+					"%s: the smaller pass's viewport is %lux%lu, its scissor from %ld", what, r.vp.Width, r.vp.Height, r.scissor.left);
+				CHECK(!r.zEnable && m.zEnable && !r.alphaBlend && !r.zWrite && r.colorWrite == 0xF && !r.srgbWrite && !r.stencilWriteMask, "%s: the smaller pass's states are wrong, or left on", what);
+				CHECK(bed ? r.tex[5] && r.tex[5] == m.tex[5] : !r.tex[5], "%s: the smaller pass doesn't read the relief", what);
+				CHECK(r.tex[1] == m.tex[1] && r.tex[8] == g.t6 && r.tex[2] == m.tex[2] && r.tex[3] == m.tex[3], "%s: the smaller pass lacks the scene, depth or waves", what);
+				CHECK(r.vs == m.vs && r.vb0 == m.vb0 && r.ib == m.ib && !memcmp(r.c216, m.c216, sizeof(r.c216)) && !memcmp(r.c255, m.c255, 16), "%s: the smaller pass draws something else", what);
+				CHECK(reflections || (r.tex[4] && r.tex[15] == g.t4), "%s: the caustics' pass lacks the pattern or the shadow", what);
+				CHECK(fabsf(m.c216[row][0] * w - 1) < 1e-5f && fabsf(m.c216[row][2] - (0.5f / w - 0.5f / g.W)) < 1e-8f, "%s: the smaller target's size is wrong in the constants", what);
+				int fills = 0;
+				for (size_t i = t.fills; i < L.fills.size(); i++)
+					fills += TextureOf(L.fills[i].surf) == target && L.fills[i].colour == (reflections ? 0 : 0xFFFFFFFF);
+				CHECK(fills == 1, "%s: the smaller target cleared %d times", what, fills);
+				CHECK(m.colorWrite == 0xF && m.stencilWriteMask == 0x5A && m.srgbWrite, "%s: the water draw's writes weren't put back after the smaller pass", what);
+				draw--; // the one before
+			}
+			if (!bed && (!ssr || lowSsr))
+				return; // that was all
+			const MockDraw& b = L.draws[draw - 1];
 			const char* n = E2E_PassName(b);
-			CHECK(n && !strcmp(n, bed && ssr ? "pre-pass" : bed ? "pre-caustics" : "pre-ssr"), "%s: before the water draw comes %s", what, n ? n : "no pre-pass");
+			const bool both = bed && ssr && !lowSsr, fullCaustics = caustics && !lowCaustics;
+			CHECK(n && !strcmp(n, fullCaustics ? (both ? "pre-pass" : "pre-caustics") : bed ? (both ? "pre-relief-ssr" : "pre-relief") : "pre-ssr"), "%s: before the water draw comes %s", what, n ? n : "no pre-pass");
 			IDirect3DTexture9 *first = TextureOf(b.rt[0]), *second = TextureOf(b.rt[1]);
 			CHECK(first && first == m.tex[bed ? 5 : 6], "%s: the water draw doesn't read the pre-pass's target", what);
-			if (bed && ssr)
+			if (both)
 				CHECK(second && second != first && second == m.tex[6], "%s: the water draw doesn't read the pre-pass's second target", what);
 			else
 				CHECK(!b.rt[1], "%s: the pre-pass has a second render target for one effect", what);
@@ -535,7 +593,7 @@ int main(int argc, char** argv)
 		{
 			bool light = true;
 			for (int i = 0; i < 12; i++)
-				light &= L.draws[t.water - 1].c213[i / 4][i % 4] == 0.5f + i;
+				light &= L.draws[t.water - passes].c213[i / 4][i % 4] == 0.5f + i;
 			CHECK(light, "%s: the sun shadow matrix doesn't reach the pre-pass", what);
 		}
 		if (drawsView)
@@ -564,7 +622,7 @@ int main(int argc, char** argv)
 			checkMask(w2);
 			if (pre)
 				checkPre(t.water2);
-			CHECK(t.water2 == t.water + (pre ? 2 : 1), "%s: the second water draw made new passes (copy or tiles) before it", what);
+			CHECK(t.water2 == t.water + 1 + passes, "%s: the second water draw made new passes (copy or tiles) before it", what);
 			CHECK(w2.zWrite == TRUE, "%s: the second water draw doesn't write depth", what);
 		}
 		const MockDraw& a = L.draws[t.after];
@@ -663,18 +721,40 @@ int main(int argc, char** argv)
 		IDirect3DPixelShader9* const prePs = g.log->draws[t.water - 1].ps;
 		const PFN_MockPsRef psRef = MockExport<PFN_MockPsRef>("MockPsRef");
 		CHECK(psRef(prePs) == 1, "the pre-pass's shader has %ld references", psRef(prePs));
-		if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g.dev)))
-			return printf("the second CreateDevice failed\n"), 1;
-		g.Create();
-		g.dev->CreateVertexShader(scene.data(), &g.sceneVs);
-		g.dev->CreateVertexShader(waterVs.data(), &g.waterVs);
-		g.dev->CreatePixelShader(psCode.data(), &g.ps);
-		g.dev->CreatePixelShader(waterCode.data(), &g.waterPs);
-		g.dev->CreatePixelShader(transCode.data(), &g.transparentPs);
+		auto newDevice = [&]() {
+			if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, g_wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g.dev)))
+				return printf("another CreateDevice failed\n"), false;
+			g.Create();
+			g.dev->CreateVertexShader(scene.data(), &g.sceneVs);
+			g.dev->CreateVertexShader(waterVs.data(), &g.waterVs);
+			g.dev->CreatePixelShader(psCode.data(), &g.ps);
+			g.dev->CreatePixelShader(waterCode.data(), &g.waterPs);
+			g.dev->CreatePixelShader(transCode.data(), &g.transparentPs);
+			return true;
+		};
+		if (!newDevice())
+			return 1;
 		CHECK(psRef(prePs) == 0, "the pre-pass's shader wasn't released with its device (%ld references)", psRef(prePs));
 		g.Frame(false);
 		t = g.Frame(true);
 		checkFrame(t, true, true, "on a new device");
+		// A device it can't run on: the game's own water there, ours again on the next one.
+		const PFN_MockSetShaderModel shaderModel = MockExport<PFN_MockSetShaderModel>("MockSetShaderModel");
+		shaderModel(2);
+		if (!newDevice())
+			return 1;
+		shaderModel(3);
+		g.Frame(false);
+		t = g.Frame(true);
+		int drawn = 0;
+		for (size_t i = t.opaque; i <= t.water; i++)
+			drawn += E2E_Effect(g.log->draws[i]) == FX_WATER;
+		CHECK(drawn == 0, "%d draws of our water on a device without shader model 3", drawn);
+		if (!newDevice())
+			return 1;
+		g.Frame(false);
+		t = g.Frame(true);
+		checkFrame(t, true, true, "on a new device after one it couldn't run on");
 	}
 
 	// How far the waves ran between two frames: at most `seconds` of their time (the phases of tile A's
@@ -715,7 +795,7 @@ int main(int argc, char** argv)
 
 	if (menu)
 	{
-		// F7 opens the menu (item 0, the water, selected); Left switches it off.
+		// F1, 6, Enter open the menu (item 0, the water, selected); Left switches it off.
 		auto frameWith = [&](int vk) {
 			if (vk)
 				g_keys[vk] = true;
@@ -774,6 +854,19 @@ int main(int argc, char** argv)
 		frameWith(0);
 		GetPrivateProfileStringA("Water.Florence", "WaveDepth", "?", v, sizeof(v), E2E_INI);
 		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveDepth is %s (expected 1.10)", v);
+		// And the ripples': off as shipped.
+		const float flat = g.log->draws[frameWith(0).water].c216[3][0];
+		frameWith(VK_DOWN);
+		frameWith(0);
+		frameWith(VK_RIGHT);
+		const float ripples = g.log->draws[frameWith(0).water].c216[3][0];
+		CHECK(flat == 0 && fabsf(ripples - 0.121f) < 1e-3f, "the ripple depth's step took their heights from x %.3f to x %.3f", flat, ripples);
+		E2E_SkipTime(1300);
+		frameWith(0);
+		GetPrivateProfileStringA("Water.Florence", "RippleDepth", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "0.10"), "[Water.Florence] RippleDepth is %s (expected 0.10)", v);
+		frameWith(VK_UP);
+		frameWith(0);
 		frameWith(VK_UP);
 		frameWith(0);
 		GetPrivateProfileStringA("Water.Other", "WaveStrength", "-", v, sizeof(v), E2E_INI);

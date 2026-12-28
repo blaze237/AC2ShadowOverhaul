@@ -131,14 +131,19 @@ void OnTiles(const Tile& a, float x[4], float y[4])
 	y[3] = x[2];
 }
 
-Relief MakeRelief(const Tile& a, float scale)
+static double HeightVariance(const Tile& t)
+{
+	double var = 0;
+	for (const Wave& w : t.waves)
+		var += 0.5 * w.amp * w.amp;
+	return var;
+}
+
+Relief MakeRelief(const Tile& a, const Tile& b, float scale, float ripples)
 {
 	Relief r = {};
-	double var = 0; // of tile A's heights
-	for (const Wave& w : a.waves)
-		var += 0.5 * w.amp * w.amp;
 	const float swell = kSwellScale * kSwellWeight;
-	const float sd = scale * sqrtf((float)var * (1 + swell * swell)), low = kReliefLow * (scale > 1 ? scale : 1);
+	const float sd = scale * sqrtf((float)(HeightVariance(a) * (1 + swell * swell) + HeightVariance(b) * ripples * ripples)), low = kReliefLow * (scale > 1 ? scale : 1);
 	const float top = (kReliefReach - 1) * sd, furthest = (top > low ? top : low) / kReliefShift;
 	r.low = 1 / low;
 	r.grazing = kReliefMinCos * kReliefMinCos + furthest * furthest;
@@ -149,6 +154,12 @@ Relief MakeRelief(const Tile& a, float scale)
 	r.sd = sd;
 	r.top = top;
 	r.eye = 0.5f / top;
+	r.ripples = scale * ripples;
+	r.reach = kReliefReach * r.ripples * sqrtf((float)HeightVariance(b));
+	// Slopes add up like heights: their squares.
+	const float a2 = kSpectrumA.rmsSlope * kSpectrumA.rmsSlope * (1 + kSwellWeight * kSwellWeight), rb = kSpectrumB.rmsSlope * ripples;
+	r.slope = kReliefSlope * scale * sqrtf(1 + rb * rb / a2);
+	r.step = 0.084f * top;
 	return r;
 }
 
@@ -183,9 +194,9 @@ void LevelConstants(const Tile& t, int level, double time, float c0[4], float wa
 	Constants(t, (float)(kTileSize >> level), level > 0, time, c0, waves);
 }
 
-void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4])
+void CausticWaveConstants(const Tile& t, double time, float c0[4], float waves[kWaves][4], int divisor)
 {
-	Constants(t, (float)kCausticGrid, true, time, c0, waves);
+	Constants(t, (float)(kCausticGrid / divisor), true, time, c0, waves);
 }
 
 void BuildCausticTile(const Tile& a, const Tile& b, Tile& fitted)

@@ -60,7 +60,7 @@ struct MockDraw
 	float c255[4]; // vertex shader constant 255 (the TAA jitter)
 	float c213[3][4]; // pixel shader constants 213-215 (the water's shadow matrix)
 	float c200[13][4]; // ... 200-212 (the water's own)
-	float c216[3][4]; // ... 216-218 (the water's relief)
+	float c216[6][4]; // ... 216-221 (the water's relief, its reflections' and caustics' sizes)
 	DWORD colorWrite1, srgbWrite, alphaTest, stencilWriteMask;
 	DWORD lodBias0; // sampler 0's mip bias
 	bool up;       // DrawPrimitiveUP
