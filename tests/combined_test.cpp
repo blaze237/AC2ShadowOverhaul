@@ -787,6 +787,7 @@ static ULONG __stdcall FontRelease(void* self)
 	return 0;
 }
 static HRESULT __stdcall FontOk(void*) { return S_OK; }
+static HDC __stdcall FontNoDC(void*) { return nullptr; } // no glyph table: the text goes through DrawTextA, where it is seen
 static INT __stdcall FontDraw(void*, void*, LPCSTR text, INT, RECT*, DWORD, D3DCOLOR)
 {
 	g_drawn += text;
@@ -795,8 +796,9 @@ static INT __stdcall FontDraw(void*, void*, LPCSTR text, INT, RECT*, DWORD, D3DC
 }
 static HRESULT WINAPI FakeCreateFont(IDirect3DDevice9* dev, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void** out)
 {
-	static void* vt[18] = {}; // ID3DXFont's: 2 Release, 14 DrawTextA, 16 OnLostDevice, 17 OnResetDevice
+	static void* vt[18] = {}; // ID3DXFont's: 2 Release, 8 GetDC, 14 DrawTextA, 16 OnLostDevice, 17 OnResetDevice
 	vt[2] = (void*)FontRelease;
+	vt[8] = (void*)FontNoDC;
 	vt[14] = (void*)FontDraw;
 	vt[16] = vt[17] = (void*)FontOk;
 	*out = nullptr;

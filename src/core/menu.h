@@ -19,7 +19,7 @@
 // A feature menu with more than kMenuPageLines items listed is split into pages: + goes to the next, - to the
 // previous, and so do Up / Down past the ends of a page. 1-9 count the lines of the page shown.
 //
-// Text is drawn with ID3DXFont from the d3dx9_42.dll the game already loads, just before Present,
+// Text is drawn with the glyphs of an ID3DXFont from the d3dx9_42.dll the game already loads, just before Present,
 // on the back buffer through the device's vtable (the hooks pass those calls straight on while
 // Fx_Passthrough() holds on the render thread, features.h).
 #pragma once
@@ -68,21 +68,36 @@ public:
 	// it is tried again (core::CreateRetry, one for all fonts; at once after a Reset or on a new device).
 	bool Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog = nullptr);
 	UINT Height() const { return m_height; }
-	void Draw(const char* text, RECT r, DWORD format, D3DCOLOR color) const;
+	// Inside a BackBufferOverlay (after Begin): what is drawn goes to the screen together when it ends.
+	void Draw(const char* text, RECT r, DWORD format, D3DCOLOR color);
 	void OnLostDevice();
 	void OnResetDevice();
 	void Release(); // it holds a reference on its device: goes when the game makes a new one
 
 private:
 	struct Font;
+	enum { kFirstChar = 32, kGlyphs = 95 }; // printable ASCII; other text is left to D3DX's DrawText
+	struct Glyph
+	{
+		IDirect3DTexture9* tex = nullptr; // holds a reference
+		RECT src = {};
+		POINT offset = {}; // from the pen position and the line's top
+		int advance = 0;
+		float du = 0, dv = 0; // a texel
+	};
+	void FindGlyphs();
+	void ForgetGlyphs(bool tried = false);
+
 	Font* m_font = nullptr;
+	Glyph m_glyphs[kGlyphs];
+	bool m_glyphsTried = false, m_glyphsOk = false;
 	IDirect3DDevice9* m_dev = nullptr; // the device it was made on
 	UINT m_height = 0;
 };
 
 // Draws on the back buffer with a full viewport, then puts the game's render target 0, viewport and
 // scissor rectangle back: construct, check Ok(), Begin() (binds it and begins a scene), draw; the
-// destructor ends the scene and restores.
+// destructor draws the text (together, a draw call for each glyph texture), ends the scene and restores.
 class BackBufferOverlay
 {
 public:
@@ -149,7 +164,7 @@ public:
 protected:
 	virtual int Count() const { return m_def.itemCount; } // items there are now (a prefix of the table), in advanced mode
 	// An advanced item that simple mode must list for now, so that it can be switched back: a debug view
-	// that is on, a water location that was chosen.
+	// that is on.
 	virtual bool ListedInSimple(int item) const { (void)item; return false; }
 	virtual void Format(int item, char* buf, size_t n) = 0;   // the value as shown
 	virtual void IniValue(int item, char* buf, size_t n) = 0; // the value as saved
@@ -185,7 +200,7 @@ void Menu_MainOnPresent(IDirect3DDevice9* dev);
 int Menu_MainKey(); // [Menu] MainMenuKey (0 = no menus)
 bool Menu_Advanced(); // the menus are in advanced mode (else simple)
 
-// The menus' font (all of them share it) across a device reset.
+// The menus' font (all of them share it), and what all on-screen text is drawn with, across a device reset.
 void Menu_OnLostDevice();
 void Menu_OnResetDevice();
 void Menu_OnDeviceDestroyed(); // the game is making a new device: releases it

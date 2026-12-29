@@ -15,6 +15,8 @@
 #     released, on fake DirectInput devices; other tools hooking the same vtables
 #   - the reversed depth buffer end to end (core/reversez_test.cpp): the depths, tests and clears the
 #     device gets, worked out into what is in front of what; off, F5, a Reset
+#   - the on-screen text (core/text_test.cpp) on the real d3d9.dll and D3DX (NULLREF device): the same
+#     quads as D3DX's own DrawText in a few draws, the game's vertex input put back, and what a frame of it costs
 #  Shadows, soft shadows, ambient occlusion, contact shadows, frame dump (tests/)
 #   - end to end (fdtest/): the .asi in a fake AssassinsCreedIIGame.exe over the mock d3d9.dll; the
 #     shader rewrite, the shadow menu (frame dump, on/off switches, soft shadow width), ini saving
@@ -207,10 +209,14 @@ suite_core() {
 		run "core: camera / reprojection maths" . -- ./camera_test.exe
 	build "constant table test" $CXX $SUB -o shaderinfo_test.exe shaderinfo_test.cpp ../../src/core/shaderinfo.cpp &&
 		run "core: constant tables (our shaders and the game's)" . -- ./shaderinfo_test.exe "$SHADERS" "$VS_SHADERS"
-	build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp &&
+	build "menu engine test" $CXX $SUB -o menu_test.exe menu_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp -lgdi32 &&
 		run "core: menu engine (keys, exclusive opening, saving)" . -- ./menu_test.exe
-	build "input blocking test" $CXX $SUB -o inputblock_test.exe inputblock_test.cpp $CORE ../../src/crashlog.cpp &&
+	build "input blocking test" $CXX $SUB -o inputblock_test.exe inputblock_test.cpp $CORE ../../src/crashlog.cpp -lgdi32 &&
 		run "core: the menus' keys kept from the game (fake DirectInput)" . -- ./inputblock_test.exe
+	build "on-screen text test" $CXX $SUB -o text_test.exe text_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp -ld3d9 -lgdi32 &&
+		run "core: on-screen text: the quads D3DX's DrawText makes, in a few draws (real Direct3D 9 runtime)" . -- ./text_test.exe
+	build "state block test" $CXX $SUB -o stateblock_test.exe stateblock_test.cpp $CORE ../../src/common.cpp ../../src/crashlog.cpp -ld3d9 -lgdi32 &&
+		run "core: recording state blocks keeps the hooks and gets everything (real Direct3D 9 runtime)" . -- ./stateblock_test.exe
 	cd ..
 	if build "reversed depth end to end" $CXX $FLAGS -o reversez_test.exe core/reversez_test.cpp -ld3d9; then
 		e2e_dir reversez

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <initializer_list>
+#include <vector>
 
 namespace core
 {
@@ -30,8 +31,8 @@ struct TextFont::Font
 		void* GetDescW;
 		void* GetTextMetricsA;
 		void* GetTextMetricsW;
-		void* GetDC;
-		void* GetGlyphData;
+		HDC(__stdcall* GetDC)(Font*);
+		HRESULT(__stdcall* GetGlyphData)(Font*, UINT glyph, IDirect3DTexture9** tex, RECT* blackBox, POINT* cellInc);
 		void* PreloadCharacters;
 		void* PreloadGlyphs;
 		void* PreloadTextA;
@@ -44,6 +45,164 @@ struct TextFont::Font
 	Vtbl* vt;
 };
 typedef HRESULT(WINAPI* PFN_D3DXCreateFontA)(IDirect3DDevice9*, INT, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, LPCSTR, void**);
+
+// ---- The text's quads ----------------------------------------------------------------------------
+//
+// All text of a BackBufferOverlay is collected and drawn when it ends: one draw for each glyph texture
+// D3DX made (a big font has several, and the letters of a line come from all of them), first the drop
+// shadows (anything black), then the rest.
+
+struct TextVertex
+{
+	float x, y, z, rhw;
+	D3DCOLOR color;
+	float u, v;
+};
+static const DWORD kTextFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+struct TextBatch
+{
+	IDirect3DTexture9* tex; // the font's reference
+	bool shadow;
+	std::vector<TextVertex> quads; // two triangles a glyph
+};
+static std::vector<TextBatch> g_batches;                // kept from frame to frame (emptied) for their memory
+static IDirect3DStateBlock9* g_textState = nullptr;     // D3DPOOL_DEFAULT: released before a Reset
+static IDirect3DDevice9* g_textStateDev = nullptr;
+static bool g_textDrawn = false;                        // since the last frame's end
+
+static void AddGlyph(IDirect3DTexture9* tex, const RECT& src, float du, float dv, int x, int y, D3DCOLOR color)
+{
+	const bool shadow = (color & 0xFFFFFF) == 0;
+	TextBatch* batch = nullptr;
+	for (TextBatch& b : g_batches)
+		if (b.tex == tex && b.shadow == shadow)
+			batch = &b;
+	if (!batch)
+	{
+		g_batches.push_back({ tex, shadow, {} });
+		batch = &g_batches.back();
+	}
+	// Texel centres on pixel centres.
+	const float x0 = (float)x - 0.5f, y0 = (float)y - 0.5f, x1 = x0 + (float)(src.right - src.left), y1 = y0 + (float)(src.bottom - src.top);
+	const float u0 = (float)src.left * du, v0 = (float)src.top * dv, u1 = (float)src.right * du, v1 = (float)src.bottom * dv;
+	const TextVertex a = { x0, y0, 0, 1, color, u0, v0 }, b = { x1, y0, 0, 1, color, u1, v0 }, c = { x0, y1, 0, 1, color, u0, v1 },
+					 d = { x1, y1, 0, 1, color, u1, v1 };
+	batch->quads.insert(batch->quads.end(), { a, b, c, c, b, d });
+}
+
+static void ReleaseTextState()
+{
+	if (g_textState)
+		g_textState->Release();
+	g_textState = nullptr;
+	g_textStateDev = nullptr;
+	g_batches.clear();
+}
+
+// Once a frame. The state block holds references to the textures, buffers and shaders the game had bound
+// when it was captured, and would keep them in memory long after the last text: a frame without any lets
+// it go.
+static void ReleaseIdleTextState()
+{
+	if (!g_textDrawn && g_textState)
+		ReleaseTextState();
+	g_textDrawn = false;
+}
+
+// Saves the device's state for the text (a whole state block, kept: recording a smaller one with
+// BeginStateBlock would make the runtime put its own methods back over our hooks).
+static bool SaveTextState(IDirect3DDevice9* dev)
+{
+	if (g_textState && g_textStateDev != dev)
+	{
+		g_textState->Release(); // (not ReleaseTextState: the text to draw is waiting in g_batches)
+		g_textState = nullptr;
+	}
+	HRESULT hr;
+	if (g_textState)
+		hr = g_textState->Capture();
+	else if (FAILED(hr = dev->CreateStateBlock(D3DSBT_ALL, &g_textState))) // captures as well
+		g_textState = nullptr;
+	g_textStateDev = dev;
+	g_textDrawn = true;
+	if (SUCCEEDED(hr) && g_textState)
+		return true;
+	static bool logged = false;
+	if (!logged)
+	{
+		logged = true;
+		LogWarn("On-screen text: the game's state could not be saved (0x%08lX); the menus and notes are not drawn while that lasts.", hr);
+	}
+	return false;
+}
+
+static void DrawBatches(IDirect3DDevice9* dev)
+{
+	static const DWORD kRender[][2] = { { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
+		{ D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_SRCALPHA },
+		{ D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA }, { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
+		{ D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SHADEMODE, D3DSHADE_GOURAUD }, { D3DRS_FOGENABLE, FALSE },
+		{ D3DRS_LIGHTING, FALSE }, { D3DRS_SPECULARENABLE, FALSE }, { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_CLIPPING, TRUE },
+		{ D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_COLORWRITEENABLE, 0xF }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_WRAP0, 0 },
+		{ D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF } };
+	static const DWORD kStage[][3] = { { 0, D3DTSS_COLOROP, D3DTOP_MODULATE }, { 0, D3DTSS_COLORARG1, D3DTA_TEXTURE },
+		{ 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE }, { 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE }, { 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE },
+		{ 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE }, { 0, D3DTSS_RESULTARG, D3DTA_CURRENT }, { 0, D3DTSS_TEXCOORDINDEX, 0 },
+		{ 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE }, { 1, D3DTSS_COLOROP, D3DTOP_DISABLE }, { 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE } };
+	static const DWORD kSampler[][2] = { { D3DSAMP_MINFILTER, D3DTEXF_POINT }, { D3DSAMP_MAGFILTER, D3DTEXF_POINT }, { D3DSAMP_MIPFILTER, D3DTEXF_NONE },
+		{ D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP }, { D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP }, { D3DSAMP_MAXMIPLEVEL, 0 }, { D3DSAMP_MIPMAPLODBIAS, 0 },
+		{ D3DSAMP_SRGBTEXTURE, FALSE } };
+	enum { kStreams = 8 };
+	bool any = false;
+	for (const TextBatch& b : g_batches)
+		any = any || !b.quads.empty();
+	if (!any || !SaveTextState(dev))
+	{
+		for (TextBatch& b : g_batches)
+			b.quads.clear();
+		return;
+	}
+	// The streams by hand, as core::PassState does: DrawPrimitiveUP leaves stream 0 empty and must run
+	// with instancing off.
+	IDirect3DVertexBuffer9* vb = nullptr;
+	UINT offset = 0, stride = 0, freq[kStreams];
+	if (FAILED(dev->GetStreamSource(0, &vb, &offset, &stride)))
+		vb = nullptr;
+	for (UINT i = 0; i < kStreams; i++)
+	{
+		freq[i] = 1;
+		dev->GetStreamSourceFreq(i, &freq[i]);
+		if (freq[i] != 1)
+			dev->SetStreamSourceFreq(i, 1);
+	}
+	for (const auto& r : kRender)
+		dev->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
+	for (const auto& t : kStage)
+		dev->SetTextureStageState(t[0], (D3DTEXTURESTAGESTATETYPE)t[1], t[2]);
+	for (const auto& p : kSampler)
+		dev->SetSamplerState(0, (D3DSAMPLERSTATETYPE)p[0], p[1]);
+	dev->SetVertexShader(nullptr);
+	dev->SetPixelShader(nullptr);
+	dev->SetFVF(kTextFvf);
+	for (const bool shadow : { true, false })
+		for (TextBatch& b : g_batches)
+			if (b.shadow == shadow && !b.quads.empty())
+			{
+				dev->SetTexture(0, b.tex);
+				dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(b.quads.size() / 3), b.quads.data(), sizeof(TextVertex));
+				b.quads.clear();
+			}
+	g_textState->Apply();
+	dev->SetStreamSource(0, vb, offset, stride);
+	for (UINT i = 0; i < kStreams; i++)
+		if (freq[i] != 1)
+			dev->SetStreamSourceFreq(i, freq[i]);
+	if (vb)
+		vb->Release();
+}
+
+// ---- Fonts ---------------------------------------------------------------------------------------
 
 // A font D3DX couldn't make: that may pass. One for all of them, as what stops one stops the others.
 static CreateRetry g_fontRetry("On-screen text");
@@ -77,6 +236,7 @@ bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 		}
 		return false;
 	}
+	ForgetGlyphs();
 	if (m_font)
 		m_font->vt->Release(m_font);
 	m_font = nullptr;
@@ -96,15 +256,90 @@ bool TextFont::Ensure(IDirect3DDevice9* dev, UINT height, const char* failLog)
 	return true;
 }
 
-void TextFont::Draw(const char* text, RECT r, DWORD format, D3DCOLOR color) const
+// Where each printable ASCII character is in D3DX's glyph textures, asked once: DrawTextA lays the text
+// out through GDI and looks every glyph up again at each call, about 0.1 ms a line on the game's render
+// thread, then draws it with up to a draw call a letter, so an open menu (each line drawn twice, for its
+// shadow) cost milliseconds a frame.
+void TextFont::FindGlyphs()
 {
-	if (m_font)
+	m_glyphsTried = true;
+	HDC dc = m_font->vt->GetDC(m_font);
+	if (!dc)
+		return;
+	char chars[kGlyphs];
+	WORD index[kGlyphs];
+	INT width[kGlyphs];
+	for (int i = 0; i < kGlyphs; i++)
+		chars[i] = (char)(kFirstChar + i);
+	if (GetGlyphIndicesA(dc, chars, kGlyphs, index, GGI_MARK_NONEXISTING_GLYPHS) != kGlyphs ||
+		!GetCharWidth32A(dc, kFirstChar, kFirstChar + kGlyphs - 1, width))
+		return;
+	m_glyphsOk = true;
+	for (int i = 0; i < kGlyphs && m_glyphsOk; i++)
+	{
+		Glyph& g = m_glyphs[i];
+		g.advance = width[i];
+		// (no texture: a blank, the space)
+		m_glyphsOk = index[i] != 0xFFFF && SUCCEEDED(m_font->vt->GetGlyphData(m_font, index[i], &g.tex, &g.src, &g.offset));
+		D3DSURFACE_DESC d;
+		if (m_glyphsOk && g.tex && (m_glyphsOk = SUCCEEDED(g.tex->GetLevelDesc(0, &d)) && d.Width && d.Height))
+		{
+			g.du = 1.0f / (float)d.Width;
+			g.dv = 1.0f / (float)d.Height;
+		}
+	}
+	if (!m_glyphsOk)
+		ForgetGlyphs(true);
+}
+
+void TextFont::ForgetGlyphs(bool tried)
+{
+	for (Glyph& g : m_glyphs)
+	{
+		if (g.tex)
+			g.tex->Release();
+		g = Glyph();
+	}
+	m_glyphsOk = false;
+	m_glyphsTried = tried;
+	g_batches.clear(); // they name the textures
+}
+
+void TextFont::Draw(const char* text, RECT r, DWORD format, D3DCOLOR color)
+{
+	if (!m_font)
+		return;
+	if (!m_glyphsTried)
+		FindGlyphs();
+	// One line from the top of r, as every caller wants it; anything else is D3DX's.
+	bool ours = m_glyphsOk && (format & ~(DWORD)(DT_CENTER | DT_RIGHT)) == (DT_TOP | DT_NOCLIP | DT_SINGLELINE);
+	int width = 0;
+	for (const char* c = text; *c && ours; c++)
+	{
+		const unsigned i = (unsigned char)*c - (unsigned)kFirstChar;
+		ours = i < kGlyphs;
+		width += ours ? m_glyphs[i].advance : 0;
+	}
+	if (!ours)
+	{
+		KeepHooks keep(m_dev); // D3DX's sprite records a state block at its first draw
 		m_font->vt->DrawTextA(m_font, nullptr, text, -1, &r, format, color);
+		return;
+	}
+	int x = format & DT_RIGHT ? r.right - width : format & DT_CENTER ? r.left + (r.right - r.left - width) / 2 : r.left;
+	for (const char* c = text; *c; c++)
+	{
+		const Glyph& g = m_glyphs[(unsigned char)*c - kFirstChar];
+		if (g.tex && g.src.right > g.src.left)
+			AddGlyph(g.tex, g.src, g.du, g.dv, x + g.offset.x, r.top + g.offset.y, color);
+		x += g.advance;
+	}
 }
 
 void TextFont::OnLostDevice()
 {
 	g_fontRetry.Reset(); // the Reset frees video memory: try again at once
+	ForgetGlyphs();
 	if (m_font)
 		m_font->vt->OnLostDevice(m_font);
 }
@@ -118,6 +353,7 @@ void TextFont::OnResetDevice()
 void TextFont::Release()
 {
 	g_fontRetry.Reset();
+	ForgetGlyphs();
 	if (m_font)
 		m_font->vt->Release(m_font);
 	m_font = nullptr;
@@ -166,7 +402,10 @@ BackBufferOverlay::~BackBufferOverlay()
 	if (m_bound)
 	{
 		if (m_inScene)
+		{
+			DrawBatches(m_dev);
 			m_dev->EndScene();
+		}
 		m_dev->SetRenderTarget(0, m_oldRt ? m_oldRt : m_bb);
 		m_dev->SetViewport(&m_oldVp);
 		if (m_oldScissorOk)
@@ -183,9 +422,19 @@ static TextFont g_font; // all menus (one is shown at a time)
 static SHORT(WINAPI* g_keyStateForTests)(int) = nullptr;
 static bool (*g_focusForTests)() = nullptr;
 
-void Menu_OnLostDevice() { g_font.OnLostDevice(); }
+void Menu_OnLostDevice()
+{
+	g_font.OnLostDevice();
+	ReleaseTextState();
+}
+
 void Menu_OnResetDevice() { g_font.OnResetDevice(); }
-void Menu_OnDeviceDestroyed() { g_font.Release(); }
+
+void Menu_OnDeviceDestroyed()
+{
+	g_font.Release();
+	ReleaseTextState();
+}
 
 void Menu_SetInputForTests(SHORT(WINAPI* keyState)(int), bool (*hasFocus)())
 {
@@ -630,6 +879,7 @@ static void PollMain()
 
 void Menu_MainOnPresent(IDirect3DDevice9* dev)
 {
+	ReleaseIdleTextState();
 	if (Menu_MainKey() == 0)
 		return;
 	UpdateHeldKeys();
