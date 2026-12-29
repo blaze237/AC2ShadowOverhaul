@@ -29,7 +29,8 @@ lighting effects the 2009 renderer never had.
 - **Less z-fighting on far detail.** Drawn that far out, flat things on walls (flags, signs, shutters)
   can flicker, because the game's depth buffer can't tell them from the wall. "Precise far depth" in
   the Shadows & AO menu (`[DepthBuffer]`) draws the scene into a reversed, floating point depth
-  buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less.
+  buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less. It is off by
+  default.
 - **Crash fix.** The game keeps shadow casters in fixed-size lists with no bounds check, so long
   shadow distances crashed it. The lists are enlarged, and anything that still doesn't fit is
   skipped instead of corrupting memory.
@@ -48,9 +49,9 @@ lighting effects the 2009 renderer never had.
   their lighting; where a shader doesn't, or the normal doesn't fit the surface the depth shows, the
   normal worked out from the depth is used, as before. `ShadingNormals` in the Shadows & AO menu switches it
   for comparison.
-- **Bounce light (SSGI).** Light bounces off lit surfaces onto nearby ones: a sunlit wall brightens
 - **Works in tombs too.** Ambient occlusion and SSGI also cover tombs and other interiors that the sun
   never reaches. Soft and contact shadows do nothing there: they belong to the sun.
+- **Bounce light (SSGI).** Light bounces off lit surfaces onto nearby ones: a sunlit wall brightens
   the street in front of it, red cloth tints the floor next to it, and courtyards fill with reflected
   sunlight. The bounce is added to the game's own ambient term before fog, so it is fogged like the
   rest of the scene. Ambient occlusion darkens only the game's baked ambient, not the bounce, which
@@ -166,8 +167,8 @@ lighting effects the 2009 renderer never had.
    loader or injector that loads them later leaves only the longer shadow distances working (blocky
    shadows, no menus). AC2 Shadow Overhaul notices that and says so in a message box.
 2. Copy `scripts\AC2ShadowOverhaul.asi` and `scripts\AC2ShadowOverhaul.ini` into the game's
-   `scripts` folder, replacing an older AC2 Shadow Overhaul. The shadow and AO section and key
-   names are unchanged, so you can copy your old values across into the new ini.
+   `scripts` folder. If you're updating and want to keep your settings, see
+   [Updating](#updating-from-an-older-version) first: don't replace your ini.
 3. **Delete the separate plugins this one now includes**, with their `.ini` files: `AC2SSGI.asi`,
    `AC2Volumetrics.asi`, `AC2TAA.asi`, and the old names of this mod, `AC2Graphics.asi` and
    `AC2Shadows.asi`. While any of them is installed AC2 Shadow Overhaul does nothing at all (to avoid
@@ -182,8 +183,25 @@ lighting effects the 2009 renderer never had.
 6. It works alongside EaglePatch+ but doesn't depend on it. EaglePatch+ is strongly recommended
    for the shadow resolution boost below.
 
-Every effect is on by default. Each has `Enabled` in its ini section (`0` leaves the game
+Every effect is on by default, apart from "Precise far depth". Each has `Enabled` in its ini section (`0` leaves the game
 completely untouched by it; needs a restart) and an on/off switch in its menu.
+
+## Updating from an older version
+
+Replace `AC2ShadowOverhaul.asi` and keep your own `AC2ShadowOverhaul.ini`: your settings still work,
+and settings it doesn't have yet use their defaults (the menus add them to it when you change them).
+The new ini has a comment for every setting, so it's worth keeping a copy elsewhere to look things up.
+To start fresh instead, replace the ini too.
+
+Coming from a version where each effect had its own menu key (F9, F3, F11, F1, F6):
+
+- **All menus are now under F1.** `MenuKey`, `SSGIMenuKey`, `TAAMenuKey`, `VolumetricsMenuKey` and
+  `MotionBlurMenuKey` no longer do anything. To use another key, or none (`0`), add `MainMenuKey` to
+  `[Menu]`, for example `MainMenuKey=0x78` for F9. Do that too if you gave F1 to `AllEffectsKey` or
+  `FrameTimesKey`. `StartVisible=1` now shows the main menu at start.
+- **TAA sharpening was reworked**, and its default went from 0.25 to 0.50. If you never changed it, set
+  `[TAA] Sharpness=0.50`; if you did, you may want to adjust it again.
+- **The new water starts switched on.** To leave it off, add `Enabled=0` under a `[Water]` section.
 
 ## Recommended: raise the shadow resolution with EaglePatch+
 
