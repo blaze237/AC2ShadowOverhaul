@@ -56,12 +56,13 @@ enum
 namespace
 {
 
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Water", "Water", "StartEnabled", false },
-	{ "Settings for", nullptr, nullptr, false },
+	{ "Settings for", nullptr, nullptr, false, true },
 	{ "Wave strength", "Water", "WaveStrength", true },
 	{ "Wave depth (3D)", "Water", "WaveDepth", true },
-	{ "Ripple depth (3D)", "Water", "RippleDepth", true },
+	{ "Ripple depth (3D)", "Water", "RippleDepth", true, true },
 	{ "Wave size", "Water", "WaveSize", true },
 	{ "Wave speed", "Water", "WaveSpeed", true },
 	{ "Wind direction", "Water", "WindDirection", true },
@@ -71,9 +72,9 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Sun glints", "Water", "SunGlints", true },
 	{ "Shore foam", "Water", "ShoreFoam", true },
 	{ "Caustics", "Water", "Caustics", true },
-	{ "Caustics resolution", "Water", "CausticsResolution", false },
-	{ "Caustics in shade", "Water", "CausticsInShade", true },
-	{ "Caustics size", "Water", "CausticsSize", true },
+	{ "Caustics resolution", "Water", "CausticsResolution", false, true },
+	{ "Caustics in shade", "Water", "CausticsInShade", true, true },
+	{ "Caustics size", "Water", "CausticsSize", true, true },
 	{ "Night brightness", "Water", "NightBrightness", true },
 	{ "Night reflections", "Water", "NightReflections", true },
 	{ "Tint red", "Water", "TintRed", true },
@@ -85,10 +86,10 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Reflection resolution", "Water", "ReflectionResolution", false },
 	{ "Reflection strength", "Water", "ReflectionStrength", true },
 	{ "Wave Fresnel (near)", "Water", "WaveFresnel", true },
-	{ "Wave Fresnel far", "Water", "WaveFresnelFar", true },
-	{ "Wave Fresnel far at", "Water", "WaveFresnelDistance", true },
-	{ "Wave Fresnel curve", "Water", "WaveFresnelCurve", true },
-	{ "Debug view", "Water", "DebugView", false },
+	{ "Wave Fresnel far", "Water", "WaveFresnelFar", true, true },
+	{ "Wave Fresnel far at", "Water", "WaveFresnelDistance", true, true },
+	{ "Wave Fresnel curve", "Water", "WaveFresnelCurve", true, true },
+	{ "Debug view", "Water", "DebugView", false, true },
 };
 const core::MenuDef kDef = { core::MENU_WATER, "AC2 Shadow Overhaul - Water", "Water menu", "Water settings", kItems, ITEM_COUNT, false,
 	false };
@@ -166,6 +167,12 @@ public:
 	}
 
 protected:
+	// A debug view that is on, a location that was chosen: so they can be switched back.
+	bool ListedInSimple(int item) const override
+	{
+		return (item == ITEM_DEBUG && Water_GetSettings().debugView != 0) || (item == ITEM_LOCATION && Water_LocationOverride() >= 0);
+	}
+
 	const char* SectionOf(int item) override
 	{
 		return PerLocation(item) ? LocationSection(m_loc) : Menu::SectionOf(item);

@@ -16,19 +16,20 @@ namespace ssgi
 namespace
 {
 
-// The items are the settings, in GiSettingId order, all in [SSGI].
+// The items are the settings, in GiSettingId order, all in [SSGI]. The last field: listed in advanced
+// mode only.
 const core::MenuItem kItems[GS_COUNT] = {
 	{ "SSGI", "SSGI", "StartEnabled", true },
-	{ "Debug view", "SSGI", "DebugView", true },
+	{ "Debug view", "SSGI", "DebugView", true, true },
 	{ "Intensity", "SSGI", "Intensity", true },
-	{ "Radius", "SSGI", "Radius", true },
-	{ "Max screen radius", "SSGI", "MaxScreenRadius", true },
-	{ "Thickness", "SSGI", "Thickness", true },
+	{ "Radius", "SSGI", "Radius", true, true },
+	{ "Max screen radius", "SSGI", "MaxScreenRadius", true, true },
+	{ "Thickness", "SSGI", "Thickness", true, true },
 	{ "Slices", "SSGI", "Slices", true },
 	{ "Steps", "SSGI", "Steps", true },
-	{ "Temporal blend", "SSGI", "TemporalBlend", true },
-	{ "Radiance clamp", "SSGI", "RadianceClamp", true },
-	{ "History clamp", "SSGI", "HistoryClamp", true },
+	{ "Temporal blend", "SSGI", "TemporalBlend", true, true },
+	{ "Radiance clamp", "SSGI", "RadianceClamp", true, true },
+	{ "History clamp", "SSGI", "HistoryClamp", true, true },
 	{ "Trace resolution", "SSGI", "QuarterResTrace", true },
 };
 const core::MenuDef kDef = { core::MENU_SSGI, "AC2 Shadow Overhaul - SSGI", "SSGI menu", "SSGI settings", kItems, GS_COUNT, false, true };
@@ -66,6 +67,8 @@ public:
 	SsgiMenu() : Menu(kDef) {}
 
 protected:
+	bool ListedInSimple(int item) const override { return item == GS_VIEW && GI_GetSetting(GS_VIEW) > 0.5f; } // on: so it can be switched off
+
 	void Format(int id, char* buf, size_t n) override
 	{
 		float v = GI_GetSetting(id);

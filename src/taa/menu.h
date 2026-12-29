@@ -1,4 +1,4 @@
-// In-game settings menu (F1): see menu.cpp.
+// In-game settings menu (opened from the main menu): see menu.cpp.
 #pragma once
 
 #include <d3d9.h>

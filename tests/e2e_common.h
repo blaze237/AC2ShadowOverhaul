@@ -83,6 +83,7 @@ static bool E2E_WriteIni(const E2EEffects& on)
 	set("Debug", "FrameDump", "0");
 	set("Debug", "FrameDumpKey", "0");
 	set("Menu", "StartVisible", "0");
+	set("Menu", "AdvancedMode", "1"); // every setting listed: the tests pick them by number
 	DeleteFileA(E2E_LOG);
 	return true;
 }

@@ -216,7 +216,8 @@ static void KeyName(int vk, char* buf, size_t n)
 // ---- The keys hidden from the game --------------------------------------------------------------
 
 static const BYTE kMenuKeys[] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', VK_NUMPAD0,
-	VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9 };
+	VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_DELETE,
+	VK_OEM_PLUS, VK_ADD, VK_OEM_MINUS, VK_SUBTRACT }; // at most 32
 static volatile LONG g_heldKeys = 0; // held when the menus closed and not released since
 
 unsigned MenuKeyBit(int vk)
@@ -261,12 +262,17 @@ static Menu* g_menus[8]; // in Init order
 static int g_menuCount = 0;
 static int g_mainKey = -1; // [Menu] MainMenuKey, read once
 static int g_mainSelected = 0;
+static bool g_advanced = false; // [Menu] AdvancedMode, read with the key
+static bool g_modeKeyWas = true;
 static bool g_mainKeyWas = false, g_mainUpWas = true, g_mainDownWas = true, g_mainOpenWas = true, g_mainNumWas[10];
+
+bool Menu_Advanced() { return g_advanced; }
 
 int Menu_MainKey()
 {
 	if (g_mainKey < 0)
 	{
+		g_advanced = IniInt("Menu", "AdvancedMode", 0) != 0;
 		g_mainKey = IniInt("Menu", "MainMenuKey", VK_F1);
 		if (g_mainKey <= 0 || g_mainKey >= 256)
 		{
@@ -277,7 +283,8 @@ int Menu_MainKey()
 		{
 			char key[16];
 			KeyName(g_mainKey, key, sizeof(key));
-			LogInfo("Menu: %s shows/hides the main menu; Enter opens a feature's menu, 0 goes back; changes are saved to the ini.", key);
+			LogInfo("Menu: %s shows/hides the main menu; Enter opens a feature's menu, 0 goes back, Del switches between simple and advanced "
+					"(now %s); changes are saved to the ini.", key, g_advanced ? "advanced" : "simple");
 		}
 	}
 	return g_mainKey;
@@ -352,7 +359,33 @@ void Menu::DoChange(int item, int dir)
 	}
 }
 
-// Menu key; while shown, Up / Down and 1-9, 0 select, Left / Right change (holding repeats).
+int Menu::Listed(int (&items)[32]) const
+{
+	int n = 0;
+	for (int i = 0; i < Count() && n < 32; i++)
+		if (g_advanced || !m_def.items[i].advanced || ListedInSimple(i))
+			items[n++] = i;
+	return n;
+}
+
+static int PagesOf(int count) { return (count + kMenuPageLines - 1) / kMenuPageLines; }
+
+// If the selected item isn't listed (any more), the one listed before it is selected instead. A held
+// Left / Right then waits for its release: it was meant for the item that went.
+int Menu::SelectListed(const int* items, int n)
+{
+	int at = 0;
+	for (int i = 0; i < n && items[i] <= m_selected; i++)
+		at = i;
+	if (n && items[at] != m_selected)
+	{
+		m_selected = items[at];
+		m_heldDir = 2;
+	}
+	return at;
+}
+
+// While shown, Up / Down and 1-9 select, + / - turn the page, 0 goes back, Left / Right change (holding repeats).
 void Menu::PollInput()
 {
 	if (m_dirty && GetTickCount() - m_lastChange > 1000)
@@ -370,18 +403,19 @@ void Menu::PollInput()
 		OnVisibleChanged(open);
 		LogInfo("%s %s.", m_def.logName, open ? "shown" : "hidden");
 	}
-	const int count = Count();
-	if (m_selected >= count)
-		m_selected = 0;
+	int items[32];
+	const int count = Listed(items);
+	int at = SelectListed(items, count);
 	if (!m_visible)
 	{
 		// Keys held while the menu opens don't count until released (2: Left / Right wait for it).
 		m_heldDir = 2;
-		m_upWas = m_downWas = true;
+		m_upWas = m_downWas = m_nextWas = m_prevWas = true;
 		for (bool& w : m_numWas)
 			w = true;
 		return;
 	}
+	const int pageStart = at - at % kMenuPageLines; // 1-9 are this page's lines
 	for (int i = 0; i < 10; i++)
 	{
 		bool down = KeyDown(i < 9 ? '1' + i : '0') || KeyDown(i < 9 ? VK_NUMPAD1 + i : VK_NUMPAD0);
@@ -397,14 +431,22 @@ void Menu::PollInput()
 			LogInfo("%s hidden.", m_def.logName);
 			return;
 		}
-		if (press && i < count)
-			m_selected = i;
+		if (press && pageStart + i < count)
+			at = pageStart + i;
 	}
 	bool up = KeyDown(VK_UP), dn = KeyDown(VK_DOWN);
 	if (up && !m_upWas)
-		m_selected = (m_selected + count - 1) % count;
+		at = (at + count - 1) % count;
 	if (dn && !m_downWas)
-		m_selected = (m_selected + 1) % count;
+		at = (at + 1) % count;
+	// + and - (with or without Shift, or the numpad's): the first item of the next or previous page, round the ends.
+	const bool next = KeyDown(VK_OEM_PLUS) || KeyDown(VK_ADD), prev = KeyDown(VK_OEM_MINUS) || KeyDown(VK_SUBTRACT);
+	const int pages = PagesOf(count), turn = (next && !m_nextWas ? 1 : 0) - (prev && !m_prevWas ? 1 : 0);
+	if (turn && pages > 1)
+		at = (at / kMenuPageLines + turn + pages) % pages * kMenuPageLines;
+	m_nextWas = next;
+	m_prevWas = prev;
+	m_selected = items[at];
 	m_upWas = up;
 	m_downWas = dn;
 	int dir = KeyDown(VK_RIGHT) ? 1 : KeyDown(VK_LEFT) ? -1 : 0;
@@ -457,16 +499,20 @@ template <class F> static void DrawPanel(IDirect3DDevice9* dev, F body)
 static const D3DCOLOR kTitle = D3DCOLOR_XRGB(200, 200, 200), kHelp = D3DCOLOR_XRGB(160, 160, 160), kSelected = D3DCOLOR_XRGB(255, 50, 50),
 					  kNormal = D3DCOLOR_XRGB(255, 255, 255);
 
+static const char* ModeName() { return g_advanced ? "Advanced" : "Simple"; }
+static const char* ModeLine() { return g_advanced ? "Del  Switch to simple" : "Del  Switch to advanced"; }
+
 static char NumberOf(int i) { return i < 9 ? (char)('1' + i) : ' '; }
 
-// Items: "<number>  <name>   <value>" (1-9; later ones by the arrows only), the selected one in red;
-// last "0  Back".
+// Title: "... - TAA (Simple)". Items: "<number>  <name>   <value>" (1-9, counting the page's lines; later ones by the arrows only),
+// the selected one in red; below them the page, if there is more than one; last "0  Back" and what Del does.
 void Menu::Draw(IDirect3DDevice9* dev)
 {
 	DrawPanel(dev, [&](auto& line) {
 		char text[160], key[16], value[64], status[128];
 		KeyName(g_mainKey, key, sizeof(key));
-		line(m_def.title, kTitle);
+		snprintf(text, sizeof(text), "%s (%s)", m_def.title, ModeName());
+		line(text, kTitle);
 		snprintf(text, sizeof(text), "Up/Down select, Left/Right change, 0 back, %s close", key);
 		line(text, kHelp);
 		if (Status(status, sizeof(status)))
@@ -474,13 +520,24 @@ void Menu::Draw(IDirect3DDevice9* dev)
 			snprintf(text, sizeof(text), "Status: %s", status);
 			line(text, D3DCOLOR_XRGB(255, 220, 120));
 		}
-		for (int i = 0; i < Count(); i++)
+		int items[32];
+		const int count = Listed(items);
+		const int at = SelectListed(items, count); // the last change can have taken the selected one off the list
+		const int page = at / kMenuPageLines, pages = PagesOf(count), first = page * kMenuPageLines;
+		for (int n = first; n < count && n < first + kMenuPageLines; n++)
 		{
+			const int i = items[n];
 			Format(i, value, sizeof(value));
-			snprintf(text, sizeof(text), "%c  %s   %s", NumberOf(i), m_def.items[i].name, value);
+			snprintf(text, sizeof(text), "%c  %s   %s", NumberOf(n - first), m_def.items[i].name, value);
 			line(text, i == m_selected ? kSelected : kNormal);
 		}
+		if (pages > 1)
+		{
+			snprintf(text, sizeof(text), "Page %d of %d   (+ next page, - previous page)", page + 1, pages);
+			line(text, kTitle);
+		}
 		line("0  Back", kHelp);
+		line(ModeLine(), kHelp);
 	});
 }
 
@@ -489,7 +546,8 @@ static void DrawMain(IDirect3DDevice9* dev)
 	DrawPanel(dev, [&](auto& line) {
 		char text[160], key[16];
 		KeyName(g_mainKey, key, sizeof(key));
-		line("AC2 Shadow Overhaul", kTitle);
+		snprintf(text, sizeof(text), "AC2 Shadow Overhaul (%s)", ModeName());
+		line(text, kTitle);
 		snprintf(text, sizeof(text), "Up/Down select, Enter open, 0 back, %s close", key);
 		line(text, kHelp);
 		for (int i = 0; i < g_menuCount; i++)
@@ -498,11 +556,13 @@ static void DrawMain(IDirect3DDevice9* dev)
 			line(text, i == g_mainSelected ? kSelected : kNormal);
 		}
 		line("0  Back", kHelp);
+		line(ModeLine(), kHelp);
 	});
 }
 
 // Main menu key: closes whatever is open, else opens the list. While the list is shown, Up / Down
-// and 1-9 select, Enter / Right open, 0 closes. Keys held when the list appears don't count.
+// and 1-9 select, Enter / Right open, 0 closes. Del switches between simple and advanced in every menu.
+// Keys held when the list appears don't count.
 static void PollMain()
 {
 	if (!HasFocus())
@@ -517,12 +577,21 @@ static void PollMain()
 			InterlockedExchange(&g_menuOwner, MENU_MAIN);
 		LogInfo("Main menu %s.", open ? "hidden" : "shown");
 		g_mainKeyWas = true;
-		g_mainUpWas = g_mainDownWas = g_mainOpenWas = true;
+		g_mainUpWas = g_mainDownWas = g_mainOpenWas = g_modeKeyWas = true;
 		for (bool& w : g_mainNumWas)
 			w = true;
 		return; // the list's keys count from the next poll
 	}
 	g_mainKeyWas = key;
+	const bool modeKey = KeyDown(VK_DELETE);
+	if (modeKey && !g_modeKeyWas && MenuOwner() != MENU_NONE)
+	{
+		g_advanced = !g_advanced;
+		LogInfo("Menu: %s mode.", g_advanced ? "advanced" : "simple");
+		if (!IniWrite("Menu", "AdvancedMode", g_advanced ? "1" : "0"))
+			LogWarn("Menu: could not write [Menu] AdvancedMode to %s (error %lu)", IniPath(), GetLastError());
+	}
+	g_modeKeyWas = modeKey;
 	if (MenuOwner() != MENU_MAIN || g_menuCount == 0)
 	{
 		g_mainUpWas = g_mainDownWas = g_mainOpenWas = true;

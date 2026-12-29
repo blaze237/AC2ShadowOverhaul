@@ -9,7 +9,7 @@
 //   - from frame 2: right before the post draw (after TAA's output when TAA is on), prep, tile max
 //     (across, then down), neighbour max and the blur into the scene colour (colour channels only), the z/w target read
 //   - the game's state at the post draw is its own again
-//   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the F6 menu,
+//   - the prep pass gets the near fade (c10) from the shipped ini, then as changed in the menu,
 //     which saves it
 //   - the scene colour left bound by the last frame's post-processing isn't a read: with it bound the
 //     passes still come right before the post draw, which binds it again

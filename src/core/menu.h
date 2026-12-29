@@ -9,7 +9,15 @@
 // saved to the ini a second after the last change (so holding a key doesn't rewrite the file on
 // every repeat) and at exit. While hidden a menu ignores every key, and keys held when it opens
 // don't count until released. Only one menu is open at a time: MenuOwner() says which (MENU_MAIN
-// for the main list). The old per-menu keys (MenuKey, SSGIMenuKey, ...) are no longer read.
+// for the main list).
+//
+// The menus have two modes, named in every title: simple lists only each effect's main settings,
+// advanced all of them (MenuItem::advanced marks the ones only it lists). Del switches between them while
+// a menu is open; the mode is saved ([Menu] AdvancedMode). It only changes what is listed: a setting
+// that isn't keeps its value and its effect.
+//
+// A feature menu with more than kMenuPageLines items listed is split into pages: + goes to the next, - to the
+// previous, and so do Up / Down past the ends of a page. 1-9 count the lines of the page shown.
 //
 // Text is drawn with ID3DXFont from the d3dx9_42.dll the game already loads, just before Present,
 // on the back buffer through the device's vtable (the hooks pass those calls straight on while
@@ -42,7 +50,7 @@ int MenuOwner();
 void MenuClaim(int id);   // this menu was opened
 void MenuRelease(int id); // this menu was closed (only clears ownership if it still has it)
 
-// The menus' keys (arrows, Enter, 0-9 and numpad 0-9), one bit each; 0 for any other key.
+// The menus' keys (arrows, Enter, Del, + and -, 0-9 and the numpad's), one bit each; 0 for any other key.
 unsigned MenuKeyBit(int vk);
 // The menu keys the game must not see right now (inputblock.cpp): all of them while a menu is open;
 // once the menus have closed, the ones that were still held then, each until it is released (seen at
@@ -104,7 +112,10 @@ struct MenuItem
 	const char* section; // ini section its value is saved in; null = not saved
 	const char* key;     // ini key
 	bool repeat;         // holding Left / Right repeats the change
+	bool advanced = false; // listed in advanced mode only
 };
+
+enum { kMenuPageLines = 20 }; // the most items shown at once: with the lines around them they fit the screen's height
 
 struct MenuDef
 {
@@ -136,7 +147,10 @@ public:
 	void Flush(); // writes unsaved changes now (at exit, and before an "All effects" switch changes the values)
 
 protected:
-	virtual int Count() const { return m_def.itemCount; } // items listed now (a prefix of the table)
+	virtual int Count() const { return m_def.itemCount; } // items there are now (a prefix of the table), in advanced mode
+	// An advanced item that simple mode must list for now, so that it can be switched back: a debug view
+	// that is on, a water location that was chosen.
+	virtual bool ListedInSimple(int item) const { (void)item; return false; }
 	virtual void Format(int item, char* buf, size_t n) = 0;   // the value as shown
 	virtual void IniValue(int item, char* buf, size_t n) = 0; // the value as saved
 	virtual bool Change(int item, int dir) = 0; // Left -1 / Right +1; false: nothing changed (not logged, not saved)
@@ -146,6 +160,8 @@ protected:
 	virtual void OnVisibleChanged(bool visible) { (void)visible; }
 
 private:
+	int Listed(int (&items)[32]) const; // the items the mode lists; returns how many
+	int SelectListed(const int* items, int n); // moves the selection to one of them if it isn't; returns its place
 	void PollInput();
 	void Draw(IDirect3DDevice9* dev);
 	void DoChange(int item, int dir);
@@ -158,7 +174,7 @@ private:
 	unsigned m_dirty = 0; // bit per item
 	DWORD m_lastChange = 0;
 	// Input state between polls.
-	bool m_upWas = false, m_downWas = false, m_numWas[10] = {};
+	bool m_upWas = false, m_downWas = false, m_nextWas = false, m_prevWas = false, m_numWas[10] = {};
 	int m_heldDir = 0;
 	DWORD m_heldSince = 0, m_lastRepeat = 0;
 };
@@ -167,6 +183,7 @@ private:
 // its list is shown). A null device: keys only (tests).
 void Menu_MainOnPresent(IDirect3DDevice9* dev);
 int Menu_MainKey(); // [Menu] MainMenuKey (0 = no menus)
+bool Menu_Advanced(); // the menus are in advanced mode (else simple)
 
 // The menus' font (all of them share it) across a device reset.
 void Menu_OnLostDevice();

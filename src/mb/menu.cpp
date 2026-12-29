@@ -27,12 +27,13 @@ enum
 namespace
 {
 
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Motion blur", "MotionBlur", "StartEnabled", true },
 	{ "Strength", "MotionBlur", "Strength", true },
 	{ "Shutter (blur length)", "MotionBlur", "Shutter", true },
-	{ "Longest blur (px at 1080p)", "MotionBlur", "MaxBlur", true },
-	{ "Samples", "MotionBlur", "Samples", true },
+	{ "Longest blur (px at 1080p)", "MotionBlur", "MaxBlur", true, true },
+	{ "Samples", "MotionBlur", "Samples", true, true },
 	{ "Near fade: no blur within", "MotionBlur", "NearFadeStart", true },
 	{ "Near fade: full blur beyond", "MotionBlur", "NearFadeEnd", true },
 	{ "Horseback fade: no blur within", "MotionBlur", "HorseNearFadeStart", true },

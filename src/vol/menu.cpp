@@ -38,26 +38,27 @@ enum
 	ITEM_ALL, // master switch for comparisons; not saved
 	ITEM_COUNT
 };
+// The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Volumetric fog", "VolumetricFog", "StartEnabled", true }, // DebugView too (AfterSave)
 	{ "Fog density", "VolumetricFog", "Density", true },
-	{ "Height falloff", "VolumetricFog", "HeightFalloff", true },
-	{ "Base height", "VolumetricFog", "BaseHeight", true },
+	{ "Height falloff", "VolumetricFog", "HeightFalloff", true, true },
+	{ "Base height", "VolumetricFog", "BaseHeight", true, true },
 	{ "Sun scattering (god rays)", "VolumetricFog", "SunIntensity", true },
 	{ "Sun focus", "VolumetricFog", "Anisotropy", true },
 	{ "Sky light scattering", "VolumetricFog", "AmbientIntensity", true },
-	{ "Sky light blocked by cover", "VolumetricFog", "SkyOcclusion", true },
+	{ "Sky light blocked by cover", "VolumetricFog", "SkyOcclusion", true, true },
 	{ "Fog over the sky (horizon blend)", "VolumetricFog", "SkyFog", true },
-	{ "Fog noise (wisps)", "VolumetricFog", "NoiseAmount", true },
-	{ "Noise size", "VolumetricFog", "NoiseSize", true },
-	{ "Wind speed", "VolumetricFog", "WindSpeed", true },
-	{ "Wind direction", "VolumetricFog", "WindDirection", true },
-	{ "Fog distance", "VolumetricFog", "MaxDistance", true },
-	{ "Ray march steps", "VolumetricFog", "Steps", true },
+	{ "Fog noise (wisps)", "VolumetricFog", "NoiseAmount", true, true },
+	{ "Noise size", "VolumetricFog", "NoiseSize", true, true },
+	{ "Wind speed", "VolumetricFog", "WindSpeed", true, true },
+	{ "Wind direction", "VolumetricFog", "WindDirection", true, true },
+	{ "Fog distance", "VolumetricFog", "MaxDistance", true, true },
+	{ "Ray march steps", "VolumetricFog", "Steps", true, true },
 	{ "Sun shafts", "SunShafts", "StartEnabled", true }, // [VolumetricFog] DebugView too
 	{ "Shaft intensity", "SunShafts", "Intensity", true },
-	{ "Shaft length", "SunShafts", "Length", true },
-	{ "Shaft sky threshold", "SunShafts", "Threshold", true },
+	{ "Shaft length", "SunShafts", "Length", true, true },
+	{ "Shaft sky threshold", "SunShafts", "Threshold", true, true },
 	{ "All volumetric effects", nullptr, nullptr, true },
 };
 const core::MenuDef kDef = { core::MENU_VOLUMETRICS, "AC2 Shadow Overhaul - Volumetrics", "Volumetrics menu", "Volumetrics settings",
@@ -183,7 +184,8 @@ protected:
 			if (!g_set.fogConfigured)
 				return false;
 			int mode = FogMode() + dir;
-			mode = mode < 0 ? 0 : mode > 3 ? 3 : mode;
+			const int last = core::Menu_Advanced() ? 3 : 1; // the debug views: advanced mode only
+			mode = mode < 0 ? 0 : mode > last ? last : mode;
 			g_set.fogOn = mode >= 1;
 			g_set.view = mode == 2 ? 1 : mode == 3 ? 2 : g_set.view == 3 ? 3 : 0;
 			break;
@@ -212,7 +214,8 @@ protected:
 			if (!g_set.shaftsConfigured)
 				return false;
 			int mode = ShaftMode() + dir;
-			mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
+			const int last = core::Menu_Advanced() ? 2 : 1; // the debug view: advanced mode only
+			mode = mode < 0 ? 0 : mode > last ? last : mode;
 			g_set.shaftsOn = mode >= 1;
 			g_set.view = mode == 2 ? 3 : g_set.view == 3 ? 0 : g_set.view;
 			break;

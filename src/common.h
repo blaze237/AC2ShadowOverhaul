@@ -69,7 +69,7 @@ bool GameHasFocus();
 // ---- Features --------------------------------------------------------------------------------
 void Shadows_Init(HMODULE patternModule, bool forceInstall = false);
 // Live tuning: settings 0 = far cascade distance, 1 = inner cascade splits, 2 = caster distance,
-// 3 = detail draw distance (the configured values; the F7 toggle switches them against vanilla).
+// 3 = detail draw distance (the configured values; "All shadow effects" and F5 switch them against vanilla).
 bool Shadows_Installed();
 bool Shadows_TweaksOn();
 void Shadows_SetTweaksOn(bool on);

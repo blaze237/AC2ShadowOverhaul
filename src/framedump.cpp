@@ -3668,7 +3668,7 @@ static DWORD WINAPI HookWatch(LPVOID)
 	if (g_hookWarningBox)
 		MessageBoxA(NULL,
 			"AC2 Shadow Overhaul couldn't attach to the game's Direct3D device, so soft shadows, ambient occlusion, SSGI, "
-			"volumetric fog, TAA, motion blur and the in-game menus (F9 etc.) are not running. Only the longer shadow "
+			"volumetric fog, TAA, motion blur and the in-game menus (F1) are not running. Only the longer shadow "
 			"distances are active, which makes shadows look blocky.\n\n"
 			"This usually means the mod was loaded too late: install Ultimate ASI Loader as dinput8.dll in the game "
 			"folder (next to AssassinsCreedIIGame.exe) and put AC2ShadowOverhaul.asi in its scripts folder.\n\n"

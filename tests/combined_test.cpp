@@ -13,8 +13,8 @@
 //            geometry prep AO and SSGI share runs once, before both; SSGI's radiance pass reads the
 //            scene colour after the AO / contact shadow composite wrote it; contact shadows and the
 //            volumetrics use the same sun
-//   menus    only one menu is open at a time: F9 (shadows) then F3 (SSGI) hides the F9 menu, and so
-//            on through F1 (TAA) and F11 (volumetrics); the arrows only reach the menu shown last
+//   menus    only one menu is open at a time (shadows, SSGI, TAA, volumetrics, from the main menu), and
+//            the arrows only reach that one; F1 closes everything
 //            Also runs these three, each in a process of its own:
 //   saving   a menu change followed at once by F5 or the menu's own "All ... effects" switch is saved
 //            as the user made it, whether that switches everything off or back on; F5 leaves a group
@@ -682,6 +682,17 @@ static int TestSaving()
 	OpenMenu(g, '1');
 	Tap(g, '6');
 	Tap(g, VK_LEFT); // AO: back to ON
+
+	// In simple mode it goes no further than ON (the debug views are advanced); there it's the sixth too.
+	Tap(g, VK_DELETE);
+	Tap(g, '6');
+	Tap(g, VK_RIGHT);
+	WaitSaved(g);
+	CheckIni("Menu", "AdvancedMode", "0", "Del");
+	CheckIni("AmbientOcclusion", "StartEnabled", "1", "AO, Right in simple mode");
+	CheckIni("AmbientOcclusion", "DebugView", "0", "AO, Right in simple mode");
+	Tap(g, VK_DELETE);
+	CheckIni("Menu", "AdvancedMode", "1", "Del again");
 
 	// The same with the menus' own switches.
 	Tap(g, '5');
