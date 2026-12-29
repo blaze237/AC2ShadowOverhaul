@@ -42,5 +42,5 @@ mkdir -p dist/scripts
 "$CXX" -shared -fuse-ld=lld -static -static-libgcc -static-libstdc++ -s \
 	-o dist/scripts/AC2ShadowOverhaul.asi "$OBJ"/*.o -lversion -lgdi32
 cp AC2ShadowOverhaul.ini dist/scripts/
-cp README.md LICENSE update/UpdateSettings.bat update/UpdateSettings.ps1 dist/
+cp README.md LICENSE dist/
 ls -l dist dist/scripts

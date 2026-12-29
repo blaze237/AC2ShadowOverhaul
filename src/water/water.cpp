@@ -126,38 +126,161 @@ const char* Water_DebugViewName(int view)
 	return kNames[ClampI(view, 0, kDebugViews - 1)];
 }
 
-// A location's keys (missing ones keep what `s` has). Each item's ini key is the menu's (menu.cpp).
-static void ReadSettings(const char* S, WaterSettings& s)
+// The water made for each location: what differs from kDefaults there. "Other" is for the places outside
+// the seven; where the location can't be detected Other stands for the whole game, and gets kDefaults.
+static WaterSettings LocationDefaults(int loc)
 {
-	s.waveSize = IniFloat(S, "WaveSize", s.waveSize);
-	s.waveStrength = IniFloat(S, "WaveStrength", s.waveStrength);
-	s.waveDepth = IniFloat(S, "WaveDepth", s.waveDepth);
-	s.rippleDepth = IniFloat(S, "RippleDepth", s.rippleDepth);
-	s.waveSpeed = IniFloat(S, "WaveSpeed", s.waveSpeed);
-	s.windDirection = IniFloat(S, "WindDirection", s.windDirection);
-	s.clarity = IniFloat(S, "Clarity", s.clarity);
-	s.refraction = IniFloat(S, "Refraction", s.refraction);
-	s.reflectionDistortion = IniFloat(S, "ReflectionDistortion", s.reflectionDistortion);
-	s.sunGlints = IniFloat(S, "SunGlints", s.sunGlints);
-	s.shoreFoam = IniFloat(S, "ShoreFoam", s.shoreFoam);
-	s.caustics = IniFloat(S, "Caustics", s.caustics);
-	s.causticsDivisor = IniInt(S, "CausticsResolution", s.causticsDivisor);
-	s.causticsShade = IniFloat(S, "CausticsInShade", s.causticsShade);
-	s.causticsSize = IniFloat(S, "CausticsSize", s.causticsSize);
-	s.nightBrightness = IniFloat(S, "NightBrightness", s.nightBrightness);
-	s.nightReflections = IniFloat(S, "NightReflections", s.nightReflections);
-	s.tint[0] = IniFloat(S, "TintRed", s.tint[0]);
-	s.tint[1] = IniFloat(S, "TintGreen", s.tint[1]);
-	s.tint[2] = IniFloat(S, "TintBlue", s.tint[2]);
-	s.saturation = IniFloat(S, "Saturation", s.saturation);
-	s.brightness = IniFloat(S, "Brightness", s.brightness);
-	s.ssr = IniFloat(S, "ScreenSpaceReflections", s.ssr);
-	s.ssrDivisor = IniInt(S, "ReflectionResolution", s.ssrDivisor);
-	s.reflectionStrength = IniFloat(S, "ReflectionStrength", s.reflectionStrength);
-	s.waveFresnel = IniFloat(S, "WaveFresnel", s.waveFresnel);
-	s.waveFresnelFar = IniFloat(S, "WaveFresnelFar", s.waveFresnelFar);
-	s.waveFresnelDistance = IniFloat(S, "WaveFresnelDistance", s.waveFresnelDistance);
-	s.waveFresnelCurve = IniFloat(S, "WaveFresnelCurve", s.waveFresnelCurve);
+	WaterSettings s = kDefaults;
+	if (!core::Location_Available())
+		return s;
+	switch (loc)
+	{
+	case core::LOC_FLORENCE:
+		s.waveDepth = 2.0f;
+		s.rippleDepth = 1.0f;
+		s.waveSize = 0.7f;
+		s.waveSpeed = 0.7f;
+		s.windDirection = 255.0f;
+		s.clarity = 3.25f;
+		s.refraction = 0.6f;
+		s.reflectionDistortion = 0.4f;
+		s.causticsShade = 0.0f;
+		s.causticsSize = 0.95f;
+		s.nightBrightness = 0.2f;
+		s.nightReflections = 0.4f;
+		s.tint[2] = 0.95f;
+		s.saturation = 0.8f;
+		s.brightness = 2.2f;
+		s.waveFresnel = 0.6f;
+		s.waveFresnelFar = 1.0f;
+		s.waveFresnelDistance = 530.0f;
+		break;
+	case core::LOC_ROMAGNA:
+		s.waveStrength = 0.9f;
+		s.waveDepth = 1.7f;
+		s.waveSize = 0.25f;
+		s.waveSpeed = 0.5f;
+		s.windDirection = 195.0f;
+		s.clarity = 0.5f;
+		s.reflectionDistortion = 0.2f;
+		s.shoreFoam = 0.1f;
+		s.causticsShade = 0.0f;
+		s.nightBrightness = 0.0f;
+		s.nightReflections = 0.9f;
+		s.tint[0] = 1.05f;
+		s.tint[2] = 0.8f;
+		s.saturation = 0.6f;
+		s.brightness = 2.6f;
+		s.reflectionStrength = 1.4f;
+		s.waveFresnel = 0.1f;
+		break;
+	case core::LOC_VENICE:
+		s.waveStrength = 1.9f;
+		s.waveDepth = 2.0f;
+		s.rippleDepth = 2.0f;
+		s.waveSize = 1.5f;
+		s.waveSpeed = 0.7f;
+		s.windDirection = 315.0f;
+		s.clarity = 1.5f;
+		s.reflectionDistortion = 0.6f;
+		s.sunGlints = 2.0f;
+		s.caustics = 0.5f;
+		s.causticsShade = 0.0f;
+		s.nightBrightness = 0.2f;
+		s.nightReflections = 0.7f;
+		s.tint[0] = 0.9f;
+		s.tint[1] = 0.8f;
+		s.tint[2] = 1.05f;
+		s.saturation = 0.9f;
+		s.brightness = 2.4f;
+		s.reflectionStrength = 2.0f;
+		s.waveFresnel = 0.0f;
+		s.waveFresnelFar = 1.0f;
+		s.waveFresnelDistance = 140.0f;
+		s.waveFresnelCurve = 0.5f;
+		break;
+	case core::LOC_ROME:
+		s.waveDepth = 2.0f;
+		s.rippleDepth = 2.0f;
+		s.windDirection = 300.0f;
+		s.clarity = 2.25f;
+		s.reflectionDistortion = 0.2f;
+		s.tint[2] = 1.05f;
+		s.saturation = 0.8f;
+		s.brightness = 1.4f;
+		s.reflectionStrength = 1.1f;
+		s.waveFresnel = 0.4f;
+		break;
+	case core::LOC_OTHER:
+		s.rippleDepth = 1.5f;
+		s.waveSize = 0.4f;
+		s.waveSpeed = 0.5f;
+		s.clarity = 0.25f;
+		s.refraction = 0.7f;
+		s.reflectionDistortion = 0.6f;
+		s.shoreFoam = 0.1f;
+		s.tint[1] = 1.2f;
+		s.tint[2] = 0.55f;
+		s.saturation = 0.7f;
+		s.brightness = 0.5f;
+		s.reflectionStrength = 2.0f;
+		break;
+	}
+	return s;
+}
+
+// The keys of ini section S (missing ones keep what `s` has). Each item's ini key is the menu's (menu.cpp).
+// `shared`: S is [Water], whose keys count only where they differ from kDefaults. The shipped ini lists them
+// all at those values, which mustn't hide the locations' own defaults.
+static void ReadSettings(const char* S, WaterSettings& s, bool shared)
+{
+	struct Reader
+	{
+		const char* S;
+		bool shared;
+		void operator()(const char* key, float& v, float def) const
+		{
+			const float x = IniFloat(S, key, shared ? def : v);
+			if (!shared || fabsf(x - def) > 1e-4f)
+				v = x;
+		}
+		void operator()(const char* key, int& v, int def) const
+		{
+			const int x = IniInt(S, key, shared ? def : v);
+			if (!shared || x != def)
+				v = x;
+		}
+	};
+	const Reader read = { S, shared };
+	read("WaveSize", s.waveSize, kDefaults.waveSize);
+	read("WaveStrength", s.waveStrength, kDefaults.waveStrength);
+	read("WaveDepth", s.waveDepth, kDefaults.waveDepth);
+	read("RippleDepth", s.rippleDepth, kDefaults.rippleDepth);
+	read("WaveSpeed", s.waveSpeed, kDefaults.waveSpeed);
+	read("WindDirection", s.windDirection, kDefaults.windDirection);
+	read("Clarity", s.clarity, kDefaults.clarity);
+	read("Refraction", s.refraction, kDefaults.refraction);
+	read("ReflectionDistortion", s.reflectionDistortion, kDefaults.reflectionDistortion);
+	read("SunGlints", s.sunGlints, kDefaults.sunGlints);
+	read("ShoreFoam", s.shoreFoam, kDefaults.shoreFoam);
+	read("Caustics", s.caustics, kDefaults.caustics);
+	read("CausticsResolution", s.causticsDivisor, kDefaults.causticsDivisor);
+	read("CausticsInShade", s.causticsShade, kDefaults.causticsShade);
+	read("CausticsSize", s.causticsSize, kDefaults.causticsSize);
+	read("NightBrightness", s.nightBrightness, kDefaults.nightBrightness);
+	read("NightReflections", s.nightReflections, kDefaults.nightReflections);
+	read("TintRed", s.tint[0], kDefaults.tint[0]);
+	read("TintGreen", s.tint[1], kDefaults.tint[1]);
+	read("TintBlue", s.tint[2], kDefaults.tint[2]);
+	read("Saturation", s.saturation, kDefaults.saturation);
+	read("Brightness", s.brightness, kDefaults.brightness);
+	read("ScreenSpaceReflections", s.ssr, kDefaults.ssr);
+	read("ReflectionResolution", s.ssrDivisor, kDefaults.ssrDivisor);
+	read("ReflectionStrength", s.reflectionStrength, kDefaults.reflectionStrength);
+	read("WaveFresnel", s.waveFresnel, kDefaults.waveFresnel);
+	read("WaveFresnelFar", s.waveFresnelFar, kDefaults.waveFresnelFar);
+	read("WaveFresnelDistance", s.waveFresnelDistance, kDefaults.waveFresnelDistance);
+	read("WaveFresnelCurve", s.waveFresnelCurve, kDefaults.waveFresnelCurve);
 }
 
 bool Water_Init()
@@ -165,17 +288,20 @@ bool Water_Init()
 	const char* S = "Water";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
 	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
-	// The shared [Water] keys are every location's base; [Water.<location>] overrides them.
+	// Each location starts from its own defaults; [Water] keys changed from the shipped values go over them
+	// everywhere, and [Water.<location>] over those.
 	WaterSettings base = kDefaults;
-	ReadSettings(S, base);
 	base.on = IniInt(S, "StartEnabled", 1) != 0;
 	base.inOther = IniInt(S, "ApplyToOther", 0) != 0;
-	base.debugView = IniInt(S, "DebugView", 0);
-	Store(base, base);
+	base.debugView = ClampI(IniInt(S, "DebugView", 0), 0, kDebugViews - 1);
 	for (int l = 0; l < core::LOC_COUNT; l++)
 	{
-		WaterSettings s = base;
-		ReadSettings(LocationSection(l), s);
+		WaterSettings s = LocationDefaults(l);
+		s.on = base.on;
+		s.inOther = base.inOther;
+		s.debugView = base.debugView;
+		ReadSettings(S, s, true);
+		ReadSettings(LocationSection(l), s, false);
 		Store(g_loc[l], s);
 		if (!g_enabled)
 			continue;

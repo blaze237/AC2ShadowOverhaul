@@ -109,11 +109,14 @@ lighting effects the 2009 renderer never had.
     reflections can be lifted separately (realistic water is nearly black at night) without changing
     it by day, and red, green and blue controls shift its hue.
 - **Settings per location.** Florence, Tuscany, Monteriggioni, Romagna, Venice, the Apennines and
-  Rome can each have their own water settings, and Florence, Romagna, Venice and Rome ship with some (`[Water.Venice]` and so on in the ini; anything they
-  leave out comes from `[Water]`). The Water menu shows and changes the settings of the location you
-  are in (its status line says which). Anywhere else ("Other") keeps the game's water unless you set
-  `[Water] ApplyToOther=1` ("Water in other places" in the menu's advanced mode); `[Water.Other]` holds the
-  settings used there. If the location can't be detected in your game build, the new water is used everywhere.
+  Rome can each have their own water settings, and Florence, Romagna, Venice and Rome have some
+  built in. The Water menu shows and changes the settings of the location you are in (its status
+  line says which), and saves them in that location's section of the ini (`[Water.Venice]` and so
+  on). A setting you change in `[Water]` itself applies to every location that doesn't have it in
+  its own section. Anywhere else ("Other") keeps the game's water unless you set `[Water]
+  ApplyToOther=1` ("Water in other places" in the menu's advanced mode); `[Water.Other]` holds the
+  settings used there. If the location can't be detected in your game build, the new water is used
+  everywhere.
 
 ### Anti-aliasing
 
@@ -187,32 +190,21 @@ completely untouched by it; needs a restart) and an on/off switch in its menu.
 
 ## Updating from an older version
 
-1. Close the game and unpack the whole download somewhere outside the game folder.
-2. Double-click `UpdateSettings.bat` and choose your old `AC2ShadowOverhaul.ini` in the game's `scripts`
-   folder (or drop that file on it).
-3. Copy only `AC2ShadowOverhaul.asi` into the `scripts` folder, over the old one.
+Replace `AC2ShadowOverhaul.asi` and keep your own `AC2ShadowOverhaul.ini`: your settings still work, and
+settings it doesn't have yet use their defaults, the new water for each location included (the menus add
+them to it when you change them). The new ini has a comment for every setting, so it's worth keeping a copy
+elsewhere to look things up. To start fresh instead, replace the ini too.
 
-Your ini becomes the new version's, with its comments and new settings, and the settings you had changed put
-into it. The old one is kept beside it as `AC2ShadowOverhaul.ini.old`. The script lists what it did. A setting
-still at the old default counts as never changed and gets the new default: if you had chosen that very value,
-change it back.
-
-The script is for updating from the previous release, the one where each effect had its own menu key. It
-doesn't carry over settings that release didn't have, such as the water's, so if you used a build in between,
-copy those over by hand from the `.old` file.
-
-You can also skip the script and keep your old ini: it still works, and settings it doesn't have use the
-built-in defaults, but you won't get the water made for each location. To start fresh, replace the ini too.
-
-What changed since that release (menu keys F9, F3, F11, F1, F6):
+Coming from a version where each effect had its own menu key (F9, F3, F11, F1, F6):
 
 - **All menus are now under F1.** `MenuKey`, `SSGIMenuKey`, `TAAMenuKey`, `VolumetricsMenuKey` and
-  `MotionBlurMenuKey` no longer do anything. To use another key, or none (`0`), set `MainMenuKey` in
+  `MotionBlurMenuKey` no longer do anything. To use another key, or none (`0`), add `MainMenuKey` to
   `[Menu]`, for example `MainMenuKey=0x78` for F9. Do that too if you gave F1 to `AllEffectsKey` or
   `FrameTimesKey`. `StartVisible=1` now shows the main menu at start.
-- **TAA sharpening was reworked**, and its default went from 0.25 to 0.50. The script updates it if
-  you never changed it (without the script, set `[TAA] Sharpness=0.50`); if you did, you may want to adjust it again.
-- **The new water starts switched on.** To leave it off, set `Enabled=0` in the `[Water]` section.
+- **Some defaults changed**, and your ini still has the old ones. For the new look, set `[SoftShadows]
+  MinWidth=2.0`, `[SSGI] Intensity=1.0` and `Slices=2`, `[VolumetricFog] HeightFalloff=0.0225` and `Steps=24`,
+  and `[TAA] Sharpness=0.50` (TAA sharpening was reworked, so adjust it again if you had changed it).
+- **The new water starts switched on.** To leave it off, add `Enabled=0` under a `[Water]` section.
 
 ## Recommended: raise the shadow resolution with EaglePatch+
 

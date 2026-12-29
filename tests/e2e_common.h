@@ -68,9 +68,6 @@ static bool E2E_WriteIni(const E2EEffects& on)
 	}
 	auto set = [](const char* section, const char* key, const char* v) { WritePrivateProfileStringA(section, key, v, E2E_INI); };
 	auto onOff = [](bool b) { return b ? "1" : "0"; };
-	// The shipped per-location water would hide what the tests set in [Water] (the mock is always in Other).
-	for (const char* loc : { "Water.Florence", "Water.Romagna", "Water.Venice", "Water.Rome", "Water.Other" })
-		WritePrivateProfileStringA(loc, nullptr, nullptr, E2E_INI);
 	set("AmbientOcclusion", "Enabled", onOff(on.ao));
 	set("ContactShadows", "Enabled", onOff(on.ao));
 	set("SSGI", "Enabled", onOff(on.ssgi));

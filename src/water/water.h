@@ -84,7 +84,8 @@ struct WaterSettings
 // Night is read from the game's clock (core/timeofday.h): full from 21:00 to 5:00, none from 7:00 to
 // 19:00, in between at dusk and dawn.
 // Settings: one set per main location of the game (core/location.h), saved in [Water.<location>]
-// (keys missing there fall back to [Water], then to the defaults). The on/off switch, inOther and the
+// (keys missing there fall back to [Water] where that was changed from the shipped values, then to the
+// location's built-in defaults). The on/off switch, inOther and the
 // debug view are shared by all locations and saved in [Water].
 bool Water_Init(); // [Water] settings; returns Enabled
 bool Water_Enabled();
