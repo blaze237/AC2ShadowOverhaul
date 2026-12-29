@@ -23,7 +23,7 @@ namespace water
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 1, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
+static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 4, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
 // The settings in use now (the current location's, with the shared on/off and debug view), and each
 // location's.
 static WaterSettings g_set = kDefaults;
