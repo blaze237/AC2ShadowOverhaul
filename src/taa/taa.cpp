@@ -32,7 +32,7 @@ static float g_motionSharpness = 0.3f;
 // [TAA] SharpEdgeHistory: beside the edge of something nearer, fetch the history with
 // Catmull-Rom like everywhere else instead of bilinearly (taa.hlsl, candidate A). Sharper there,
 // slightly less accurate in the tests; off by default.
-static bool g_sharpEdgeHistory = false;
+static bool g_sharpEdgeHistory = true;
 static float g_depthTolerance = 0.05f;
 static float g_sharpness = 0.5f;
 // [TAA] SharpenOvershoot: how far past the range of a pixel and its 4 neighbours the sharpen may go,
@@ -46,7 +46,7 @@ static int g_debugView = 0;
 // [TAA] WaterResponse: on the water (where the water's mask says it was drawn, core/scene.h) each
 // frame weighs at least this much. The waves change every frame, so the usual long average flattens
 // their bends of the reflection; 1 = no averaging on water.
-static float g_waterResponse = 0.75f;
+static float g_waterResponse = 0.5f;
 // [TAA] AssistEffects: while TAA runs, the other effects lean on its averaging (core/scene.h
 // Scene_TaaAssist): the fog varies its ray-march noise per frame, and the water its reflection trace's. (AO, contact shadows and SSGI used to
 // as well, and blurred less: dropped, see ao.cpp's top.) The jitter-correct reconstruction doesn't depend on it:
@@ -120,7 +120,7 @@ bool Taa_Init()
 	g_sharpness = Clamp(IniFloat(S, "Sharpness", 0.5f), 0.0f, 2.0f);
 	g_sharpenOvershoot = Clamp(IniFloat(S, "SharpenOvershoot", 0.25f), 0.0f, 1.0f);
 	g_motionSharpness = Clamp(IniFloat(S, "MotionSharpness", 0.3f), 0.0f, 1.0f);
-	g_sharpEdgeHistory = IniInt(S, "SharpEdgeHistory", 0) != 0;
+	g_sharpEdgeHistory = IniInt(S, "SharpEdgeHistory", 1) != 0;
 	g_motionPixels = Clamp(IniFloat(S, "MotionPixels", 16.0f), 1.0f, 64.0f);
 	g_mipBias = Clamp(IniFloat(S, "MipBias", -0.5f), -2.0f, 1.0f);
 	g_jitterScale = Clamp(IniFloat(S, "JitterScale", 1.0f), 0.0f, 2.0f);
@@ -129,7 +129,7 @@ bool Taa_Init()
 	g_debugView = IniInt(S, "DebugView", 0);
 	if (g_debugView < 0 || g_debugView > 3)
 		g_debugView = 0; // the menu names only views 0-3
-	g_waterResponse = Clamp(IniFloat(S, "WaterResponse", 0.75f), 0.0f, 1.0f);
+	g_waterResponse = Clamp(IniFloat(S, "WaterResponse", 0.5f), 0.0f, 1.0f);
 	g_assist = IniInt(S, "AssistEffects", 1) != 0;
 	if (!g_enabled)
 	{

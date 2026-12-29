@@ -30,7 +30,7 @@ bool SoftShadows_MenuVariants();
 struct SoftShadowsPcss
 {
 	float penumbraScale = 0.04f; // penumbra width in metres per metre between caster and receiver
-	float minWidth = 1.0f;       // filter width limits in shadow map texels (1..4)
+	float minWidth = 2.0f;       // filter width limits in shadow map texels (1..4)
 	float maxWidth = 4.0f;
 };
 SoftShadowsPcss SoftShadows_ClampPcss(const SoftShadowsPcss& p); // into the ranges the shader supports

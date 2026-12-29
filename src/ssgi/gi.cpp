@@ -27,14 +27,14 @@ namespace ssgi
 
 static bool g_enabled = false;
 static volatile bool g_on = true;
-static volatile float g_intensity = 2.0f;
+static volatile float g_intensity = 1.0f;
 static volatile int g_view = 0;
 static float g_radius = 7.0f, g_maxScreenRadius = 1.0f, g_thickness = 0.5f, g_minBlend = 0.1f, g_radianceClamp = 4.0f, g_depthTolerance = 0.05f;
 static volatile float g_historyClip = 1.5f; // history clipped to this frame's mean +- this many standard deviations (0 = off)
 // Intensity is capped at 2: the radiance pass keeps the bounce feeding back into itself from gaining
 // more than it does at intensity 1 (see PS_Radiance in shaders/ssgi.hlsl), which holds up to 2.
 static const float kMaxIntensity = 2.0f;
-static int g_slices = 1, g_steps = 8;
+static int g_slices = 2, g_steps = 8;
 static volatile bool g_quarter = true; // trace one texel of each 2x2 half-res block per frame, then upsample
 static volatile bool g_historyReset = false; // set when switched on/off (no stale light when turned back on)
 
@@ -51,11 +51,11 @@ bool GI_Init()
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
 	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
 	g_on = IniInt(S, "StartEnabled", 1) != 0;
-	g_intensity = Clamp(IniFloat(S, "Intensity", 2.0f), 0.0f, kMaxIntensity);
+	g_intensity = Clamp(IniFloat(S, "Intensity", 1.0f), 0.0f, kMaxIntensity);
 	g_radius = Clamp(IniFloat(S, "Radius", 7.0f), 0.25f, 50.0f);
 	g_maxScreenRadius = Clamp(IniFloat(S, "MaxScreenRadius", 1.0f), 0.05f, 4.0f);
 	g_thickness = Clamp(IniFloat(S, "Thickness", 0.5f), 0.02f, 10.0f);
-	g_slices = (int)Clamp((float)IniInt(S, "Slices", 1), 1, 8);
+	g_slices = (int)Clamp((float)IniInt(S, "Slices", 2), 1, 8);
 	g_steps = (int)Clamp((float)IniInt(S, "Steps", 8), 2, 24);
 	g_minBlend = Clamp(IniFloat(S, "TemporalBlend", 0.1f), 0.02f, 1.0f);
 	g_radianceClamp = Clamp(IniFloat(S, "RadianceClamp", 4.0f), 0.1f, 1000.0f);

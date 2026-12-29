@@ -60,7 +60,7 @@ bool Mb_Init()
 	s.debugView = IniInt(S, "DebugView", 0);
 	s.nearStart = IniFloat(S, "NearFadeStart", 3.0f);
 	s.nearEnd = IniFloat(S, "NearFadeEnd", 7.0f);
-	s.horseStart = IniFloat(S, "HorseNearFadeStart", 5.0f);
+	s.horseStart = IniFloat(S, "HorseNearFadeStart", 7.0f);
 	s.horseEnd = IniFloat(S, "HorseNearFadeEnd", 10.0f);
 	Mb_SetSettings(s);
 	if (!g_enabled)

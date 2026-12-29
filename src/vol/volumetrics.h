@@ -28,7 +28,7 @@ struct VolSettings
 
 	// [VolumetricFog]
 	volatile float density = 0.0012f;      // extinction at and below BaseHeight (per metre)
-	volatile float heightFalloff = 0.02f;  // density falls by e every 1/HeightFalloff metres above BaseHeight
+	volatile float heightFalloff = 0.0225f; // density falls by e every 1/HeightFalloff metres above BaseHeight
 	volatile float baseHeight = -5.0f;     // world height (m)
 	volatile float sunIntensity = 0.30f;   // sunlight scattered (god rays)
 	volatile float anisotropy = 0.60f;     // Henyey-Greenstein g: 0 = even, towards 1 = mostly towards the sun
@@ -40,7 +40,7 @@ struct VolSettings
 	volatile float windSpeed = 1.5f;       // m/s the noise drifts at
 	volatile float windDirection = 30.0f;  // degrees from the world's +x axis towards +y
 	volatile float maxDistance = 300.0f;   // metres of fog marched
-	volatile int steps = 40;               // ray march samples per pixel
+	volatile int steps = 24;               // ray march samples per pixel
 	int resolution = 2;                    // fog computed at 1/N of the screen size
 	int placement = 0;                     // 0 = after the sky, before transparents; 1 = after transparents
 
