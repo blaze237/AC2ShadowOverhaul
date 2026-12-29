@@ -28,7 +28,7 @@ static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.
 // location's.
 static WaterSettings g_set = kDefaults;
 static WaterSettings g_loc[core::LOC_COUNT];
-static int g_curLoc = core::LOC_OTHER, g_override = -1, g_detected = core::LOC_OTHER;
+static int g_curLoc = core::LOC_OTHER;
 
 static float Clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int ClampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -37,8 +37,6 @@ bool Water_Enabled() { return g_enabled; }
 bool Water_Active() { return g_enabled && g_set.on; }
 WaterSettings Water_GetSettings() { return g_set; }
 int Water_Location() { return g_curLoc; }
-int Water_LocationOverride() { return g_override; }
-int Water_DetectedLocation() { return g_detected; }
 
 WaterSettings Water_GetSettingsFor(int loc)
 {
@@ -59,20 +57,10 @@ static void Use(int loc)
 	g_set = Water_GetSettingsFor(loc);
 	if (g_set.waveSize != before.waveSize || g_set.windDirection != before.windDirection)
 		InterlockedIncrement(&g_wavesVersion);
-	LogInfo("Water: using the %s settings%s.", core::LocationName(loc), g_override >= 0 ? " (chosen in the menu)" : "");
+	LogInfo("Water: using the %s settings.", core::LocationName(loc));
 }
 
-void Water_SetLocationOverride(int loc)
-{
-	g_override = loc < 0 ? -1 : ClampI(loc, 0, core::LOC_COUNT - 1);
-	Use(g_override >= 0 ? g_override : g_detected);
-}
-
-static void UpdateLocation()
-{
-	g_detected = core::Location_Current();
-	Use(g_override >= 0 ? g_override : g_detected);
-}
+static void UpdateLocation() { Use(core::Location_Current()); }
 
 static void Store(WaterSettings& out, const WaterSettings& s)
 {
@@ -197,8 +185,7 @@ bool Water_Init()
 		return false;
 	}
 	LogInfo("Water: %s%s; %s.", base.on ? "on" : "starting off", base.debugView ? ", debug view on" : "",
-		core::Location_Available() ? "settings follow the location" : "the location can't be detected in this build: the Other settings apply "
-																	   "(another location's can be chosen in the menu)");
+		core::Location_Available() ? "settings follow the location" : "the location can't be detected in this build: the Other settings apply");
 	return true;
 }
 

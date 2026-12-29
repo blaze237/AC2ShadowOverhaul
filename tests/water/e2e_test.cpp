@@ -30,9 +30,8 @@
 //   (default) the water alone (caustics and screen-space reflections on); then a Reset and a new device
 //   off       [Water] StartEnabled=0: the game's water shader draws as it was
 //   menu      starts on, the main menu opens the water menu, Left switches it off (saved to the ini), Right on
-//             again; then Florence's settings chosen in the menu, a change saved in [Water.Florence]
-//             only, and back to auto (Other: the mock has no game world); the waves go on from where
-//             they were over the switch to Florence's faster ones and over a pause
+//             again; then changes saved in the location's section only ([Water.Other]: the mock has no
+//             game world); the waves go on from where they were over a change of speed and over a pause
 //   nocaustics [Water] Caustics=0, WaveDepth=0: no pattern, the reflections alone in the pre-pass
 //   nossr     ScreenSpaceReflections=0: the relief and the caustics alone in the pre-pass
 //   neither   all three 0: no pre-pass
@@ -375,8 +374,6 @@ int main(int argc, char** argv)
 	snprintf(res, sizeof(res), "%u", causticsDivisor);
 	E2E_SetIni("Water", "CausticsResolution", res);
 	E2E_SetIni("Water", "WaveDepth", relief ? "1.00" : "0.00");
-	if (menu)
-		E2E_SetIni("Water.Florence", "WaveSpeed", "2.00");
 	HMODULE m = E2E_LoadPlugin();
 	printf("loaded AC2ShadowOverhaul.asi: %s\n", m ? "ok" : "FAILED");
 	if (!m)
@@ -821,28 +818,18 @@ int main(int argc, char** argv)
 		frameWith(VK_RIGHT);
 		t = frameWith(0);
 		checkFrame(t, true, true, "switched back on");
-		// Per location: item 1 chooses whose settings to change (auto, Other, Florence, ...); a change
-		// then goes to that location's section only.
+		// Per location: a change goes to the location's section only, here Other's.
 		CHECK(E2E_LogCount("can't be detected in this build") == 1, "no log line saying the location can't be detected (mock process)");
-		frameWith(VK_DOWN);
-		frameWith(0);
-		frameWith(VK_RIGHT);
-		frameWith(0);
-		const double t0 = now();
-		const Game::Tags before = frameWith(0);
-		frameWith(VK_RIGHT);
-		checkWaves(before, frameWith(0), 2.0 * (now() - t0), "switched to Florence's faster waves");
-		CHECK(E2E_LogCount("Water: using the Florence settings (chosen in the menu)") == 1, "the menu didn't switch to Florence's settings");
 		frameWith(VK_DOWN);
 		frameWith(0);
 		frameWith(VK_RIGHT); // wave strength 1.00 -> 1.10
 		const Game::Tags paused = frameWith(0);
 		Sleep(1300);
 		t = frameWith(0);
-		checkWaves(paused, t, 2.0 * water::WaveClock::kMaxStep, "after a pause");
-		checkFrame(t, true, true, "with Florence's settings");
-		GetPrivateProfileStringA("Water.Florence", "WaveStrength", "?", v, sizeof(v), E2E_INI);
-		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveStrength is %s (expected 1.10)", v);
+		checkWaves(paused, t, water::WaveClock::kMaxStep, "after a pause");
+		checkFrame(t, true, true, "with stronger waves");
+		GetPrivateProfileStringA("Water.Other", "WaveStrength", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "1.10"), "[Water.Other] WaveStrength is %s (expected 1.10)", v);
 		// The next item: the wave depth.
 		frameWith(VK_DOWN);
 		frameWith(0);
@@ -852,8 +839,8 @@ int main(int argc, char** argv)
 		CHECK(fabsf(heights - 1.1f) < 1e-3f && fabsf(higher - 1.21f) < 1e-3f, "the wave depth's step took the heights from x %.3f to x %.3f", heights, higher);
 		E2E_SkipTime(1300);
 		frameWith(0);
-		GetPrivateProfileStringA("Water.Florence", "WaveDepth", "?", v, sizeof(v), E2E_INI);
-		CHECK(!strcmp(v, "1.10"), "[Water.Florence] WaveDepth is %s (expected 1.10)", v);
+		GetPrivateProfileStringA("Water.Other", "WaveDepth", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "1.10"), "[Water.Other] WaveDepth is %s (expected 1.10)", v);
 		// And the ripples': off as shipped.
 		const float flat = g.log->draws[frameWith(0).water].c216[3][0];
 		frameWith(VK_DOWN);
@@ -863,25 +850,26 @@ int main(int argc, char** argv)
 		CHECK(flat == 0 && fabsf(ripples - 0.121f) < 1e-3f, "the ripple depth's step took their heights from x %.3f to x %.3f", flat, ripples);
 		E2E_SkipTime(1300);
 		frameWith(0);
-		GetPrivateProfileStringA("Water.Florence", "RippleDepth", "?", v, sizeof(v), E2E_INI);
-		CHECK(!strcmp(v, "0.10"), "[Water.Florence] RippleDepth is %s (expected 0.10)", v);
-		frameWith(VK_UP);
-		frameWith(0);
-		frameWith(VK_UP);
-		frameWith(0);
-		GetPrivateProfileStringA("Water.Other", "WaveStrength", "-", v, sizeof(v), E2E_INI);
-		CHECK(!strcmp(v, "-"), "[Water.Other] WaveStrength was written (%s): the change went to the wrong location", v);
+		GetPrivateProfileStringA("Water.Other", "RippleDepth", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "0.10"), "[Water.Other] RippleDepth is %s (expected 0.10)", v);
+		GetPrivateProfileStringA("Water.Florence", "WaveStrength", "-", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "-"), "[Water.Florence] WaveStrength was written (%s): the change went to the wrong location", v);
 		GetPrivateProfileStringA("Water", "WaveStrength", "-", v, sizeof(v), E2E_INI);
 		CHECK(strcmp(v, "1.10") != 0, "[Water] WaveStrength became 1.10: the change went to the shared section");
-		// Back to auto: Other (the mock has no game world).
-		frameWith(VK_UP);
+		// Two items on: the wave speed, 1.00 -> 1.10.
+		for (int i = 0; i < 2; i++)
+		{
+			frameWith(VK_DOWN);
+			frameWith(0);
+		}
+		const double t0 = now();
+		const Game::Tags before = frameWith(0);
+		frameWith(VK_RIGHT);
+		checkWaves(before, frameWith(0), 1.1 * (now() - t0), "switched to faster waves");
+		E2E_SkipTime(1300);
 		frameWith(0);
-		frameWith(VK_LEFT);
-		frameWith(0);
-		frameWith(VK_LEFT);
-		frameWith(0);
-		// Left: Other (chosen), then auto (still Other: no switch).
-		CHECK(E2E_LogCount("Water: using the Other settings") == 1, "back to auto didn't go back to the Other settings");
+		GetPrivateProfileStringA("Water.Other", "WaveSpeed", "?", v, sizeof(v), E2E_INI);
+		CHECK(!strcmp(v, "1.10"), "[Water.Other] WaveSpeed is %s (expected 1.10)", v);
 		frameWith(VK_F1);
 	}
 

@@ -109,7 +109,7 @@ lighting effects the 2009 renderer never had.
 - **Settings per location.** Florence, Tuscany, Monteriggioni, Romagna, Venice, the Apennines and
   Rome each have their own water settings (`[Water.Venice]` and so on in the ini; anything they
   leave out comes from `[Water]`). The Water menu shows and changes the settings of the location you
-  are in, and can switch to another location's to tune it from anywhere.
+  are in (its status line says which).
 
 ### Anti-aliasing
 
@@ -217,7 +217,7 @@ and on the list itself closes it. `[Menu] StartVisible=1` shows the list at star
 | Volumetrics settings | fog and sun shafts |
 | TAA settings | TAA (with a status line saying whether it is working) |
 | Motion blur settings | motion blur (with a status line) |
-| Water settings | water (with a status line) |
+| Water settings | water (with a status line, which also says whose location settings are in use) |
 
 **Del** switches every menu between two modes while
 one is open. The title says which is on, the last line of every list what Del switches to, and it is saved (`[Menu] AdvancedMode`, 0 = simple by default):
@@ -236,7 +236,7 @@ one is open. The title says which is on, the last line of every list what Del sw
 
 The mode only changes what is listed: a setting simple mode leaves out keeps its value and its effect. The other
 debug views are advanced, but a separate "Debug view" setting left on stays listed in simple mode until it is
-switched off, and so does a location chosen in the Water menu ("Settings for", advanced).
+switched off.
 
 A menu with more than 20 settings listed (Water, in both modes) is split into pages, with the page
 number below the list. **+** goes to the next page and **-** to the previous one (the main keyboard's or

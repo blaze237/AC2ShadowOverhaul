@@ -1,10 +1,8 @@
 // In-game water menu (opened from the main menu), with a status line. Changes apply at once.
 // The keys, drawing and saving are the shared menu engine's (core/menu.h).
 //
-// The settings are the current location's (water.h): item 2 shows which, and Left / Right on it
-// choose another location's to see and change (until the next start, or back past "auto"). Changes
-// are saved in that location's section, [Water.<location>]; the on/off switch and the debug view in
-// [Water].
+// The settings are the current location's (water.h): the status line says which. Changes are
+// saved in that location's section, [Water.<location>]; the on/off switch and the debug view in [Water].
 #include "menu.h"
 #include "water.h"
 #include "core/menu.h"
@@ -19,7 +17,6 @@ namespace water
 enum
 {
 	ITEM_ON,
-	ITEM_LOCATION,
 	ITEM_STRENGTH,
 	ITEM_DEPTH,
 	ITEM_RIPPLE_DEPTH,
@@ -59,7 +56,6 @@ namespace
 // The last field: listed in advanced mode only.
 const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Water", "Water", "StartEnabled", false },
-	{ "Settings for", nullptr, nullptr, false, true },
 	{ "Wave strength", "Water", "WaveStrength", true },
 	{ "Wave depth (3D)", "Water", "WaveDepth", true },
 	{ "Ripple depth (3D)", "Water", "RippleDepth", true, true },
@@ -149,7 +145,7 @@ float StepOf(int item)
 	return 0.1f;
 }
 
-bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_LOCATION && item != ITEM_DEBUG; }
+bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_DEBUG; }
 
 class WaterMenu : public core::Menu
 {
@@ -167,11 +163,7 @@ public:
 	}
 
 protected:
-	// A debug view that is on, a location that was chosen: so they can be switched back.
-	bool ListedInSimple(int item) const override
-	{
-		return (item == ITEM_DEBUG && Water_GetSettings().debugView != 0) || (item == ITEM_LOCATION && Water_LocationOverride() >= 0);
-	}
+	bool ListedInSimple(int item) const override { return item == ITEM_DEBUG && Water_GetSettings().debugView != 0; } // on: so it can be switched off
 
 	const char* SectionOf(int item) override
 	{
@@ -181,17 +173,7 @@ protected:
 	void Format(int item, char* buf, size_t n) override
 	{
 		WaterSettings s = Water_GetSettings();
-		if (item == ITEM_LOCATION)
-		{
-			const int over = Water_LocationOverride();
-			if (over >= 0)
-				snprintf(buf, n, "%s (chosen; you are in %s)", core::LocationName(over), core::LocationName(Water_DetectedLocation()));
-			else if (core::Location_Available())
-				snprintf(buf, n, "%s (where you are)", core::LocationName(Water_Location()));
-			else
-				snprintf(buf, n, "%s (location unknown)", core::LocationName(Water_Location()));
-		}
-		else if (item == ITEM_ON)
+		if (item == ITEM_ON)
 			snprintf(buf, n, "%s", s.on ? "ON" : "OFF");
 		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
 		{
@@ -236,18 +218,6 @@ protected:
 
 	bool Change(int item, int dir) override
 	{
-		if (item == ITEM_LOCATION)
-		{
-			// auto, then each location, then back to auto.
-			int over = Water_LocationOverride() + dir;
-			if (over < -1)
-				over = core::LOC_COUNT - 1;
-			else if (over >= core::LOC_COUNT)
-				over = -1;
-			Water_SetLocationOverride(over);
-			SyncLocation();
-			return true;
-		}
 		SyncLocation();
 		WaterSettings s = Water_GetSettings();
 		const WaterSettings before = s;
@@ -279,7 +249,8 @@ protected:
 
 	bool Status(char* buf, size_t n) override
 	{
-		snprintf(buf, n, "%s", Water_Status());
+		snprintf(buf, n, "%s, settings for %s (%s)", Water_Status(), core::LocationName(Water_Location()),
+			core::Location_Available() ? "where you are" : "location unknown");
 		return true;
 	}
 

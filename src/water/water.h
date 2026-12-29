@@ -91,11 +91,8 @@ bool Water_Active(); // enabled and switched on
 WaterSettings Water_GetSettings(); // the location's in use now
 WaterSettings Water_GetSettingsFor(int location);
 void Water_SetSettings(const WaterSettings& s); // the location's in use now; clamps
-// The location whose settings are in use: the one the player is in, or the one chosen in the menu.
+// The location whose settings are in use: the one the player is in.
 int Water_Location();
-int Water_LocationOverride(); // -1: the detected one (not saved: back to detection at the next start)
-void Water_SetLocationOverride(int location);
-int Water_DetectedLocation();
 const char* LocationSection(int location); // "Water.Venice"
 const char* Water_Status(); // one line for the menu
 enum { kDebugViews = 10, kDebugViewDraws = 6, kDebugViewCaustics = 7, kDebugViewUnder = 8, kDebugViewRelief = 9 }; // 6: which water draw (a colour each)
