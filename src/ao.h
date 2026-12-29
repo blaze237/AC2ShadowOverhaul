@@ -79,7 +79,7 @@ struct AoRewriteLayout
 	int constReg = -1;    // constant defined as (0, 1, 0, 0)
 	size_t combineAt = 0; // token index (original code) of the "lit = sun * shadow + indirect" mad / add
 	DWORD addend = 0;     // its source token carrying the ambient light (zeroing it removes the indirect term)
-	DWORD sunSrc = 0;     // its source token carrying the shadow (zeroing it removes the sun term)
+	DWORD sunSrc = 0;     // its source token carrying the shadow (zeroing it removes the sun term); 0: no sun shadow, oC3 = 0
 	size_t finalAt = 0;   // token index (original code) of the instruction writing oC0.xyz
 	bool normal = false;  // the shading normal was found and is packed into oC2.w / oC3.w
 	int normalTemp = -1;  // temp register it is copied to

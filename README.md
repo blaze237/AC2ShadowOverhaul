@@ -49,6 +49,8 @@ lighting effects the 2009 renderer never had.
   normal worked out from the depth is used, as before. `ShadingNormals` in the Shadows & AO menu switches it
   for comparison.
 - **Bounce light (SSGI).** Light bounces off lit surfaces onto nearby ones: a sunlit wall brightens
+- **Works in tombs too.** Ambient occlusion and SSGI also cover tombs and other interiors that the sun
+  never reaches. Soft and contact shadows do nothing there: they belong to the sun.
   the street in front of it, red cloth tints the floor next to it, and courtyards fill with reflected
   sunlight. The bounce is added to the game's own ambient term before fog, so it is fogged like the
   rest of the scene. Ambient occlusion darkens only the game's baked ambient, not the bounce, which

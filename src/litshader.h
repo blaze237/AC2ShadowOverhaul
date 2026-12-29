@@ -3,6 +3,7 @@
 //
 //   AO   oC2 = the game's baked indirect light x (1 - fog), oC3 = shadowed sun light x (1 - fog),
 //        their alpha the shading normal (octahedral + 2; 0 where it isn't found)
+//        (oC3 is 0 in shaders without the sun's shadow map, those of tombs and other interiors)
 //        (the AO composite removes (1 - AO) x oC2 + (1 - contact shadow) x oC3 from the scene)
 //   SSGI the indirect term gets albedo x tex2D(s13, reprojected position) added before the combine
 //

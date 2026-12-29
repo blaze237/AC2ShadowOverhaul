@@ -93,6 +93,7 @@ enum
 	GI_FORM_SUN_ALBEDO,  // mad lit, directLight, shadow, indirect (albedo from the products making up either light)
 	GI_FORM_AMB_PRODUCT, // mad lit, ambient, albedo, sunLight
 	GI_FORM_ADD,         // add lit, sunLight, indirect (albedo as in the first)
+	GI_FORM_AMB_ONLY,    // no combine, the indirect light is all there is (a shader without the sun's shadow)
 };
 
 // The bounce light alone (Lit_RewritePS in litshader.h does it together with the AO outputs).
@@ -104,7 +105,7 @@ bool GI_RewritePS(const DWORD* code, std::vector<DWORD>& out, std::string& reaso
 struct GiRewriteLayout
 {
 	int form = -1;
-	size_t combineAt = 0;    // token index (original code) of the combine
+	size_t combineAt = 0;    // token index (original code) of the combine (form AMB_ONLY: of what finishes the indirect light)
 	DWORD albedo = 0;        // source token of the albedo factor, as read by the instruction at albedoAt (.xyz: r, g, b)
 	size_t albedoAt = 0;     // token index (original code): the combine or an earlier ambient / sun product
 	bool albedoCopied = false; // its register changes before the combine, so it is copied at albedoAt

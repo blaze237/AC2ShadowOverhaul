@@ -22,6 +22,14 @@
 // so each component carrying it is followed with the channel it holds and its sign, and the final has
 // to read red, green and blue in that order. What the combine reads is kept as .xyz, whatever its own.
 //
+// Without the sun's shadow map (tombs and other interiors: ambient cube and lightmap, omni, spot and
+// projector lights, at most an unshadowed sun) there is no SH term. The combine is then the first mad
+// or add that adds anything without AMB to a term carrying only AMB; everything that builds the
+// indirect light up has AMB on both sides. A shader with no other light at all has no combine: the
+// indirect light goes straight into the final (its "fogColour - lit" is where our code goes in, and the
+// bounce light is added to the indirect light's own register). No sun light is captured there: oC3 is 0,
+// so contact shadows, which stand in for the sun's shadow, take nothing off the other lights.
+//
 // Albedo (for the bounce light): the plain colour both the sun and the ambient light are multiplied
 // by. The game multiplies the sun's side together before the shadow,
 //     direct = sat(N.L) * sunColour * albedo [+ specular] ; lit = direct * (shadow * cloud) + indirect
@@ -125,7 +133,7 @@ struct Taint
 	struct
 	{
 		int lo = -1, hi = -1;
-	} lights[4]; // registers holding a light's direction or colour, [lo, hi) each
+	} lights[5]; // registers holding a light's direction or colour, [lo, hi) each
 	// Where T_LIT is set: which channel of the lit colour (0-2), + CH_NEG if negated.
 	enum : uint8_t { CH_NEG = 4, CH_NONE = 0xFE, CH_MIXED = 0xFF };
 	uint8_t ch[32][4];
@@ -321,6 +329,8 @@ struct Lighting
 	DWORD sunSrc = 0;             // its source carrying the shadow (zeroing it removes the sun term)
 	DWORD fogSrc = 0;             // the fog factor at the final instruction (0: no fog)
 	bool fogNegatable = true;     // it can be negated with a source modifier (AO needs -fog)
+	bool noSun = false;           // no sun shadow in the shader: `sun` is the other light (for the albedo), not to be captured
+	size_t writerI = 0;           // form AMB_ONLY: the instruction that finishes the indirect light
 	bool litSaturated = false;    // _sat on the lit colour from the combine to the final (AO can't use it)
 	bool albedoFound = false;
 	std::string albedoWhy;
@@ -486,6 +496,17 @@ struct AlbedoFinder
 			f.albedoCopy = !StillHolds(code, insts, a.src, a.at, f.combI);
 			f.albedoFound = true;
 		};
+		if (f.form == ssgi::GI_FORM_AMB_ONLY)
+		{
+			// No other light to compare with: the ambient light's own factor, best one that needs no copy.
+			for (const Factor& a : amb)
+				if (StillHolds(code, insts, a.src, a.at, f.combI))
+					return take(a);
+			if (!amb.empty())
+				return take(amb[0]);
+			f.albedoWhy = "albedo not traceable";
+			return;
+		}
 		if (f.form == ssgi::GI_FORM_AMB_PRODUCT)
 		{
 			// mad lit, a, b, sun with a * b = the indirect light: the last ambient product there is.
@@ -516,6 +537,67 @@ struct AlbedoFinder
 		f.albedoWhy = sun.empty() ? "albedo not traceable" : "albedo not separable from the specular colour";
 	}
 };
+
+// The final instruction (`finalI`) of a shader whose only light is the indirect one (see the top):
+//     mad oC0.xyz, fog, (fogColour - indirect), indirect      or      mov oC0.xyz, indirect
+bool AmbientOnlyFinal(const DWORD* code, const std::vector<Inst>& insts, const std::vector<int>& depthAt, const Taint& t, size_t finalI,
+	Lighting& f)
+{
+	const Inst& in = insts[finalI];
+	const DWORD* p = &code[in.pos + 1];
+	if ((DstMask(p[0]) & (X | Y | Z)) != (X | Y | Z) || (in.op != OP_MAD && in.op != OP_MOV))
+		return false;
+	const DWORD ind = in.op == OP_MAD ? p[3] : p[1];
+	if (RegType(ind) != REG_TEMP || SrcMod(ind) || !IdentityXyz(ind) || t.Xyz(ind) != T_AMB)
+		return false;
+	// The last instruction outside branches and loops before `to` that writes these components, all at once.
+	auto writer = [&](int reg, int mask, size_t to) {
+		for (size_t j = to; j-- > 0;)
+			if (WritesTemp(code, insts[j], reg, mask))
+				return depthAt[j] == 0 && (DstMask(code[insts[j].pos + 1]) & mask) == mask ? (int)j : -1;
+		return -1;
+	};
+	int reader = (int)finalI;
+	f.fogSrc = 0;
+	if (in.op == OP_MAD)
+	{
+		const DWORD diff = p[2];
+		if (RegType(diff) != REG_TEMP || SrcMod(diff))
+			return false;
+		int mask = 0;
+		for (int k = 0; k < 3; k++)
+			mask |= 1 << SwzComp(diff, k);
+		reader = writer(RegNum(diff), mask, finalI);
+		if (reader < 0 || insts[reader].op != OP_ADD || !StillHolds(code, insts, ind, reader, finalI))
+			return false;
+		const DWORD* q = &code[insts[reader].pos + 1];
+		bool isDiff = false;
+		for (int s = 1; s <= 2; s++)
+		{
+			bool ok = RegType(q[s]) == REG_TEMP && RegNum(q[s]) == RegNum(ind) && SrcMod(q[s]) == 1 && RegType(q[3 - s]) == REG_CONST;
+			for (int k = 0; k < 3; k++)
+				ok = ok && SwzComp(q[s], SwzComp(diff, k)) == k;
+			isDiff |= ok;
+		}
+		if (!isDiff)
+			return false;
+		DWORD neg;
+		f.fogSrc = p[1];
+		f.fogNegatable = NegateSrc(p[1], neg);
+	}
+	const int w = writer(RegNum(ind), X | Y | Z, reader);
+	if (w < 0)
+		return false;
+	f.writerI = w;
+	f.combI = reader;
+	f.finalI = finalI;
+	f.form = ssgi::GI_FORM_AMB_ONLY;
+	f.addSrc = 0;
+	f.indirect[0] = f.ambSrc = ind;
+	f.indirect[1] = 0;
+	f.litSaturated = (p[0] & 0x00100000u) != 0;
+	return true;
+}
 
 // Finds the combine, the final instruction and the albedo. Returns false (with `why`) if the
 // combine and final aren't there; the fog's and albedo's own problems are reported in `f`.
@@ -548,11 +630,13 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 		why = "no ambient light inputs";
 		return false;
 	}
-	if (t.shadowSampler < 0)
-	{
-		why = "no sun shadow";
-		return false;
-	}
+	f.noSun = t.shadowSampler < 0;
+	if (f.noSun)
+		if (const core::ShaderConstant* v = vars.Find("g_SpotLights", core::RS_FLOAT4))
+		{
+			t.lights[light].lo = v->reg;
+			t.lights[light].hi = v->reg + v->count;
+		}
 	bool haveComb = false, haveFinal = false;
 	// if / else / endif: either branch may run, so taints are merged at the endif. rep / endrep: what
 	// a round leaves behind is what the next one starts with, so the body is gone through again until
@@ -645,7 +729,8 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 			for (int s = 0; s < nIn; s++)
 				for (int k = 0; k < 3; k++)
 					st[s] |= t.Of(p[1 + s], lane[k]);
-			auto sunOnly = [](uint8_t v) { return (v & T_SH) && !(v & (T_AMB | T_LIT)); };
+			// (without a sun shadow: any other light)
+			auto sunOnly = [&](uint8_t v) { return ((v & T_SH) || f.noSun) && !(v & (T_AMB | T_LIT)); };
 			auto ambOnly = [](uint8_t v) { return (v & T_AMB) && !(v & (T_SH | T_LIT)); };
 			int form = -1;
 			if (in.op == OP_MAD && sunOnly(st[0] | st[1]) && ambOnly(st[2]) && SrcMod(p[3]) == 0)
@@ -682,6 +767,8 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 				haveComb = true;
 				f.combI = i;
 				f.form = form;
+				if (f.noSun)
+					f.sunSrc = 0;
 				f.litSaturated = (d & 0x00100000u) != 0;
 				for (int k = 0; k < 3; k++)
 				{
@@ -690,6 +777,15 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 					ch[lane[k]] = (uint8_t)k;
 				}
 			}
+		}
+		else if (!haveComb && f.noSun && RegType(d) == REG_COLOROUT && RegNum(d) == 0 && (DstMask(d) & (X | Y | Z)))
+		{
+			if (!blocks.empty() || !AmbientOnlyFinal(code, insts, depthAt, t, i, f))
+			{
+				why = "indirect light not found (no sun shadow)";
+				return false;
+			}
+			haveComb = haveFinal = true;
 		}
 		else if (haveComb)
 		{
@@ -783,7 +879,7 @@ bool AnalyseLighting(const DWORD* code, const std::vector<Inst>& insts, const co
 	}
 	if (!haveComb)
 	{
-		why = "sun + indirect light not found";
+		why = f.noSun ? "indirect light not found (no sun shadow)" : "sun + indirect light not found";
 		return false;
 	}
 	if (!haveFinal)
@@ -819,8 +915,13 @@ bool FindNormal(const DWORD* code, const std::vector<Inst>& insts, const core::C
 		if (depth != 0 || in.op != OP_MUL || in.predicated || in.len != 3)
 			continue;
 		const DWORD* p = &code[in.pos + 1];
-		const DWORD n = p[1];
-		if (RegType(p[0]) != REG_TEMP || (DstMask(p[0]) & (X | Y | Z)) != (X | Y | Z) || p[2] != n || RegType(n) != REG_TEMP ||
+		// The squares may be in any three components (mul sq.yzw, N.xxyz, N.xxyz).
+		int lane[3] = { 0, 1, 2 };
+		if ((DstMask(p[0]) & (X | Y | Z)) != (X | Y | Z) && !Lanes(DstMask(p[0]), lane))
+			continue;
+		const int sqMask = 1 << lane[0] | 1 << lane[1] | 1 << lane[2];
+		const DWORD n = ToXyz(p[1], lane);
+		if (RegType(p[0]) != REG_TEMP || p[2] != p[1] || RegType(n) != REG_TEMP ||
 			Relative(n) || SrcMod(n) != 0 || !IdentityXyz(n) || (p[0] & 0x00F00000u))
 			continue;
 		const int sq = RegNum(p[0]), nReg = RegNum(n);
@@ -835,10 +936,12 @@ bool FindNormal(const DWORD* code, const std::vector<Inst>& insts, const core::C
 				{
 					DWORD a = q[s], b = q[3 - s];
 					if (RegType(a) == REG_TEMP && RegNum(a) == sq && !Relative(a) && SrcMod(a) == 0 && isCube(b) &&
-						SwzComp(a, 0) == SwzComp(a, 1) && SwzComp(a, 1) == SwzComp(a, 2) && SwzComp(a, 2) == SwzComp(a, 3) && SwzComp(a, 0) < 3)
-						weighed |= 1 << SwzComp(a, 0);
+						SwzComp(a, 0) == SwzComp(a, 1) && SwzComp(a, 1) == SwzComp(a, 2) && SwzComp(a, 2) == SwzComp(a, 3))
+						for (int k = 0; k < 3; k++)
+							if (SwzComp(a, 0) == lane[k])
+								weighed |= 1 << k;
 				}
-			if (WritesTemp(code, u, sq, X | Y | Z))
+			if (WritesTemp(code, u, sq, sqMask))
 				break;
 		}
 		if (weighed != 7)
@@ -1201,6 +1304,11 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 		{
 			if (!(k == 0 ? indirect : sun))
 				continue;
+			if (k == 1 && L.noSun)
+			{
+				e.I(OP_MOV, { Dst(REG_TEMP, S, X | Y | Z), Src(REG_CONST, Ka, Rep(0)) });
+				continue;
+			}
 			if (terms[k][1])
 				e.I(OP_MUL, { Dst(REG_TEMP, regs[k], X | Y | Z), terms[k][0], terms[k][1] });
 			else
@@ -1332,11 +1440,18 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 					e.I(OP_MAD, { Dst(REG_TEMP, G, X | Y | Z), albedo, Src(REG_TEMP, G, kIdentity), ind });
 				if (aoMatched)
 					captureAo(true, true);
-				std::vector<DWORD> inst(code + C.pos, code + C.pos + combLen);
-				inst[1 + L.addSrc] = Src(REG_TEMP, G, FromXyz(L.lane));
-				out.insert(out.end(), inst.begin(), inst.end());
+				if (L.form == ssgi::GI_FORM_AMB_ONLY)
+					// Nothing to add it in: into the indirect light's own register, which the final reads twice.
+					e.I(OP_MOV, { Dst(REG_TEMP, RegNum(ind), X | Y | Z), Src(REG_TEMP, G, kIdentity) });
+				else
+				{
+					std::vector<DWORD> inst(code + C.pos, code + C.pos + combLen);
+					inst[1 + L.addSrc] = Src(REG_TEMP, G, FromXyz(L.lane));
+					out.insert(out.end(), inst.begin(), inst.end());
+				}
 			}
-			cursor = C.pos + combLen;
+			if (L.form != ssgi::GI_FORM_AMB_ONLY)
+				cursor = C.pos + combLen;
 		}
 	}
 
@@ -1406,7 +1521,7 @@ bool Lit_RewritePS(const DWORD* code, LitParts parts, std::vector<DWORD>& result
 	{
 		ssgi::GiRewriteLayout& g = ssgi::g_giLastLayout;
 		g.form = L.form;
-		g.combineAt = insts[L.combI].pos;
+		g.combineAt = insts[L.form == ssgi::GI_FORM_AMB_ONLY ? L.writerI : L.combI].pos;
 		g.albedo = L.albedo;
 		g.albedoAt = insts[L.albedoI].pos;
 		g.albedoCopied = L.albedoCopy;

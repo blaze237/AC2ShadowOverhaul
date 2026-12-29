@@ -10,7 +10,7 @@
 //     and shaders that weren't matched must write oC2 = 0;
 //  4. oC3 must equal what the shadowed sun light contributes: the colour minus the colour with the
 //     shadow operand of the combine zeroed, and minus the colour with the cloud shadow map black
-//     (the clouds only dim the sun); unmatched shaders write oC3 = 0;
+//     (the clouds only dim the sun); unmatched shaders and those without a sun shadow write oC3 = 0;
 //  5. oC2.w / oC3.w must decode (octahedral, - 2, as core/shaders/geoprep.hlsl does) to the normal
 //     the shader squares for g_AmbientCube, read by the interpreter at that instruction, and be 0
 //     where no normal was found; every shader with the ambient cube and the light found must have
@@ -588,7 +588,10 @@ static std::string Check(const std::vector<DWORD>& code, int& matchedOut, bool& 
 				}
 			}
 		}
-		if (matched)
+		if (matched && !L.sunSrc) // no sun shadow in the shader (tombs): no sun light either
+			for (int k = 0; k < 3; k++)
+				sunBad += b.oC[3][k] != 0;
+		if (matched && L.sunSrc)
 		{
 			// The sun term: zeroing the shadow operand at the combine must remove exactly oC3.
 			Inputs cut = in;

@@ -437,7 +437,7 @@ static Result Check(const std::vector<DWORD>& code, const Game& game, std::vecto
 		edgeBad++;
 	const bool sunUntested = game.sunReg >= 0 && !darkTrials, tintUntested = game.cubeReg >= 0 && !tintTrials;
 	char buf[512];
-	static const char* forms[] = { "sun*albedo + indirect", "ambient*albedo + sun", "sun + indirect" };
+	static const char* forms[] = { "sun*albedo + indirect", "ambient*albedo + sun", "sun + indirect", "indirect only" };
 	if (blackBad || giBad || uvBad || readsBad || fallbackBad || edgeBad || stillBad || sunMoves || sunBad || tintBad || sunUntested || tintUntested || !trials)
 	{
 		R.failed = true;
@@ -729,8 +729,12 @@ int main(int argc, char** argv)
 		line += " | after theirs: " + (r2.rewritten == r.rewritten || noRoom ? r2.text : "MATCH DIFFERS: " + r2.text);
 		if (r.rewritten)
 		{
-			bool f3;
-			std::string rev = CheckReverse(giCode, aoMatched, f3);
+			// (Not without a sun shadow: AO alone would take the bounce light for one of the other lights
+			// there. The plugin always makes both in one rewrite.)
+			core::ConstantTable vars;
+			core::ReadConstantTable(code.data(), vars);
+			bool f3 = false;
+			std::string rev = vars.Find("g_ShadowSampler", core::RS_SAMPLER) ? CheckReverse(giCode, aoMatched, f3) : "not checked (no sun shadow)";
 			fail |= f3;
 			line += " | theirs after ours: " + rev;
 			bool fm;
