@@ -48,6 +48,7 @@ namespace water
 struct WaterSettings
 {
 	bool on;
+	bool inOther;       // also in places that are none of the seven main locations (LOC_OTHER); off: the game's water there
 	float waveSize;     // scale of the wave tiles (1 = waves up to 6 m long on 10 m tiles)
 	float waveStrength; // slope scale
 	float waveDepth;    // the relief: the waves' heights times this (0 = off: a flat surface; 1 = their real height; 0-10)
@@ -83,8 +84,8 @@ struct WaterSettings
 // Night is read from the game's clock (core/timeofday.h): full from 21:00 to 5:00, none from 7:00 to
 // 19:00, in between at dusk and dawn.
 // Settings: one set per main location of the game (core/location.h), saved in [Water.<location>]
-// (keys missing there fall back to [Water], then to the defaults). The on/off switch and the debug
-// view are shared by all locations and saved in [Water].
+// (keys missing there fall back to [Water], then to the defaults). The on/off switch, inOther and the
+// debug view are shared by all locations and saved in [Water].
 bool Water_Init(); // [Water] settings; returns Enabled
 bool Water_Enabled();
 bool Water_Active(); // enabled and switched on

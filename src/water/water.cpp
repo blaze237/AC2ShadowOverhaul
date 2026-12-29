@@ -23,9 +23,9 @@ namespace water
 // ---- Settings ----------------------------------------------------------------------------------
 
 static bool g_enabled = false;
-static const WaterSettings kDefaults = { true, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 4, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
-// The settings in use now (the current location's, with the shared on/off and debug view), and each
-// location's.
+static const WaterSettings kDefaults = { true, false, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 4, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
+// The settings in use now (the current location's, with the shared on/off, inOther and debug view), and
+// each location's.
 static WaterSettings g_set = kDefaults;
 static WaterSettings g_loc[core::LOC_COUNT];
 static int g_curLoc = core::LOC_OTHER;
@@ -42,8 +42,17 @@ WaterSettings Water_GetSettingsFor(int loc)
 {
 	WaterSettings s = g_loc[ClampI(loc, 0, core::LOC_COUNT - 1)];
 	s.on = g_set.on;
+	s.inOther = g_set.inOther;
 	s.debugView = g_set.debugView;
 	return s;
+}
+
+// In a place that is none of the main locations, with inOther off: the game's water stays. Where the
+// location can't be detected every place counts as Other, so there the setting does nothing (it would
+// switch the water off everywhere).
+static bool LeftToGameHere()
+{
+	return g_curLoc == core::LOC_OTHER && !g_set.inOther && core::Location_Available();
 }
 
 static volatile LONG g_wavesVersion = 1; // the wave tables are made again when it changes
@@ -65,6 +74,7 @@ static void UpdateLocation() { Use(core::Location_Current()); }
 static void Store(WaterSettings& out, const WaterSettings& s)
 {
 	out.on = s.on;
+	out.inOther = s.inOther;
 	out.waveSize = Clamp(s.waveSize, 0.25f, 4.0f);
 	out.waveStrength = Clamp(s.waveStrength, 0.0f, 3.0f);
 	out.waveDepth = Clamp(s.waveDepth, 0.0f, 10.0f);
@@ -159,6 +169,7 @@ bool Water_Init()
 	WaterSettings base = kDefaults;
 	ReadSettings(S, base);
 	base.on = IniInt(S, "StartEnabled", 1) != 0;
+	base.inOther = IniInt(S, "ApplyToOther", 0) != 0;
 	base.debugView = IniInt(S, "DebugView", 0);
 	Store(base, base);
 	for (int l = 0; l < core::LOC_COUNT; l++)
@@ -185,7 +196,7 @@ bool Water_Init()
 		return false;
 	}
 	LogInfo("Water: %s%s; %s.", base.on ? "on" : "starting off", base.debugView ? ", debug view on" : "",
-		core::Location_Available() ? "settings follow the location" : "the location can't be detected in this build: the Other settings apply");
+		core::Location_Available() ? (base.inOther ? "settings follow the location" : "settings follow the location, the game's water in other places") : "the location can't be detected in this build: the Other settings apply");
 	return true;
 }
 
@@ -1430,7 +1441,7 @@ void Water_BeforeDraw(IDirect3DDevice9* dev)
 		return;
 	}
 	g_skipReason = 0;
-	if (!g_set.on)
+	if (!g_set.on || LeftToGameHere())
 		return;
 	if (!g_canRead || S.pureDevice)
 		g_skipReason = 1;
@@ -1654,6 +1665,8 @@ const char* Water_Status()
 		return "unavailable (see AC2ShadowOverhaul.log)";
 	if (!g_set.on)
 		return "off (the game's water)";
+	if (LeftToGameHere())
+		return "off here (\"Water in other places\" is off)";
 	if (g_retry.Waiting())
 		return "waiting: could not create its textures, trying again";
 	if (g_recognised == 0)

@@ -2,7 +2,8 @@
 // The keys, drawing and saving are the shared menu engine's (core/menu.h).
 //
 // The settings are the current location's (water.h): the status line says which. Changes are
-// saved in that location's section, [Water.<location>]; the on/off switch and the debug view in [Water].
+// saved in that location's section, [Water.<location>]; the on/off switch, "Water in other places" and the
+// debug view in [Water].
 #include "menu.h"
 #include "water.h"
 #include "core/menu.h"
@@ -46,6 +47,7 @@ enum
 	ITEM_FRESNEL_FAR,
 	ITEM_FRESNEL_DIST,
 	ITEM_FRESNEL_CURVE,
+	ITEM_OTHER,
 	ITEM_DEBUG,
 	ITEM_COUNT
 };
@@ -85,6 +87,7 @@ const core::MenuItem kItems[ITEM_COUNT] = {
 	{ "Wave Fresnel far", "Water", "WaveFresnelFar", true, true },
 	{ "Wave Fresnel far at", "Water", "WaveFresnelDistance", true, true },
 	{ "Wave Fresnel curve", "Water", "WaveFresnelCurve", true, true },
+	{ "Water in other places", "Water", "ApplyToOther", false, true },
 	{ "Debug view", "Water", "DebugView", false, true },
 };
 const core::MenuDef kDef = { core::MENU_WATER, "AC2 Shadow Overhaul - Water", "Water menu", "Water settings", kItems, ITEM_COUNT, false,
@@ -145,7 +148,7 @@ float StepOf(int item)
 	return 0.1f;
 }
 
-bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_DEBUG; }
+bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_OTHER && item != ITEM_DEBUG; }
 
 class WaterMenu : public core::Menu
 {
@@ -175,6 +178,8 @@ protected:
 		WaterSettings s = Water_GetSettings();
 		if (item == ITEM_ON)
 			snprintf(buf, n, "%s", s.on ? "ON" : "OFF");
+		else if (item == ITEM_OTHER)
+			snprintf(buf, n, "%s", s.inOther ? "ON" : "OFF");
 		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
 		{
 			const int divisor = *DivisorOf(s, item);
@@ -206,6 +211,8 @@ protected:
 		WaterSettings s = Water_GetSettingsFor(m_loc);
 		if (item == ITEM_ON)
 			snprintf(buf, n, "%d", s.on ? 1 : 0);
+		else if (item == ITEM_OTHER)
+			snprintf(buf, n, "%d", s.inOther ? 1 : 0);
 		else if (item == ITEM_DEBUG)
 			snprintf(buf, n, "%d", s.debugView);
 		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)
@@ -223,6 +230,8 @@ protected:
 		const WaterSettings before = s;
 		if (item == ITEM_ON)
 			s.on = dir > 0;
+		else if (item == ITEM_OTHER)
+			s.inOther = dir > 0;
 		else if (item == ITEM_DEBUG)
 			s.debugView = (s.debugView + dir + kDebugViews) % kDebugViews;
 		else if (item == ITEM_SSR_RES || item == ITEM_CAUSTICS_RES)

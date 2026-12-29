@@ -111,7 +111,9 @@ lighting effects the 2009 renderer never had.
 - **Settings per location.** Florence, Tuscany, Monteriggioni, Romagna, Venice, the Apennines and
   Rome each have their own water settings (`[Water.Venice]` and so on in the ini; anything they
   leave out comes from `[Water]`). The Water menu shows and changes the settings of the location you
-  are in (its status line says which).
+  are in (its status line says which). Anywhere else ("Other") keeps the game's water unless you set
+  `[Water] ApplyToOther=1` ("Water in other places" in the menu's advanced mode); `[Water.Other]` holds the
+  settings used there. If the location can't be detected in your game build, the new water is used everywhere.
 
 ### Anti-aliasing
 
