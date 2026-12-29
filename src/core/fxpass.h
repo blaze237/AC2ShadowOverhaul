@@ -31,9 +31,60 @@ struct DeviceFns
 	HRESULT(__stdcall* SetVertexShaderConstantF)(IDirect3DDevice9*, UINT, const float*, UINT);
 	HRESULT(__stdcall* CreatePixelShader)(IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
 	HRESULT(__stdcall* SetPixelShader)(IDirect3DDevice9*, IDirect3DPixelShader9*);
+	// Hold the hook watchdog off while the vtable is changed (KeepHooks). Null in the unit tests.
+	void (*LockHooks)();
+	void (*UnlockHooks)();
 };
 void SetDeviceFns(const DeviceFns& fns);
 const DeviceFns& Orig();
+
+// Keeps our hooks (and any overlay's) in the device's vtable across something that records a state
+// block. BeginStateBlock makes the runtime write its own methods over the whole vtable, with recording
+// versions of the Set methods, and EndStateBlock puts its ordinary ones there (measured on the real
+// d3d9.dll with a NULLREF device, 2026-12; a wrapper such as ReShade's d3d9.dll has a vtable of its own,
+// which stays). Without this every recording took all the hooks away, and used up one of the watchdog's
+// few repairs. What the vtable held before is put back at the end of the scope.
+class KeepHooks
+{
+public:
+	explicit KeepHooks(IDirect3DDevice9* dev);
+	~KeepHooks();
+	KeepHooks(const KeepHooks&) = delete;
+	KeepHooks& operator=(const KeepHooks&) = delete;
+	void* Before(int slot) const { return m_slots[slot]; }
+
+private:
+	enum { kSlots = 119 }; // IDirect3DDevice9's methods
+	IDirect3DDevice9* m_dev;
+	void** m_vt;
+	void* m_slots[kSlots];
+	void (*m_unlock)();
+};
+
+// Records a state block. While recording, set the state through these, or through the device for the
+// methods we don't hook: the original functions saved by the hooks (Orig()) are not the recording ones,
+// so on the real runtime their calls went to the device and not into the block.
+class StateRecorder
+{
+public:
+	explicit StateRecorder(IDirect3DDevice9* dev); // BeginStateBlock
+	~StateRecorder();                              // ends a recording End wasn't called for
+	HRESULT Begun() const { return m_begun; }
+	HRESULT End(IDirect3DStateBlock9** block);
+	void SetTexture(DWORD sampler, IDirect3DBaseTexture9* t);
+	void SetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value);
+	void SetVertexShader(IDirect3DVertexShader9* vs);
+	void SetPixelShader(IDirect3DPixelShader9* ps);
+	void SetVertexShaderConstantF(UINT reg, const float* c, UINT count);
+	void SetViewport(const D3DVIEWPORT9* vp);
+
+private:
+	template <class Fn> Fn Method(int slot, Fn orig) const;
+	KeepHooks m_keep; // first: the hooks go back after everything else
+	IDirect3DDevice9* m_dev;
+	HRESULT m_begun;
+	bool m_open;
+};
 
 // The vertex shader constant that holds TAA's jitter (taa/vsjitter.h kJitterReg): the game's
 // rewritten vertex shaders add c255.xy * clip.w to their position. It is non-zero while the game
@@ -85,7 +136,9 @@ public:
 	// fullscreen vertex shaders are created through the original function, so they are never
 	// rewritten to read it, but no pass should run with the scene's jitter in place either way.
 	void BeginPasses(IDirect3DDevice9* dev, IDirect3DVertexDeclaration9* decl, IDirect3DVertexShader9* vs);
-	// Puts all of it back and drops the references Save took.
+	// Puts all of it back and drops the references Save took. Called, like Create, with the hooks passing
+	// this thread's calls through (features.h FxPassthroughScope): the runtime applies a state block
+	// through the device's vtable.
 	void Restore(IDirect3DDevice9* dev);
 
 private:

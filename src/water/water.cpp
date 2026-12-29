@@ -726,10 +726,10 @@ void Water_OnDeviceCreated(IDirect3DDevice9* dev, DWORD flags)
 // matter), then captured before each swapped draw and applied after it.
 static HRESULT RecordDrawState(IDirect3DDevice9* dev)
 {
-	HRESULT hr = dev->BeginStateBlock();
-	if (FAILED(hr))
-		return hr;
-	D.SetPixelShader(dev, nullptr);
+	core::StateRecorder rec(dev);
+	if (FAILED(rec.Begun()))
+		return rec.Begun();
+	rec.SetPixelShader(nullptr);
 	static const float zero[4 * kOurConstCount] = {}; // the longest
 	for (const ConstSpec& c : kConsts)
 		dev->SetPixelShaderConstantF(c.reg, zero, c.count);
@@ -737,17 +737,17 @@ static HRESULT RecordDrawState(IDirect3DDevice9* dev)
 	dev->SetPixelShaderConstantF(kOurConstReg, zero, kOurConstCount);
 	for (DWORD s = kOurSamplerFirst; s <= kOurSamplerLast; s++)
 	{
-		D.SetTexture(dev, s, nullptr);
+		rec.SetTexture(s, nullptr);
 		static const D3DSAMPLERSTATETYPE kStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER,
 			D3DSAMP_MIPFILTER, D3DSAMP_MAXANISOTROPY, D3DSAMP_MIPMAPLODBIAS, D3DSAMP_MAXMIPLEVEL, D3DSAMP_SRGBTEXTURE };
 		for (D3DSAMPLERSTATETYPE t : kStates)
-			D.SetSamplerState(dev, s, t, 0);
+			rec.SetSamplerState(s, t, 0);
 	}
 	static const D3DRENDERSTATETYPE kRs[] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
 		D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_COLORWRITEENABLE1 };
 	for (D3DRENDERSTATETYPE r : kRs)
 		dev->SetRenderState(r, 0);
-	return dev->EndStateBlock(&g_drawState);
+	return rec.End(&g_drawState);
 }
 
 // The pre-pass's shaders for one of its kinds, once a device.

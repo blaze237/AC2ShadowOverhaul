@@ -2878,6 +2878,8 @@ static void InitSlots()
 #undef SLOT
 }
 
+static CRITICAL_SECTION g_hookLock; // HookDevice (the game's thread), the watchdog and recording a state block (core::KeepHooks)
+
 // The effects draw their passes through these, below the hooks (after a repair that chained onto
 // another hook, through Down: the other hook, then the original).
 static void PublishDeviceFns()
@@ -2899,10 +2901,11 @@ static void PublishDeviceFns()
 	fx.SetVertexShaderConstantF = o_SetVertexShaderConstantF;
 	fx.CreatePixelShader = o_CreatePixelShader;
 	fx.SetPixelShader = o_SetPixelShader;
+	fx.LockHooks = [] { EnterCriticalSection(&g_hookLock); };
+	fx.UnlockHooks = [] { LeaveCriticalSection(&g_hookLock); };
 	core::SetDeviceFns(fx);
 }
 
-static CRITICAL_SECTION g_hookLock; // HookDevice (the game's thread) and the watchdog
 struct HookLock
 {
 	HookLock() { EnterCriticalSection(&g_hookLock); }
