@@ -205,8 +205,9 @@ static core::RenderTarget g_hist[2];
 static int g_histIndex = 0; // the one written next
 static UINT g_histW, g_histH;
 static core::PassState g_state;
-// What the passes set (Resolve): samplers 0-4, c0-c11.
-static const core::PassStateDesc kPassState = { 5, 12 };
+// What the passes set (Resolve): samplers 0-4, c0-c14.
+static const UINT kPassConsts = 15;
+static const core::PassStateDesc kPassState = { 5, kPassConsts };
 static IDirect3DVertexShader9* g_vsFull;
 static IDirect3DPixelShader9 *g_psResolve, *g_psOutput;
 static IDirect3DVertexDeclaration9* g_decl;
@@ -776,7 +777,7 @@ static void Resolve(IDirect3DDevice9* dev)
 	const float jx = g_jitterFrame ? g_jitterPx[0] : 0.0f, jy = g_jitterFrame ? g_jitterPx[1] : 0.0f;
 	// The water's mask, if the water drew into it this frame (core/scene.h).
 	IDirect3DTexture9* waterMask = core::Scene().waterMask;
-	float c[15][4] = {
+	float c[kPassConsts][4] = {
 		{ W, H, 1.0f / W, 1.0f / H },
 		{ jx, jy, valid ? 1.0f : 0.0f, (float)g_debugView },
 		{ reproj[0][0], reproj[0][1], reproj[0][2], reproj[0][3] },
@@ -791,7 +792,7 @@ static void Resolve(IDirect3DDevice9* dev)
 		{ g_motionSharpness, g_sharpEdgeHistory ? 1.0f : 0.0f, g_sharpenOvershoot, 0 },
 	};
 	JitterWeights(jx, jy, c[12]);
-	dev->SetPixelShaderConstantF(0, &c[0][0], 15);
+	dev->SetPixelShaderConstantF(0, &c[0][0], kPassConsts);
 
 	// Resolve: scene + previous history -> new history.
 	core::SetTarget(dev, g_hist[cur].surf, g_sceneW, g_sceneH);

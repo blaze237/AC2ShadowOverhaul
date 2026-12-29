@@ -116,6 +116,9 @@ static void CameraConstants(IDirect3DDevice9* dev, int frame)
 	dev->SetVertexShaderConstantF(8, c[4], 4);
 }
 
+// The pixel shader constants the game has set when TAA resolves (in the post draw).
+static float GameConst(int reg, int k) { return 100.0f + (float)(reg * 4 + k); }
+
 struct Game
 {
 	IDirect3DDevice9* dev;
@@ -188,6 +191,11 @@ struct Game
 		dev->SetPixelShader(postPs);
 		if (readScene)
 			dev->SetTexture(0, t2);
+		float consts[32][4];
+		for (int i = 0; i < 32; i++)
+			for (int k = 0; k < 4; k++)
+				consts[i][k] = GameConst(i, k);
+		dev->SetPixelShaderConstantF(0, consts[0], 32);
 		t.post = draw();
 		dev->SetTexture(0, nullptr);
 		dev->SetRenderTarget(0, bb);
@@ -342,6 +350,15 @@ int Main()
 		CHECK(po.tex[0] == g.t2, "%s: the scene texture binding not restored", what);
 		CHECK(po.ps == g.postPs && po.vs == g.fsVs, "%s: shaders not restored", what);
 		CHECK(po.colorWrite == 0xF, "%s: colour write mask not restored", what);
+		int constsLost = 0, firstLost = -1;
+		for (int i = 31; i >= 0; i--)
+			for (int k = 0; k < 4; k++)
+				if (po.psConst[i][k] != GameConst(i, k))
+				{
+					constsLost++;
+					firstLost = i;
+				}
+		CHECK(constsLost == 0, "%s: pixel shader constants not restored (%d values, the first in c%d)", what, constsLost, firstLost);
 	};
 
 	Game::Tags t = g.Frame(0);
