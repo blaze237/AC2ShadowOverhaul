@@ -73,6 +73,8 @@ ZwBinding InspectRt1(IDirect3DSurface9* s, IDirect3DSurface9* rt0)
 	b.width = d.Width;
 	b.height = d.Height;
 	b.colourMsaa = c.MultiSampleType != D3DMULTISAMPLE_NONE;
+	b.colourFormat = c.Format;
+	b.colourClamps = c.Format < D3DFMT_R16F || c.Format > D3DFMT_A32B32G32R32F; // the float formats are 111-116
 	IDirect3DTexture9* tex = nullptr;
 	if (SUCCEEDED(s->GetContainer(kIID_Texture9, (void**)&tex)) && tex)
 	{

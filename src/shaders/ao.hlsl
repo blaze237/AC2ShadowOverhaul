@@ -18,7 +18,8 @@ float4 c_Params : register(c4); // radius (m), pixels per (metre / z) [0.5 * P00
 float4 c_Params2: register(c5); // AO strength (exponent; 0 = AO off), view mode, blur direction x, y
 float4 c_Sun    : register(c6); // direction towards the sun (view space), contact shadow length (m; 0 = off)
 float4 c_Contact: register(c7); // thickness (m) = x + y * distance, strength, depth bias per metre of distance
-float4 c_Targets: register(c8); // Composite: the indirect light (x), sun light (y) target was written this frame (1) or not (0)
+float4 c_Targets: register(c8); // Composite: the indirect light (x), sun light (y) target was written this frame (1) or not (0);
+                                  // z = 1: the scene colour is cut off at 1 (needs x and y), w = 1: and only AO's part is wanted
 
 sampler2D s_Depth    : register(s0); // game z/w, R32F, full res (point)
 sampler2D s_Geo      : register(s1); // GTAO: the shared geometry prep (core/geoprep.h): view normal, view z (point)
@@ -364,6 +365,23 @@ float4 PS_Composite(VPOS_T vposIn : VPOS) : COLOR
 	// floats separately, and taking off more than the scene got would leave it below zero.
 	// (Each light is read only where some of it goes: most pixels have no contact shadow.)
 	float3 remove = 0;
+	// An 8-bit scene colour holds min(1, light), so the light to remove comes off what was cut off
+	// first: min(1, L) - max(0, R - (L - 1)) = min(1, L - R). Without this the warm sun light taken off
+	// a clipped white leaves blue. L is taken as sun + indirect; fog, rim and SSGI's bounce light
+	// aren't in the targets, so where those add to a clipped pixel a little too much is still removed.
+	[branch] if (c_Targets.z > 0.5)
+	{
+		[branch] if (min(ao, contact) < 0.9995)
+		{
+			float3 indirect = Light(s_Indirect, uv, c_Targets.x), sun = Light(s_Sun, uv, c_Targets.y);
+			float3 cut = max(indirect + sun - 1.0, 0);
+			float3 sunPart = sun * (1.0 - contact) * 0.998;
+			remove = max(indirect * (1.0 - ao) * 0.998 + sunPart - cut, 0);
+			if (c_Targets.w > 0.5)
+				remove -= max(sunPart - cut, 0); // for AO_PutBack: the contact shadows stay
+		}
+		return float4(remove, 0);
+	}
 	[branch] if (ao < 0.9995)
 		remove = Light(s_Indirect, uv, c_Targets.x) * (1.0 - ao);
 	[branch] if (contact < 0.9995)

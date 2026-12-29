@@ -1,11 +1,17 @@
 // Ambient occlusion and contact shadows: settings, the opaque-pass tracking and the passes. See
 // ao.h for the overview and litshader.cpp for the shader rewrite.
 //
-// The frame (from F8 dumps): ... main opaque pass with RT0 = scene colour (FP16) and RT1 = z/w
+// The frame (from F8 dumps): ... main opaque pass with RT0 = scene colour and RT1 = z/w
 // (R32F), toggled off and on between batches; then RT1 is unbound and the sky is drawn, then
 // transparents. We bind our indirect-light target as RT2 and our sun-light target as RT3 whenever
 // the game binds a z/w target as RT1 (each only in frames where something reads it, see
 // FrameTargets), and run our passes at the first thing after the pass.
+//
+// The scene colour is 8-bit in the game itself and FP16 with RenoDX, which upgrades it. In 8 bits
+// everything brighter than 1 is cut off, so a white sleeve in the sun holds less light than its
+// sun light + indirect light. Taking the whole shadowed (warm) sun light off the cut off colour left
+// too little red and green: blue contact shadows on bright surfaces (player report, 2026-12). There
+// the composite first allows for what was cut off, which takes both light targets (g_sceneClamps).
 //
 // Camera: this frame's, from the shared scene tracker (core/scene.h, maths in core/camera.h), taken
 // once AO's own pass has started: the raster camera, with TAA's jitter folded in, because GTAO and
@@ -18,6 +24,7 @@
 // as extra noise and swimming contact shadows on faces (in game, 2026-11-22).
 
 #include "ao.h"
+#include "features.h"
 #include "common.h"
 #include "shaders_gen.h"
 #include "core/scene.h"
@@ -183,18 +190,30 @@ static bool EnsureResources(IDirect3DDevice9* dev, UINT w, UINT h)
 			return false;
 		}
 	}
-	if (g_indirect.tex && g_w == w && g_h == h)
+	// The passes' half size targets, unless the opaque pass runs for SSGI's normals only.
+	const bool passes = AO_Active() || CS_Active() || g_view;
+	const bool have = g_indirect.tex && g_w == w && g_h == h;
+	if (have && (!passes || g_ao[1].tex))
 		return true;
+	FxPassthroughScope ours; // see Composite
 	if (!g_retry.Due())
 		return false; // the last attempt failed: no AO (nor our targets bound) until its pause is over
-	ReleaseTargets();
 	HRESULT hr;
 	UINT hw = (w + 1) / 2, hh = (h + 1) / 2;
+	if (have) // AO, contact shadows or a debug view switched on since
+	{
+		for (int i = 0; i < 2; i++)
+			if (FAILED(hr = g_ao[i].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
+				return Retry("could not create its AO targets", hr);
+		g_retry.Succeeded();
+		return true;
+	}
+	ReleaseTargets();
 	if (FAILED(hr = g_indirect.Create(dev, w, h, D3DFMT_A16B16G16R16F)))
 		return Retry("could not create its indirect light target", hr);
 	if (FAILED(hr = g_sun.Create(dev, w, h, D3DFMT_A16B16G16R16F)))
 		return Retry("could not create its sun light target", hr);
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < 2 && passes; i++)
 		if (FAILED(hr = g_ao[i].Create(dev, hw, hh, D3DFMT_A16B16G16R16F)))
 			return Retry("could not create its AO targets", hr);
 	if (FAILED(hr = g_state.Create(dev, kPassState)))
@@ -267,6 +286,7 @@ static void Composite(IDirect3DDevice9* dev);
 // GTAO, contact shadows (their debug views too) and SSGI read. The AO and contact shadow views
 // themselves need neither colour.
 static bool g_useIndirect = false, g_useSun = false, g_useNormals = false;
+static bool g_sceneClamps = false; // this frame's scene colour is cut off at 1 (see the top)
 
 static bool FrameTargets()
 {
@@ -358,6 +378,16 @@ void AO_AfterSetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurfac
 		}
 		if (!g_cleared)
 		{
+			const core::ZwBinding b = core::Scene_Rt1Binding(s, rt0);
+			g_sceneClamps = b.colourClamps;
+			if (g_sceneClamps && (AO_Active() || CS_Active()))
+				g_useIndirect = g_useSun = true; // what was cut off is worked out from both
+			static D3DFORMAT logged = D3DFMT_UNKNOWN;
+			if (b.colourFormat != logged)
+			{
+				logged = b.colourFormat;
+				LogInfo("Ambient occlusion: scene colour format %d%s.", (int)b.colourFormat, g_sceneClamps ? " (cut off at 1)" : "");
+			}
 			// 0 everywhere: no light to remove, and no normal (the geometry prep falls back to the
 			// depth's) where nothing writes them.
 			if (g_useIndirect)
@@ -468,6 +498,10 @@ static void Composite(IDirect3DDevice9* dev)
 	if (FAILED(g_depthSurf->GetContainer(core::kIID_Texture9, (void**)&depthTex)) || !depthTex)
 		return;
 
+	// The real runtime applies a state block through the device's vtable, so through our hooks (the other
+	// effects are called inside such a scope, features.cpp): they must not take what Restore puts back for
+	// the game's calls.
+	FxPassthroughScope ours;
 	g_state.Save(dev);
 	core::GpuTimer_Begin(dev, core::GT_AO);
 	g_state.BeginPasses(dev, g_decl, g_vsFull);
@@ -507,7 +541,8 @@ static void Composite(IDirect3DDevice9* dev)
 	};
 	dev->SetPixelShaderConstantF(0, &c[0][0], 8);
 	// The composite reads only the targets written this frame (the others hold an older frame's).
-	const float targets[4] = { g_useIndirect ? 1.0f : 0.0f, g_useSun ? 1.0f : 0.0f, 0, 0 };
+	const bool clamps = g_sceneClamps && g_useIndirect && g_useSun;
+	const float targets[4] = { g_useIndirect ? 1.0f : 0.0f, g_useSun ? 1.0f : 0.0f, clamps ? 1.0f : 0.0f, 0 };
 	dev->SetPixelShaderConstantF(8, targets, 1);
 	memcpy(g_lastConsts, c, sizeof(c));
 	g_haveLastConsts = true;
@@ -568,19 +603,23 @@ void AO_PutBack(IDirect3DDevice9* dev, IDirect3DSurface9* copy, IDirect3DSurface
 	IDirect3DTexture9* depthTex = nullptr;
 	if (FAILED(g_depthSurf->GetContainer(core::kIID_Texture9, (void**)&depthTex)) || !depthTex)
 		return;
+	FxPassthroughScope ours; // see Composite
 	g_state.Save(dev);
 	g_state.BeginPasses(dev, g_decl, g_vsFull);
 	for (DWORD s = 0; s < 4; s++)
 		core::SetSamplerClamp(dev, s, D3DTEXF_POINT);
 	dev->SetPixelShaderConstantF(0, &g_lastConsts[0][0], 8);
-	const float targets[4] = { 1.0f, 0.0f, 0, 0 }; // the indirect light only: the contact shadows stay
+	// The indirect light only: the contact shadows stay. With a scene colour cut off at 1, how much
+	// AO took off depends on the contact shadows too, so the shader works it out from both (w).
+	const float both = g_sceneClamps && g_useSun ? 1.0f : 0.0f;
+	const float targets[4] = { 1.0f, both, both, both };
 	dev->SetPixelShaderConstantF(8, targets, 1);
 	core::SetTarget(dev, copy, g_w, g_h);
 	D.SetTexture(dev, 0, depthTex);
 	D.SetTexture(dev, 1, g_ao[0].tex);
 	core::SetSamplerClamp(dev, 1, D3DTEXF_LINEAR);
 	D.SetTexture(dev, 2, g_indirect.tex);
-	D.SetTexture(dev, 3, nullptr);
+	D.SetTexture(dev, 3, both > 0.0f ? g_sun.tex : nullptr);
 	dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
 	dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
 	dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);

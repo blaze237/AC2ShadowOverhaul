@@ -36,6 +36,8 @@ struct ZwBinding
 	bool zw = false;          // R32F render target, not multisampled, the size of RT0
 	bool zwTexture = false;   // ... and a texture
 	bool colourMsaa = false;  // RT0 is multisampled (the game's anti-aliasing is on)
+	bool colourClamps = false; // RT0 can't hold more than 1 (the game's own 8-bit target; RenoDX makes it FP16)
+	D3DFORMAT colourFormat = D3DFMT_UNKNOWN;
 	IDirect3DTexture9* colourTexture = nullptr; // RT0's texture (not referenced), null if it isn't one
 	UINT width = 0, height = 0;
 	// The main pass, as the effects can use it (with MSAA the z/w and colour targets can't be read).

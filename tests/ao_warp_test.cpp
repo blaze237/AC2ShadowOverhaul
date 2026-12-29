@@ -1032,6 +1032,58 @@ int main(int argc, char** argv)
 		printf("  composite with one light target unwritten (NaN there): nothing read from it, the two add up to both (worst %g): %s\n",
 			worstSum, bad ? "NO" : "yes");
 	}
+	// A scene colour cut off at 1 (the game's own 8-bit target): what is left must be the composite of
+	// the uncut scene, cut off afterwards. The light is that of the player's screenshot: a warm sun and
+	// a grey indirect light on white cloth, 1.47, 1.26, 0.97 together. Without c_Targets.z the contact
+	// shadow turns blue. With c_Targets.w the pass gives what puts AO's part back.
+	{
+		const float ind[3] = { 0.53f, 0.56f, 0.54f }, sun[3] = { 0.94f, 0.70f, 0.43f };
+		std::vector<float> vInd((size_t)W * H * 4, 1.0f), vSun = vInd, vFull = vInd, vCut = vInd;
+		for (size_t p = 0; p < (size_t)W * H; p++)
+			for (int c = 0; c < 3; c++)
+			{
+				vInd[p * 4 + c] = ind[c];
+				vSun[p * 4 + c] = sun[c];
+				vFull[p * 4 + c] = ind[c] + sun[c];
+				vCut[p * 4 + c] = fminf(ind[c] + sun[c], 1.0f);
+			}
+		Target tI = MakeTarget(dev, W, H, DXGI_FORMAT_R32G32B32A32_FLOAT, vInd.data(), W * 16);
+		Target tS = MakeTarget(dev, W, H, DXGI_FORMAT_R32G32B32A32_FLOAT, vSun.data(), W * 16);
+		ID3D11ShaderResourceView* sk[5] = { tDepth.srv, tAo[0].srv, tI.srv, tS.srv, nullptr };
+		auto run = [&](const std::vector<float>& from, float x, float y, float z, float w, bool blend) {
+			Target t = MakeTarget(dev, W, H, DXGI_FORMAT_R32G32B32A32_FLOAT, from.data(), W * 16);
+			const float set[4] = { x, y, z, w };
+			memcpy(cTargets, set, 16);
+			pass(compCode, comp, t, W, H, sk, across, blend);
+			std::vector<float> r = ReadBack(dev, ctx, t, W, H, 4);
+			t.tex->Release();
+			return r;
+		};
+		const std::vector<float> uncut = run(vFull, 1, 1, 0, 0, true), uncutSun = run(vFull, 0, 1, 0, 0, true);
+		const std::vector<float> fixed = run(vCut, 1, 1, 1, 0, true), old = run(vCut, 1, 1, 0, 0, true);
+		const std::vector<float> back = run(vCut, 1, 1, 1, 1, false);
+		const float reset[4] = { 1, 1, 0, 0 };
+		memcpy(cTargets, reset, 16);
+		tI.tex->Release();
+		tS.tex->Release();
+		float worst = 0, worstBack = 0, blueOld = 0, blueFixed = 0;
+		for (size_t p = 0; p < (size_t)W * H; p++)
+		{
+			for (int c = 0; c < 3; c++)
+			{
+				const size_t i = p * 4 + c;
+				worst = fmaxf(worst, fabsf(fixed[i] - fminf(uncut[i], 1.0f)));
+				worstBack = fmaxf(worstBack, fabsf(fixed[i] + back[i] - fminf(uncutSun[i], 1.0f)));
+			}
+			blueOld = fmaxf(blueOld, old[p * 4 + 2] - old[p * 4]);
+			blueFixed = fmaxf(blueFixed, fixed[p * 4 + 2] - fixed[p * 4]);
+		}
+		// The skipped pixels (AO and contact above 0.9995) allow 0.0005 of each light.
+		const bool okCut = worst < 0.002f && worstBack < 0.002f && blueOld > 0.1f && blueFixed < 0.03f;
+		fails += !okCut;
+		printf("  scene colour cut off at 1: as the uncut composite (worst %g), AO put back (worst %g), blue over red %.3f (was %.3f): %s\n",
+			worst, worstBack, blueFixed, blueOld, okCut ? "yes" : "NO");
+	}
 	// ---- Shading normals --------------------------------------------------------------------------
 	// The geometry prep with the lit shaders' normals in AO's targets' alpha (both R16G16B16A16_FLOAT
 	// as in the game, the normals encoded as src/litshader.cpp does). Bands of the image get:
