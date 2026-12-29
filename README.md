@@ -109,7 +109,7 @@ lighting effects the 2009 renderer never had.
     reflections can be lifted separately (realistic water is nearly black at night) without changing
     it by day, and red, green and blue controls shift its hue.
 - **Settings per location.** Florence, Tuscany, Monteriggioni, Romagna, Venice, the Apennines and
-  Rome each have their own water settings (`[Water.Venice]` and so on in the ini; anything they
+  Rome can each have their own water settings, and Florence, Romagna, Venice and Rome ship with some (`[Water.Venice]` and so on in the ini; anything they
   leave out comes from `[Water]`). The Water menu shows and changes the settings of the location you
   are in (its status line says which). Anywhere else ("Other") keeps the game's water unless you set
   `[Water] ApplyToOther=1` ("Water in other places" in the menu's advanced mode); `[Water.Other]` holds the
@@ -124,7 +124,7 @@ lighting effects the 2009 renderer never had.
   re-fetch of the history would soften it (`[TAA] MotionSharpness`), so the softening doesn't pile
   up over frames. A contrast-adaptive sharpen (`[TAA] Sharpness`) brings back texture detail;
   `SharpenOvershoot` limits its halos (0 = none at all, but a much subtler sharpen). `MotionPixels`, `Feedback` and `MotionFeedback` fine-tune the trade-off between
-  sharpness and shimmer, and `SharpEdgeHistory` (off by default) sharpens the history beside the
+  sharpness and shimmer, and `SharpEdgeHistory` (on by default) sharpens the history beside the
   edges of nearer things. All of these are in the TAA menu.
 - **The other effects work with it, but don't need it.** Every effect accounts for TAA's jitter when
   it reconstructs positions from depth, and while TAA runs the volumetric fog varies its sampling
@@ -144,7 +144,7 @@ lighting effects the 2009 renderer never had.
   keeps the edges of things in front correct. Ezio moves with the camera, so the blur fades out over
   the first few metres (`NearFadeStart` / `NearFadeEnd`, 3 and 7 m) and he stays sharp while the
   street behind him streaks. On horseback the camera sits further back and the horse fills the near
-  metres, so riding has its own pair (`HorseNearFadeStart` / `HorseNearFadeEnd`, 5 and 10 m); the
+  metres, so riding has its own pair (`HorseNearFadeStart` / `HorseNearFadeEnd`, 7 and 10 m); the
   plugin reads from the game whether Ezio is riding and eases between the two over half a second.
   Nothing runs while the camera stands still.
 
@@ -187,20 +187,32 @@ completely untouched by it; needs a restart) and an on/off switch in its menu.
 
 ## Updating from an older version
 
-Replace `AC2ShadowOverhaul.asi` and keep your own `AC2ShadowOverhaul.ini`: your settings still work,
-and settings it doesn't have yet use their defaults (the menus add them to it when you change them).
-The new ini has a comment for every setting, so it's worth keeping a copy elsewhere to look things up.
-To start fresh instead, replace the ini too.
+1. Close the game and unpack the whole download somewhere outside the game folder.
+2. Double-click `UpdateSettings.bat` and choose your old `AC2ShadowOverhaul.ini` in the game's `scripts`
+   folder (or drop that file on it).
+3. Copy only `AC2ShadowOverhaul.asi` into the `scripts` folder, over the old one.
 
-Coming from a version where each effect had its own menu key (F9, F3, F11, F1, F6):
+Your ini becomes the new version's, with its comments and new settings, and the settings you had changed put
+into it. The old one is kept beside it as `AC2ShadowOverhaul.ini.old`. The script lists what it did. A setting
+still at the old default counts as never changed and gets the new default: if you had chosen that very value,
+change it back.
+
+The script is for updating from the previous release, the one where each effect had its own menu key. It
+doesn't carry over settings that release didn't have, such as the water's, so if you used a build in between,
+copy those over by hand from the `.old` file.
+
+You can also skip the script and keep your old ini: it still works, and settings it doesn't have use the
+built-in defaults, but you won't get the water made for each location. To start fresh, replace the ini too.
+
+What changed since that release (menu keys F9, F3, F11, F1, F6):
 
 - **All menus are now under F1.** `MenuKey`, `SSGIMenuKey`, `TAAMenuKey`, `VolumetricsMenuKey` and
-  `MotionBlurMenuKey` no longer do anything. To use another key, or none (`0`), add `MainMenuKey` to
+  `MotionBlurMenuKey` no longer do anything. To use another key, or none (`0`), set `MainMenuKey` in
   `[Menu]`, for example `MainMenuKey=0x78` for F9. Do that too if you gave F1 to `AllEffectsKey` or
   `FrameTimesKey`. `StartVisible=1` now shows the main menu at start.
-- **TAA sharpening was reworked**, and its default went from 0.25 to 0.50. If you never changed it, set
-  `[TAA] Sharpness=0.50`; if you did, you may want to adjust it again.
-- **The new water starts switched on.** To leave it off, add `Enabled=0` under a `[Water]` section.
+- **TAA sharpening was reworked**, and its default went from 0.25 to 0.50. The script updates it if
+  you never changed it (without the script, set `[TAA] Sharpness=0.50`); if you did, you may want to adjust it again.
+- **The new water starts switched on.** To leave it off, set `Enabled=0` in the `[Water]` section.
 
 ## Recommended: raise the shadow resolution with EaglePatch+
 
