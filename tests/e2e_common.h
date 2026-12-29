@@ -79,7 +79,6 @@ static bool E2E_WriteIni(const E2EEffects& on)
 	// The cameras move in the tests, and the other effects' frame checks don't expect blur passes;
 	// tests/mb switches it back on.
 	set("MotionBlur", "StartEnabled", "0");
-	set("DepthBuffer", "StartEnabled", "1"); // off as shipped
 	set("Debug", "EnableLogging", "1");
 	set("Debug", "FrameDump", "0");
 	set("Debug", "FrameDumpKey", "0");

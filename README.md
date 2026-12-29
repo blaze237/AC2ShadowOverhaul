@@ -29,8 +29,7 @@ lighting effects the 2009 renderer never had.
 - **Less z-fighting on far detail.** Drawn that far out, flat things on walls (flags, signs, shutters)
   can flicker, because the game's depth buffer can't tell them from the wall. "Precise far depth" in
   the Shadows & AO menu (`[DepthBuffer]`) draws the scene into a reversed, floating point depth
-  buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less. It is off by
-  default.
+  buffer instead. On a GPU without that format it is a reversed 24-bit one, which helps less.
 - **Crash fix.** The game keeps shadow casters in fixed-size lists with no bounds check, so long
   shadow distances crashed it. The lists are enlarged, and anything that still doesn't fit is
   skipped instead of corrupting memory.
@@ -183,7 +182,7 @@ lighting effects the 2009 renderer never had.
 6. It works alongside EaglePatch+ but doesn't depend on it. EaglePatch+ is strongly recommended
    for the shadow resolution boost below.
 
-Every effect is on by default, apart from "Precise far depth". Each has `Enabled` in its ini section (`0` leaves the game
+Every effect is on by default. Each has `Enabled` in its ini section (`0` leaves the game
 completely untouched by it; needs a restart) and an on/off switch in its menu.
 
 ## Updating from an older version

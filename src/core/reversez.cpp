@@ -38,7 +38,7 @@ static void ProbeFrame(IDirect3DDevice9* dev, bool running);
 bool ReverseZ_Init()
 {
 	g_configured = IniInt("DepthBuffer", "Enabled", 1) != 0;
-	g_on = g_configured && IniInt("DepthBuffer", "StartEnabled", 0) != 0;
+	g_on = g_configured && IniInt("DepthBuffer", "StartEnabled", 1) != 0;
 	LogInfo("Reversed depth buffer: %s.", !g_configured ? "off (Enabled=0)" : g_on ? "on" : "off at start");
 	return g_configured;
 }
