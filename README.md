@@ -225,7 +225,8 @@ softer and blurrier.
 
 The shipped shadow settings are `ShadowDistanceScale=1.0`, `ShadowCascadeSplitScale=6.0`,
 `ShadowCasterDistanceScale=10.0`, `DetailDrawDistanceScale=20.0` and `[SoftShadows] FilterWidth=4`.
-Each setting in `AC2ShadowOverhaul.ini` has a comment with its range, and the ones with a big effect on
+Each setting in `AC2ShadowOverhaul.ini` has a comment with its range (the water's look is under
+[Water settings](#water-settings)), and the ones with a big effect on
 the picture or on performance say so. If the log shows "Render lists full", some distant shadows
 are being skipped; lower `ShadowCasterDistanceScale` / `DetailDrawDistanceScale` a little.
 
@@ -308,6 +309,47 @@ hotkey for debugging (off by default).
 between a forced day (12:00) and a forced night (00:00), and holding `[` or `]` moves the hour back or
 forward (2 hours a second), with the hour shown in the bottom-left corner. The forced hour is kept
 until the game is restarted. With it off the keys do nothing and nothing is shown.
+
+### Water settings
+
+How the water looks is built into the mod, so these aren't in the shipped ini. The Water menu saves what you
+change in the section of the location you are in (`[Water.Venice]` and so on; `[Water.Other]` for places
+outside the seven main ones). Delete that section to go back to the defaults. To set something for every
+location at once, add it to `[Water]` by hand; a location's own section
+still goes before that, and a value equal to the default below counts as not set.
+
+The resolution of the caustics and of the reflections is the same everywhere: `CausticsResolution` and
+`ReflectionResolution` in `[Water]`, also in the menu.
+
+The defaults below are those of Tuscany, Monteriggioni and the Apennines; the other locations have some of their own.
+
+| Setting | Range | Default | What it does |
+|---|---|---|---|
+| `WaveStrength` | 0-3 | 1 | Slope of the waves (0 = flat mirror) |
+| `WaveDepth` | 0-10 | 1 | 3D relief of the waves (0 = off, 1 = their real height) |
+| `RippleDepth` | 0-10 | 0 | 3D relief of the small ripples; needs `WaveDepth` |
+| `WaveSize` | 0.25-4 | 1 | Size of the waves |
+| `WaveSpeed` | 0-3 | 1 | Speed of the waves |
+| `WindDirection` | degrees | 45 | Direction the waves run towards (0 = east) |
+| `Clarity` | 0.25-20 | 2.5 | How far you can see into the water, in metres |
+| `Refraction` | 0-3 | 1 | How strongly the waves bend what is under the surface |
+| `ReflectionDistortion` | 0-3 | 1 | How strongly the waves bend the reflection |
+| `SunGlints` | 0-3 | 1 | Brightness of the sun's glints |
+| `ShoreFoam` | 0-1 | 0.3 | Foam where the water meets walls and steps |
+| `Caustics` | 0-3 | 1 | The net of light the waves cast on what's under the water (0 = off) |
+| `CausticsInShade` | 0-1 | 0.5 | Strength of the caustics out of the sun |
+| `CausticsSize` | 0.25-4 | 1 | Size of the caustics' pattern |
+| `NightBrightness` | 0-4 | 1 | At night, the water's own light x (1 + this) |
+| `NightReflections` | 0-4 | 1 | At night, the reflection x (1 + this) |
+| `TintRed`, `TintGreen`, `TintBlue` | 0-2 | 1 | Multipliers of the water's colour |
+| `Saturation` | 0-4 | 1 | Of the water's colour (0 = grey) |
+| `Brightness` | 0.01-4 | 1 | Of the water's colour |
+| `ScreenSpaceReflections` | 0-1 | 1 | Strength of the reflections of what's on screen (0 = off) |
+| `ReflectionStrength` | 0-10 | 1 | How much the surface reflects (1 = physical) |
+| `WaveFresnel` | 0-1 | 0.3 | How much each wave's slope changes the reflection (1 = physical, with dark patches at low angles) |
+| `WaveFresnelFar` | 0-1 | 0.3 | The same at `WaveFresnelDistance` and beyond, with `WaveFresnelCurve` on |
+| `WaveFresnelDistance` | 10-3000 | 200 | In metres |
+| `WaveFresnelCurve` | 0-8 | 0 | How it changes with distance: 0 = off, 1 = linear, higher = later, lower = earlier |
 
 ## Troubleshooting
 

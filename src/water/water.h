@@ -71,7 +71,7 @@ struct WaterSettings
 	float brightness;   // of the water's colour (0.01-4, 1 = the game's)
 	float ssr;          // screen-space reflections over the game's planar one: 0 = off, else strength (0..1)
 	int ssrDivisor;     // their resolution: 1 = the screen's, 2 = half (a quarter of the pixels), 4 = a quarter
-	float reflectionStrength; // the reflection's share (Fresnel) times this (0-2)
+	float reflectionStrength; // the reflection's share (Fresnel) times this, at most all of it (0-10)
 	float waveFresnel;    // 0: the Fresnel of the calm surface everywhere; 1: of each wave's slope (patches at grazing angles)
 	// waveFresnel is the value at 0 m; with waveFresnelCurve > 0 it changes to waveFresnelFar by
 	// waveFresnelDistance (and stays there beyond), along (distance / waveFresnelDistance)^curve.
@@ -84,9 +84,9 @@ struct WaterSettings
 // Night is read from the game's clock (core/timeofday.h): full from 21:00 to 5:00, none from 7:00 to
 // 19:00, in between at dusk and dawn.
 // Settings: one set per main location of the game (core/location.h), saved in [Water.<location>]
-// (keys missing there fall back to [Water] where that was changed from the shipped values, then to the
-// location's built-in defaults). The on/off switch, inOther and the
-// debug view are shared by all locations and saved in [Water].
+// (keys missing there fall back to [Water] where that differs from the defaults, then to the
+// location's built-in defaults). The on/off switch, inOther, the
+// caustics' and reflections' resolution and the debug view are shared by all locations and saved in [Water].
 bool Water_Init(); // [Water] settings; returns Enabled
 bool Water_Enabled();
 bool Water_Active(); // enabled and switched on

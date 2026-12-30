@@ -24,8 +24,7 @@ namespace water
 
 static bool g_enabled = false;
 static const WaterSettings kDefaults = { true, false, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 45.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.3f, 1.0f, 0.5f, 4, 1.0f, 1.0f, 1.0f, { 1.0f, 1.0f, 1.0f }, 1.0f, 1.0f, 1.0f, 1, 1.0f, 0.3f, 0.3f, 200.0f, 0.0f, 0 };
-// The settings in use now (the current location's, with the shared on/off, inOther and debug view), and
-// each location's.
+// The settings in use now (the current location's, with the shared ones: CopyShared), and each location's.
 static WaterSettings g_set = kDefaults;
 static WaterSettings g_loc[core::LOC_COUNT];
 static int g_curLoc = core::LOC_OTHER;
@@ -38,12 +37,20 @@ bool Water_Active() { return g_enabled && g_set.on; }
 WaterSettings Water_GetSettings() { return g_set; }
 int Water_Location() { return g_curLoc; }
 
+// The settings that are the same in every location, saved in [Water].
+static void CopyShared(WaterSettings& to, const WaterSettings& from)
+{
+	to.on = from.on;
+	to.inOther = from.inOther;
+	to.causticsDivisor = from.causticsDivisor;
+	to.ssrDivisor = from.ssrDivisor;
+	to.debugView = from.debugView;
+}
+
 WaterSettings Water_GetSettingsFor(int loc)
 {
 	WaterSettings s = g_loc[ClampI(loc, 0, core::LOC_COUNT - 1)];
-	s.on = g_set.on;
-	s.inOther = g_set.inOther;
-	s.debugView = g_set.debugView;
+	CopyShared(s, g_set);
 	return s;
 }
 
@@ -100,7 +107,7 @@ static void Store(WaterSettings& out, const WaterSettings& s)
 	const auto divisor = [](int d) { return d <= 1 ? 1 : d == 2 ? 2 : 4; };
 	out.ssrDivisor = divisor(s.ssrDivisor);
 	out.causticsDivisor = divisor(s.causticsDivisor);
-	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 2.0f);
+	out.reflectionStrength = Clamp(s.reflectionStrength, 0.0f, 10.0f);
 	out.waveFresnel = Clamp(s.waveFresnel, 0.0f, 1.0f);
 	out.waveFresnelFar = Clamp(s.waveFresnelFar, 0.0f, 1.0f);
 	out.waveFresnelDistance = Clamp(s.waveFresnelDistance, 10.0f, 3000.0f);
@@ -229,9 +236,9 @@ static WaterSettings LocationDefaults(int loc)
 	return s;
 }
 
-// The keys of ini section S (missing ones keep what `s` has). Each item's ini key is the menu's (menu.cpp).
-// `shared`: S is [Water], whose keys count only where they differ from kDefaults. The shipped ini lists them
-// all at those values, which mustn't hide the locations' own defaults.
+// The per-location keys of ini section S (missing ones keep what `s` has). Each item's ini key is the menu's (menu.cpp).
+// `shared`: S is [Water], whose keys count only where they differ from kDefaults. Earlier shipped inis listed
+// them all at those values, which mustn't hide the locations' own defaults. The shipped ini has none of them.
 static void ReadSettings(const char* S, WaterSettings& s, bool shared)
 {
 	struct Reader
@@ -242,12 +249,6 @@ static void ReadSettings(const char* S, WaterSettings& s, bool shared)
 		{
 			const float x = IniFloat(S, key, shared ? def : v);
 			if (!shared || fabsf(x - def) > 1e-4f)
-				v = x;
-		}
-		void operator()(const char* key, int& v, int def) const
-		{
-			const int x = IniInt(S, key, shared ? def : v);
-			if (!shared || x != def)
 				v = x;
 		}
 	};
@@ -264,7 +265,6 @@ static void ReadSettings(const char* S, WaterSettings& s, bool shared)
 	read("SunGlints", s.sunGlints, kDefaults.sunGlints);
 	read("ShoreFoam", s.shoreFoam, kDefaults.shoreFoam);
 	read("Caustics", s.caustics, kDefaults.caustics);
-	read("CausticsResolution", s.causticsDivisor, kDefaults.causticsDivisor);
 	read("CausticsInShade", s.causticsShade, kDefaults.causticsShade);
 	read("CausticsSize", s.causticsSize, kDefaults.causticsSize);
 	read("NightBrightness", s.nightBrightness, kDefaults.nightBrightness);
@@ -275,7 +275,6 @@ static void ReadSettings(const char* S, WaterSettings& s, bool shared)
 	read("Saturation", s.saturation, kDefaults.saturation);
 	read("Brightness", s.brightness, kDefaults.brightness);
 	read("ScreenSpaceReflections", s.ssr, kDefaults.ssr);
-	read("ReflectionResolution", s.ssrDivisor, kDefaults.ssrDivisor);
 	read("ReflectionStrength", s.reflectionStrength, kDefaults.reflectionStrength);
 	read("WaveFresnel", s.waveFresnel, kDefaults.waveFresnel);
 	read("WaveFresnelFar", s.waveFresnelFar, kDefaults.waveFresnelFar);
@@ -288,18 +287,18 @@ bool Water_Init()
 	const char* S = "Water";
 	g_enabled = IniInt(S, "Enabled", 1) != 0;
 	// The settings are read even when it's disabled: its menu still shows them and saves changes to them.
-	// Each location starts from its own defaults; [Water] keys changed from the shipped values go over them
+	// Each location starts from its own defaults; [Water] keys changed from the defaults go over them
 	// everywhere, and [Water.<location>] over those.
 	WaterSettings base = kDefaults;
 	base.on = IniInt(S, "StartEnabled", 1) != 0;
 	base.inOther = IniInt(S, "ApplyToOther", 0) != 0;
+	base.causticsDivisor = IniInt(S, "CausticsResolution", base.causticsDivisor);
+	base.ssrDivisor = IniInt(S, "ReflectionResolution", base.ssrDivisor);
 	base.debugView = ClampI(IniInt(S, "DebugView", 0), 0, kDebugViews - 1);
 	for (int l = 0; l < core::LOC_COUNT; l++)
 	{
 		WaterSettings s = LocationDefaults(l);
-		s.on = base.on;
-		s.inOther = base.inOther;
-		s.debugView = base.debugView;
+		CopyShared(s, base);
 		ReadSettings(S, s, true);
 		ReadSettings(LocationSection(l), s, false);
 		Store(g_loc[l], s);

@@ -2,8 +2,8 @@
 // The keys, drawing and saving are the shared menu engine's (core/menu.h).
 //
 // The settings are the current location's (water.h): the status line says which. Changes are
-// saved in that location's section, [Water.<location>]; the on/off switch, "Water in other places" and the
-// debug view in [Water].
+// saved in that location's section, [Water.<location>]; the on/off switch, the two resolutions, "Water in
+// other places" and the debug view in [Water], for every location.
 #include "menu.h"
 #include "water.h"
 #include "core/menu.h"
@@ -148,7 +148,7 @@ float StepOf(int item)
 	return 0.1f;
 }
 
-bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_OTHER && item != ITEM_DEBUG; }
+bool PerLocation(int item) { return item != ITEM_ON && item != ITEM_CAUSTICS_RES && item != ITEM_SSR_RES && item != ITEM_OTHER && item != ITEM_DEBUG; }
 
 class WaterMenu : public core::Menu
 {
@@ -246,8 +246,8 @@ protected:
 			// Brightness goes down to 0.01: in hundredths below 0.1.
 			if (item == ITEM_BRIGHTNESS && (*v < 0.0999f || (*v < 0.1001f && dir < 0)))
 				step = 0.01f;
-			// The depths go up to 10: in halves above 3.
-			if ((item == ITEM_DEPTH || item == ITEM_RIPPLE_DEPTH) && (*v > 3.001f || (*v > 2.999f && dir > 0)))
+			// The depths and the reflection strength go up to 10: in halves above 3.
+			if ((item == ITEM_DEPTH || item == ITEM_RIPPLE_DEPTH || item == ITEM_REFL_STRENGTH) && (*v > 3.001f || (*v > 2.999f && dir > 0)))
 				step = 0.5f;
 			*v = roundf((*v + dir * step) / step) * step; // stay on the step grid
 		}
